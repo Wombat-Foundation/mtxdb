@@ -7,7 +7,9 @@
 //! leaves nodes from different trie depths and generations at different pack
 //! offsets. Both histories are reopened before measurement; the benchmark
 //! evicts mtxdb's resident caches but intentionally leaves the OS page cache
-//! warm.
+//! warm by default. Set `MTXDB_HAMT_COLD=1` to add samples that close the
+//! database, evict its files with `vmtouch -e`, and reopen before each timed
+//! read. This avoids requiring privileged global cache drops.
 //!
 //! Each case reports end-to-end traversal timing and `PackfileStorage` plan
 //! counters. A separate pass measures the exact per-depth `get_many` fetches,
@@ -24,13 +26,15 @@
 //! - `MTXDB_HAMT_RECORDS` (default 32768)
 //! - `MTXDB_HAMT_QUERIES` (comma-separated widths, default `1,8,32,64`)
 //! - `MTXDB_HAMT_BATCH_SIZE` (incremental insert batch size, default 512)
+//! - `MTXDB_HAMT_COLD=1` (also run OS-page-cache-evicted reads; needs `vmtouch`)
+//! - `MTXDB_HAMT_COLD_SAMPLES` (cold samples per case, default 5)
 //! - `MTXDB_BENCH_ROOT` (scratch root override)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +45,9 @@ use mtxdb::hamt::{
 use mtxdb::hamt_store::{encode_nodes, put_nodes, HamtCollection};
 use mtxdb::storage::StorageEngine;
 use mtxdb::{Database, PackfileStorage, ReadPlanPolicy, ShardType};
+
+#[path = "support/bench_evict.rs"]
+mod bench_evict;
 
 const KEY: &[u8] = b"mtxdb-hamt-batch-bench";
 const COLLECTION: [u8; 16] = [0xB7; 16];
@@ -262,6 +269,32 @@ fn measure_traversal(
     }
 }
 
+fn measure_cold_traversal(
+    dir: &Path,
+    root: StructuralHash,
+    keys: &[u64],
+    policy: ReadPlanPolicy,
+    batched: bool,
+    samples: usize,
+) -> Result<Measurement, Box<dyn std::error::Error>> {
+    let mut measurements = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        if !bench_evict::evict_dir(dir) {
+            return Err("vmtouch -e failed to evict the HAMT benchmark database".into());
+        }
+        let db = Database::open(dir.to_path_buf())?;
+        let store = db.pool(ShardType::State);
+        store.set_stats_enabled(true);
+        store.set_read_plan_policy(policy);
+        let collection = HamtCollection::new(store, COLLECTION, KEY);
+        measurements.push(measure_traversal(&collection, root, keys, store, batched));
+        drop(collection);
+        drop(db);
+    }
+    measurements.sort_by_key(|measurement| measurement.elapsed);
+    Ok(measurements.remove(measurements.len() / 2))
+}
+
 fn slot(hash: &StructuralHash, depth: usize) -> usize {
     let bit_offset = depth.saturating_mul(BRANCH_BITS);
     let byte_index = bit_offset / 8;
@@ -447,7 +480,36 @@ fn run_history(
         }
     }
 
+    drop(collection);
     drop(db);
+    if std::env::var("MTXDB_HAMT_COLD").is_ok_and(|value| value == "1") {
+        let samples = env_usize("MTXDB_HAMT_COLD_SAMPLES", 5).max(1);
+        println!("history={history} cold_samples={samples} eviction=vmtouch");
+        for policy in policies() {
+            for width in query_sizes {
+                let keys = query_keys(records, *width);
+                let sequential = measure_cold_traversal(
+                    &dir,
+                    root.structural_hash,
+                    &keys,
+                    policy.value,
+                    false,
+                    samples,
+                )?;
+                let batched = measure_cold_traversal(
+                    &dir,
+                    root.structural_hash,
+                    &keys,
+                    policy.value,
+                    true,
+                    samples,
+                )?;
+                report(history, policy.name, "cold-seq", *width, &sequential);
+                report(history, policy.name, "cold-batch", *width, &batched);
+            }
+        }
+    }
+
     let _ = fs::remove_dir_all(dir);
     Ok(())
 }
