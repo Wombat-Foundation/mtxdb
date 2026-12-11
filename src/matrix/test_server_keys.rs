@@ -859,7 +859,7 @@ fn a_pinned_key_is_neither_counted_nor_evicted() {
     let (db, root) = open("pinned");
     // All uncorroborated, and `p` ranks last, so only the pin can save it.
     let p = [retired("ed25519:p", b"PPPP", 9_000, 10)];
-    assert!(evictions(&db, &p, 2, 20).is_empty());
+    assert_eq!(evictions(&db, &p, 2, 20), Vec::<Vec<u8>>::new());
     pin_event_keys(&db, b"$one", &[pin("ed25519:p", b"PPPP")]).unwrap();
     let more = [
         retired("ed25519:a", b"AAAA", 9_000, 100),
@@ -877,13 +877,13 @@ fn a_pinned_key_is_neither_counted_nor_evicted() {
 fn pinned_keys_survive_newer_corroborated_keys() {
     let (db, root) = open("pinned-pressure");
     let p = [retired("ed25519:p", b"PPPP", 9_000, 10)];
-    assert!(evictions(&db, &p, 1, 20).is_empty());
+    assert_eq!(evictions(&db, &p, 1, 20), Vec::<Vec<u8>>::new());
     pin_event_keys(&db, b"$one", &[pin("ed25519:p", b"PPPP")]).unwrap();
     let active = [
         observed("ed25519:a", b"AAAA", 9_000),
         observed("ed25519:b", b"BBBB", 9_000),
     ];
-    assert!(evictions(&db, &active, 1, 30).is_empty());
+    assert_eq!(evictions(&db, &active, 1, 30), Vec::<Vec<u8>>::new());
     let old = [
         retired("ed25519:a", b"AAAA", 9_000, 40),
         retired("ed25519:b", b"BBBB", 9_000, 50),
@@ -898,14 +898,14 @@ fn pinned_keys_survive_newer_corroborated_keys() {
 fn a_body_stays_pinned_until_its_last_event_is_released() {
     let (db, root) = open("pin-release");
     let first = [retired("ed25519:p", b"PPPP", 9_000, 10)];
-    assert!(evictions(&db, &first, 1, 20).is_empty());
+    assert_eq!(evictions(&db, &first, 1, 20), Vec::<Vec<u8>>::new());
     let keys = [pin("ed25519:p", b"PPPP")];
     pin_event_keys(&db, b"$one", &keys).unwrap();
     // A retry must not need a second release.
     pin_event_keys(&db, b"$one", &keys).unwrap();
     pin_event_keys(&db, b"$two", &keys).unwrap();
     let a = [retired("ed25519:a", b"AAAA", 9_000, 100)];
-    assert!(evictions(&db, &a, 1, 110).is_empty());
+    assert_eq!(evictions(&db, &a, 1, 110), Vec::<Vec<u8>>::new());
 
     release_event_keys(&db, b"$one").unwrap();
     release_event_keys(&db, b"$one").unwrap();
@@ -917,8 +917,14 @@ fn a_body_stays_pinned_until_its_last_event_is_released() {
     assert_eq!(evictions(&db, &b, 1, 210), [b"ed25519:a".to_vec()]);
 
     release_event_keys(&db, b"$two").unwrap();
-    assert!(read_pinned_keys(db.server_info(), b"o").unwrap().is_empty());
-    assert!(read_pinned_event_ids(db.server_info()).unwrap().is_empty());
+    assert_eq!(
+        read_pinned_keys(db.server_info(), b"o").unwrap(),
+        Vec::<PinnedKey>::new()
+    );
+    assert_eq!(
+        read_pinned_event_ids(db.server_info()).unwrap(),
+        Vec::<Vec<u8>>::new()
+    );
     let c = [retired("ed25519:c", b"CCCC", 9_000, 300)];
     assert_eq!(
         evictions(&db, &c, 1, 310),
@@ -932,7 +938,7 @@ fn a_body_stays_pinned_until_its_last_event_is_released() {
 fn a_body_other_than_the_bound_one_can_be_pinned() {
     let (db, root) = open("pin-alternate");
     let a = [retired("ed25519:a", b"AAAA", 9_000, 10)];
-    assert!(evictions(&db, &a, 1, 20).is_empty());
+    assert_eq!(evictions(&db, &a, 1, 20), Vec::<Vec<u8>>::new());
     attest(&db, "ed25519:a", b"XXXX", 30);
     pin_event_keys(&db, b"$one", &[pin("ed25519:a", b"XXXX")]).unwrap();
     assert_eq!(
@@ -962,14 +968,23 @@ fn a_body_without_a_signed_payload_cannot_be_pinned() {
         pin_event_keys(&db, b"$one", &keys),
         Err(StorageError::NotFound(_))
     ));
-    assert!(read_pinned_keys(db.server_info(), b"o").unwrap().is_empty());
-    assert!(read_pinned_event_ids(db.server_info()).unwrap().is_empty());
+    assert_eq!(
+        read_pinned_keys(db.server_info(), b"o").unwrap(),
+        Vec::<PinnedKey>::new()
+    );
+    assert_eq!(
+        read_pinned_event_ids(db.server_info()).unwrap(),
+        Vec::<Vec<u8>>::new()
+    );
 
     // One body with a payload and one without pins neither.
     attest(&db, "ed25519:a", b"AAAA", 30);
     let both = [pin("ed25519:a", b"AAAA"), pin("ed25519:a", b"XXXX")];
     assert!(pin_event_keys(&db, b"$one", &both).is_err());
-    assert!(read_pinned_keys(db.server_info(), b"o").unwrap().is_empty());
+    assert_eq!(
+        read_pinned_keys(db.server_info(), b"o").unwrap(),
+        Vec::<PinnedKey>::new()
+    );
 
     pin_event_keys(&db, b"$one", &keys).unwrap();
     // Newer payloads that leave the body out must not drop its evidence.
@@ -1102,10 +1117,14 @@ fn declined_payload_is_pending_until_its_pin_moves_it() {
         read_event_pins(db.server_info(), b"$one").unwrap(),
         BTreeSet::from(wanted.clone())
     );
-    assert!(read_pending_payloads(db.server_info(), b"o", 10, max_age)
-        .unwrap()
-        .is_empty());
-    assert!(read_pending_origins(db.server_info()).unwrap().is_empty());
+    assert_eq!(
+        read_pending_payloads(db.server_info(), b"o", 10, max_age).unwrap(),
+        Vec::<PendingPayload>::new()
+    );
+    assert_eq!(
+        read_pending_origins(db.server_info()).unwrap(),
+        Vec::<PendingOrigin>::new()
+    );
     assert_eq!(read_pending_totals(db.server_info()).unwrap(), (0, 0));
     assert!(read_signed_payload_records(db.server_info(), b"o")
         .unwrap()
@@ -1131,7 +1150,7 @@ fn pending_copies_are_refused_when_unexpired_ones_fill_the_limit() {
         };
         update_server_keys(&db, &with_limits(batch, limits)).unwrap()
     };
-    assert!(publish("ed25519:a", b"AAAA").issues.is_empty());
+    assert_eq!(publish("ed25519:a", b"AAAA").issues, Vec::<KeyIssue>::new());
     let declined = publish("ed25519:b", b"BBBB");
     assert!(declined
         .issues
@@ -1174,10 +1193,14 @@ fn pending_copies_expire_and_are_then_unavailable() {
 
     let at = 10_u64.saturating_add(max_age).saturating_add(1);
     assert_eq!(prune_expired_pending(&db, at, max_age).unwrap(), 1);
-    assert!(read_pending_payloads(db.server_info(), b"o", at, max_age)
-        .unwrap()
-        .is_empty());
-    assert!(read_pending_origins(db.server_info()).unwrap().is_empty());
+    assert_eq!(
+        read_pending_payloads(db.server_info(), b"o", at, max_age).unwrap(),
+        Vec::<PendingPayload>::new()
+    );
+    assert_eq!(
+        read_pending_origins(db.server_info()).unwrap(),
+        Vec::<PendingOrigin>::new()
+    );
     assert_eq!(read_pending_totals(db.server_info()).unwrap(), (0, 0));
     assert!(matches!(
         pin_event_keys(&db, b"$late", &[pin("ed25519:b", b"BBBB")]),
@@ -1199,10 +1222,12 @@ fn pending_total_limit_refuses_a_copy_without_removing_history() {
         pending_bytes_total: 1,
         ..KeyLimits::default()
     };
-    assert!(update_server_keys(&db, &with_limits(batch, limits))
-        .unwrap()
-        .issues
-        .is_empty());
+    assert_eq!(
+        update_server_keys(&db, &with_limits(batch, limits))
+            .unwrap()
+            .issues,
+        Vec::<KeyIssue>::new()
+    );
     let keys = [retired("ed25519:b", b"BBBB", 9_000, 10)];
     let mut batch = update("o", KeySighting::Notary, "n", &keys, 20);
     batch.notary = Some(b"payload for ed25519:b");
@@ -1212,9 +1237,10 @@ fn pending_total_limit_refuses_a_copy_without_removing_history() {
         .iter()
         .any(|issue| issue.kind == KeyIssueKind::PayloadNotStored));
     let max_age = KeyLimits::default().pending_max_age_ms;
-    assert!(read_pending_payloads(db.server_info(), b"o", 20, max_age)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        read_pending_payloads(db.server_info(), b"o", 20, max_age).unwrap(),
+        Vec::<PendingPayload>::new()
+    );
     assert_eq!(
         read_signed_payload_records(db.server_info(), b"o")
             .unwrap()
@@ -1313,7 +1339,7 @@ fn admitted_evidence_survives_a_later_update() {
     pin_event_keys_with_evidence(&db, b"$one", &wanted, &offered).unwrap();
     // An update that is not declined is the one that prunes the history.
     let merged = publish_limited(&db, "ed25519:c", b"CCCC", 10);
-    assert!(merged.issues.is_empty());
+    assert_eq!(merged.issues, Vec::<KeyIssue>::new());
     assert_eq!(payload_count(&db), 3);
     release_event_keys(&db, b"$one").unwrap();
     // With no evidence offered, only the stored payload can allow this.
@@ -1333,10 +1359,12 @@ fn evidence_pins_a_body_when_pending_storage_refused_the_copy() {
     let first = [retired("ed25519:a", b"AAAA", 9_000, 10)];
     let mut batch = update("o", KeySighting::Notary, "n", &first, 10);
     batch.notary = Some(b"payload for ed25519:a");
-    assert!(update_server_keys(&db, &with_limits(batch, limits))
-        .unwrap()
-        .issues
-        .is_empty());
+    assert_eq!(
+        update_server_keys(&db, &with_limits(batch, limits))
+            .unwrap()
+            .issues,
+        Vec::<KeyIssue>::new()
+    );
 
     // The history is full and pending storage is too small, so neither keeps
     // the second response.
@@ -1349,9 +1377,10 @@ fn evidence_pins_a_body_when_pending_storage_refused_the_copy() {
         .iter()
         .any(|issue| issue.kind == KeyIssueKind::PayloadNotStored));
     let max_age = KeyLimits::default().pending_max_age_ms;
-    assert!(read_pending_payloads(db.server_info(), b"o", 20, max_age)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        read_pending_payloads(db.server_info(), b"o", 20, max_age).unwrap(),
+        Vec::<PendingPayload>::new()
+    );
     assert_eq!(payload_count(&db), 1);
 
     // The response that was just fetched is enough to prove the pin.
