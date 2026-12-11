@@ -118,6 +118,11 @@ path = "hamt_batch_read.rs"
 harness = false
 
 [[bench]]
+name = "state_overlay_ab"
+path = "state_overlay_ab.rs"
+harness = false
+
+[[bench]]
 name = "compare_external"
 path = "compare_external.rs"
 harness = false
