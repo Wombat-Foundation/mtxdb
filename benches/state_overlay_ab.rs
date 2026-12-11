@@ -352,6 +352,8 @@ fn decode_b_snapshot(bytes: &[u8]) -> Vec<NodeId> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Design {
     A,
+    /// A with B's fold rule: a cumulative checkpoint opens a fresh log scope.
+    AFold,
     B,
 }
 
@@ -359,6 +361,7 @@ impl Design {
     fn label(self) -> &'static str {
         match self {
             Self::A => "A ordered-log",
+            Self::AFold => "A+ckpt log",
             Self::B => "B delta-blobs",
         }
     }
@@ -373,6 +376,8 @@ struct Snap {
     base: NodeId,
     // Design A bookkeeping.
     segments: Vec<([u8; 16], i64)>,
+    /// Entries since the last checkpoint scope (A+ckpt only).
+    a_tail: usize,
     // Design B bookkeeping.
     checkpoint: Option<NodeId>,
     tails: Vec<NodeId>,
@@ -447,17 +452,27 @@ fn build(
         let mut segments = Vec::new();
         let mut checkpoint = None;
         let mut tails = Vec::new();
+        let mut a_tail = 0;
 
         if !rebased {
             let delta_bytes = encode_overlay(&delta);
             match design {
-                Design::A => {
+                Design::A | Design::AFold => {
+                    let parent_tail = parent.map_or(0, |p| p.a_tail);
+                    let fold = design == Design::AFold && parent_tail + 1 >= params.tail;
                     let parent_segments = parent.map(|p| p.segments.clone()).unwrap_or_default();
-                    let continues = parent_segments
+                    let continues = !fold
+                        && parent_segments
                         .last()
                         .is_some_and(|(scope, seq)| branch_tip.get(scope) == Some(seq))
                         && parent.is_some_and(|p| p.base == base);
-                    let (scope, seq) = if continues {
+                    let (scope, seq) = if fold {
+                        // Cumulative checkpoint: a fresh scope supersedes every
+                        // ancestor segment, so reads need no start bound.
+                        branch_counter += 1;
+                        writes.checkpoints += 1;
+                        (hash16(&[&base, &branch_counter.to_be_bytes()]), 1)
+                    } else if continues {
                         let (scope, seq) = *parent_segments.last().expect("segment");
                         segments = parent_segments[..parent_segments.len() - 1].to_vec();
                         (scope, seq + 1)
@@ -469,6 +484,12 @@ fn build(
                     };
                     segments.push((scope, seq));
                     branch_tip.insert(scope, seq);
+                    a_tail = if fold { 0 } else { parent_tail + 1 };
+                    let delta_bytes = if fold {
+                        encode_overlay(&overlay)
+                    } else {
+                        delta_bytes
+                    };
                     let payload_id = hash16(&[&scope, &seq.to_be_bytes()]);
                     txn.put(
                         ShardType::State,
@@ -519,7 +540,7 @@ fn build(
         }
 
         let record = match design {
-            Design::A => encode_a_snapshot(&base, &segments),
+            Design::A | Design::AFold => encode_a_snapshot(&base, &segments),
             Design::B => encode_b_snapshot(&base, checkpoint, &tails),
         };
         logical += record.len() as u64;
@@ -543,6 +564,7 @@ fn build(
             tag: commit.tag,
             base,
             segments,
+            a_tail,
             checkpoint,
             tails,
         });
@@ -585,7 +607,7 @@ fn read_overlay(
         .expect("read snapshot")
         .expect("snapshot present");
     let ids: Vec<NodeId> = match design {
-        Design::A => {
+        Design::A | Design::AFold => {
             let mut ids = Vec::new();
             for (scope, up_to) in decode_a_snapshot(&record.bytes) {
                 let end = ScopedSeqKey::new(scope, up_to, i64::MAX, [0xFF; 16], [0xFF; 32]);
@@ -735,8 +757,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for workload in workloads(params) {
         println!("\n== {} ({} commits)", workload.name, workload.commits.len());
-        for design in [Design::A, Design::B] {
-            let dir = root.join(format!("{}-{}", workload.name, design.label().as_bytes()[0] as char));
+        for design in [Design::A, Design::AFold, Design::B] {
+            let dir = root.join(format!("{}-{}", workload.name, design.label().replace([' ', '+'], "_")));
             let db = Database::open(dir.clone())?;
             let built = build(&db, design, &workload, params)?;
             let w = built.writes;
