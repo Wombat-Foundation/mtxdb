@@ -61,14 +61,14 @@ fn record_round_trips_through_encode_decode() {
     let instance = StateGroupInstance {
         parents: vec![parent(2), parent(1)],
         lthash: lthash(9),
-        root_id: parent(7),
+        representation: StateRepresentation::Materialized { root_id: parent(7) },
         derivation: DERIVATION,
     };
     let bytes = encode_state_group_record(&instance);
     assert_eq!(&bytes[..5], b"STGP\x01");
     let decoded = decode_state_group_record(&bytes).unwrap();
     assert_eq!(decoded.lthash, instance.lthash);
-    assert_eq!(decoded.root_id, instance.root_id);
+    assert_eq!(decoded.representation, instance.representation);
     assert_eq!(decoded.parents, vec![parent(1), parent(2)]);
     assert_eq!(decoded.id(ROOM), instance.id(ROOM));
 }
@@ -78,13 +78,13 @@ fn record_encoding_canonicalizes_parent_order_and_duplicates() {
     let a = StateGroupInstance {
         parents: vec![parent(1), parent(2)],
         lthash: lthash(9),
-        root_id: parent(7),
+        representation: StateRepresentation::Materialized { root_id: parent(7) },
         derivation: DERIVATION,
     };
     let b = StateGroupInstance {
         parents: vec![parent(2), parent(1), parent(1)],
         lthash: lthash(9),
-        root_id: parent(7),
+        representation: StateRepresentation::Materialized { root_id: parent(7) },
         derivation: DERIVATION,
     };
     assert_eq!(encode_state_group_record(&a), encode_state_group_record(&b));
@@ -97,7 +97,7 @@ fn record_decode_rejects_malformed_input() {
     let mut wrong_version = encode_state_group_record(&StateGroupInstance {
         parents: vec![],
         lthash: lthash(1),
-        root_id: parent(2),
+        representation: StateRepresentation::Materialized { root_id: parent(2) },
         derivation: DERIVATION,
     });
     wrong_version[4] = 0x00;
@@ -105,7 +105,7 @@ fn record_decode_rejects_malformed_input() {
     let mut bad_resolver = encode_state_group_record(&StateGroupInstance {
         parents: vec![],
         lthash: lthash(1),
-        root_id: parent(2),
+        representation: StateRepresentation::Materialized { root_id: parent(2) },
         derivation: DERIVATION,
     });
     bad_resolver[5] = 0xff;
@@ -113,7 +113,7 @@ fn record_decode_rejects_malformed_input() {
     let mut bad_trust = encode_state_group_record(&StateGroupInstance {
         parents: vec![],
         lthash: lthash(1),
-        root_id: parent(2),
+        representation: StateRepresentation::Materialized { root_id: parent(2) },
         derivation: DERIVATION,
     });
     bad_trust[6] = 0xff;
@@ -121,7 +121,7 @@ fn record_decode_rejects_malformed_input() {
     let truncated = &encode_state_group_record(&StateGroupInstance {
         parents: vec![parent(1)],
         lthash: lthash(1),
-        root_id: parent(2),
+        representation: StateRepresentation::Materialized { root_id: parent(2) },
         derivation: DERIVATION,
     })[..20];
     assert!(decode_state_group_record(truncated).is_err());
@@ -158,7 +158,7 @@ fn instance_struct_id_matches_free_function() {
     let instance = StateGroupInstance {
         parents: vec![parent(1), parent(2)],
         lthash: lthash(9),
-        root_id: parent(7),
+        representation: StateRepresentation::Materialized { root_id: parent(7) },
         derivation: DERIVATION,
     };
     assert_eq!(
@@ -232,7 +232,7 @@ fn derivation_tags_round_trip_through_the_record() {
     let instance = StateGroupInstance {
         parents: vec![parent(3)],
         lthash: lthash(4),
-        root_id: parent(5),
+        representation: StateRepresentation::Materialized { root_id: parent(5) },
         derivation: StateGroupDerivation::new(
             StateGroupResolver::V2_1,
             StateGroupTrust::ValidatedImport,
@@ -258,4 +258,58 @@ fn derivation_strings_are_stable() {
     );
     assert_eq!(StateGroupResolver::FirstParent.as_str(), "first-parent");
     assert_eq!(StateGroupTrust::Replay.as_str(), "replay");
+}
+
+#[test]
+fn overlay_record_round_trips_as_version_two() {
+    let instance = StateGroupInstance {
+        parents: vec![parent(1)],
+        lthash: lthash(9),
+        representation: StateRepresentation::Overlay(StateOverlayRef {
+            base_root_id: parent(4),
+            checkpoint_id: Some(parent(5)),
+            window_ids: vec![parent(6), parent(7)],
+            tail_delta_ids: vec![parent(8)],
+        }),
+        derivation: DERIVATION,
+    };
+    let bytes = encode_state_group_record(&instance);
+    assert_eq!(&bytes[..5], b"STGP\x02");
+    let decoded = decode_state_group_record(&bytes).unwrap();
+    assert_eq!(decoded, instance);
+    assert_eq!(decoded.materialized_root_id(), None);
+    assert_eq!(
+        decoded.overlay().unwrap().payload_ids(),
+        vec![parent(5), parent(6), parent(7), parent(8)]
+    );
+}
+
+#[test]
+fn overlay_record_rejects_overlong_tail_and_bad_representation() {
+    let overlong = StateGroupInstance {
+        parents: vec![],
+        lthash: lthash(1),
+        representation: StateRepresentation::Overlay(StateOverlayRef {
+            base_root_id: parent(2),
+            checkpoint_id: None,
+            window_ids: vec![],
+            tail_delta_ids: vec![parent(3); STATE_OVERLAY_TAIL_LIMIT],
+        }),
+        derivation: DERIVATION,
+    };
+    assert!(decode_state_group_record(&encode_state_group_record(&overlong)).is_err());
+
+    let valid = StateGroupInstance {
+        parents: vec![],
+        lthash: lthash(1),
+        representation: StateRepresentation::Overlay(StateOverlayRef::new(parent(2))),
+        derivation: DERIVATION,
+    };
+    let mut bytes = encode_state_group_record(&valid);
+    let tag_index = 9 + 32;
+    bytes[tag_index] = 0x7f;
+    assert!(decode_state_group_record(&bytes).is_err());
+    let mut truncated = encode_state_group_record(&valid);
+    truncated.pop();
+    assert!(decode_state_group_record(&truncated).is_err());
 }

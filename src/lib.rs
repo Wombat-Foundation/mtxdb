@@ -176,6 +176,9 @@ pub mod state_group;
 /// integrations.
 #[path = "matrix/state_hamt.rs"]
 pub mod state_hamt;
+/// Immutable B+win state-overlay records and snapshot publication.
+#[path = "matrix/state_overlay.rs"]
+pub mod state_overlay;
 /// Core node/storage types and the top-level `StorageEngine`.
 #[path = "engine/storage.rs"]
 pub mod storage;
@@ -283,9 +286,18 @@ pub use shard::{LockHolderInfo, ShardPool};
 pub use state_group::{
     decode_state_group_record, encode_state_group_record, state_group_collection_id,
     state_group_instance_full_id, state_group_instance_id, StateGroupDerivation, StateGroupId,
-    StateGroupInstance, StateGroupRelation, StateGroupResolver, StateGroupTrust,
-    STATE_GROUP_DOMAIN_PREFIX, STATE_GROUP_RECORD_MAGIC, STATE_GROUP_RECORD_VERSION,
-    STATE_LATTICE_KEYFRAME_HOPS,
+    StateGroupInstance, StateGroupRelation, StateGroupResolver, StateGroupTrust, StateOverlayRef,
+    StateRepresentation, STATE_GROUP_DOMAIN_PREFIX, STATE_GROUP_OVERLAY_RECORD_VERSION,
+    STATE_GROUP_RECORD_MAGIC, STATE_GROUP_RECORD_VERSION, STATE_LATTICE_KEYFRAME_HOPS,
+    STATE_OVERLAY_TAIL_LIMIT, STATE_OVERLAY_WINDOW_SIZE,
+};
+pub use state_overlay::{
+    commit_state_overlay_snapshot, decode_state_overlay_checkpoint, decode_state_overlay_delta,
+    decode_state_overlay_window, encode_state_overlay_checkpoint, encode_state_overlay_delta,
+    encode_state_overlay_window, extract_state_overlay_edges, load_state_overlay_map,
+    prepare_state_overlay_checkpoint, prepare_state_overlay_commit, PreparedStateOverlay,
+    StateOverlay, STATE_OVERLAY_CHECKPOINT_MAGIC, STATE_OVERLAY_DELTA_MAGIC,
+    STATE_OVERLAY_RECORD_VERSION, STATE_OVERLAY_WINDOW_MAGIC,
 };
 pub use storage::{
     content_digest, Digest32, DigestAlgorithm, DigestHasher, NodeData, NodeId, StorageEngine,

@@ -124,14 +124,14 @@ mod tests {
         let parent_group = StateGroupInstance {
             parents: Vec::new(),
             lthash: built.state_group_id,
-            root_id,
+            representation: mtxdb::StateRepresentation::Materialized { root_id },
             derivation,
         };
         let parent_id = [0xA1; 16];
         let child_group = StateGroupInstance {
             parents: vec![parent_id],
             lthash: built.state_group_id,
-            root_id,
+            representation: mtxdb::StateRepresentation::Materialized { root_id },
             derivation,
         };
         let child_id = [0xA2; 16];
@@ -714,7 +714,9 @@ mod tests {
         let base_record = StateGroupInstance {
             parents: Vec::new(),
             lthash: base_id,
-            root_id: base_root_id,
+            representation: mtxdb::StateRepresentation::Materialized {
+                root_id: base_root_id,
+            },
             derivation: StateGroupDerivation::new(
                 StateGroupResolver::V2,
                 StateGroupTrust::TrustedImport,
@@ -756,7 +758,7 @@ mod tests {
             let record = StateGroupInstance {
                 parents: vec![parent],
                 lthash,
-                root_id,
+                representation: mtxdb::StateRepresentation::Materialized { root_id },
                 derivation,
             };
             stgp_records.push((

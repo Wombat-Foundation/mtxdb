@@ -208,7 +208,9 @@ fn scan_decodes_a_state_group_instance() {
     let instance = mtxdb::StateGroupInstance {
         parents: vec![[0x11; 16], [0x22; 16]],
         lthash: [0x33; 32],
-        root_id: [0x44; 16],
+        representation: mtxdb::StateRepresentation::Materialized {
+            root_id: [0x44; 16],
+        },
         derivation: mtxdb::StateGroupDerivation::new(
             mtxdb::StateGroupResolver::V2,
             mtxdb::StateGroupTrust::TrustedImport,
@@ -12372,7 +12374,7 @@ fn state_member_lookup_reports_missing_and_malformed_auth_forward_records() {
     let group = mtxdb::StateGroupInstance {
         parents: Vec::new(),
         lthash: built.state_group_id,
-        root_id,
+        representation: mtxdb::StateRepresentation::Materialized { root_id },
         derivation: mtxdb::StateGroupDerivation::new(
             mtxdb::StateGroupResolver::V2,
             mtxdb::StateGroupTrust::TrustedImport,

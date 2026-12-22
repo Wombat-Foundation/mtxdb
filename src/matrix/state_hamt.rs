@@ -64,6 +64,12 @@ impl From<StorageError> for StateHamtError {
     }
 }
 
+impl From<std::io::Error> for StateHamtError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(StorageError::Io(error))
+    }
+}
+
 /// A materialized room state HAMT: its encoded root record and every
 /// content-addressed node reachable from it.
 pub struct BuiltStateHamt {
@@ -235,7 +241,20 @@ pub fn state_hamt_root_node_id(namespace: &str, state_group_id: &[u8; 32]) -> [u
 pub fn extract_state_edges(data: &[u8]) -> Option<Vec<[u8; 16]>> {
     if let Ok(instance) = crate::decode_state_group_record(data) {
         let mut edges = instance.parents;
-        edges.push(instance.root_id);
+        match &instance.representation {
+            crate::StateRepresentation::Materialized { root_id } => edges.push(*root_id),
+            crate::StateRepresentation::Overlay(overlay) => {
+                edges.push(overlay.base_root_id);
+                if let Some(checkpoint) = overlay.checkpoint_id {
+                    edges.push(checkpoint);
+                }
+                edges.extend(overlay.window_ids.iter().copied());
+                edges.extend(overlay.tail_delta_ids.iter().copied());
+            }
+        }
+        return Some(edges);
+    }
+    if let Some(edges) = crate::state_overlay::extract_state_overlay_edges(data) {
         return Some(edges);
     }
     if let Some(edges) = hamt_store::node_edges::<StateHamtKey, String>(data) {
@@ -322,19 +341,34 @@ impl<'a> StateHamtReader<'a> {
     }
 }
 
+/// Unkeyed `LtHash` digest over a state entry set.
+#[must_use]
+pub fn state_entries_lthash(entries: &[StateEntry]) -> [u8; 32] {
+    let mut lattice = LtHash::default();
+    for (event_type, state_key, event_id) in entries {
+        lattice.insert(event_type, state_key, event_id);
+    }
+    lattice.digest()
+}
+
 /// Load the full state set of a persisted state group.
 ///
-/// Returns `None` when the group has no `STGP` record or no materialized root
-/// (an unresolved group). A present group missing a node is an error: its root
-/// claims content that is not durable.
+/// Materialized groups read their `MTHR` root directly. Overlay groups load the
+/// base root, apply the snapshot's checkpoint/window/tail overlay (including
+/// tombstones), and verify the result against the snapshot's final `LtHash`.
+///
+/// Returns `None` when the group has no `STGP` record or a materialized group
+/// has no rooted record (an unresolved group). A present group missing a node
+/// or overlay payload is an error: its record claims content that is not
+/// durable.
 ///
 /// A loaded group is *complete* by construction: the writer suppresses
 /// publication whenever the state computation fell back or an event's base was
 /// missing history, so no incomplete group is ever stored.
 ///
 /// # Errors
-/// Returns an error for an unreadable record or a root that references a
-/// missing or corrupt node.
+/// Returns an error for an unreadable record, a missing or corrupt node, or a
+/// missing or malformed overlay payload.
 pub fn load_state_group_entries(
     store: &PackfileStorage,
     room_id: &str,
@@ -355,25 +389,157 @@ pub fn load_state_group_entries(
     let Some(mut reader) = StateHamtReader::new(store, room_id) else {
         return Ok(None);
     };
-    let Some(root) = store.get(&reader.collection(), &instance.root_id)? else {
-        return Ok(None);
-    };
-    let Some(decoded) = decode_state_hamt_root(&root.bytes) else {
-        return Err(StateHamtError::InvalidRecord(format!(
-            "state-group root {} is not an MTHR v1 record",
-            hex(&instance.root_id)
-        )));
-    };
-    if decoded.state_group_id != instance.lthash {
-        return Err(StateHamtError::InvalidRecord(format!(
-            "state-group root {} does not match its STGP lattice digest",
-            hex(&instance.root_id)
-        )));
+    match &instance.representation {
+        crate::StateRepresentation::Materialized { root_id } => {
+            let Some(root) = store.get(&reader.collection(), root_id)? else {
+                return Ok(None);
+            };
+            let Some(decoded) = decode_state_hamt_root(&root.bytes) else {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "state-group root {} is not an MTHR v1 record",
+                    hex(root_id)
+                )));
+            };
+            if decoded.state_group_id != instance.lthash {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "state-group root {} does not match its STGP lattice digest",
+                    hex(root_id)
+                )));
+            }
+            Ok(Some(reader.collect_entries(&decoded.root_hash)?))
+        }
+        crate::StateRepresentation::Overlay(overlay) => {
+            let Some(base_root) = store.get(&reader.collection(), &overlay.base_root_id)? else {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "overlay base root {} is missing",
+                    hex(&overlay.base_root_id)
+                )));
+            };
+            let Some(decoded) = decode_state_hamt_root(&base_root.bytes) else {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "overlay base root {} is not an MTHR v1 record",
+                    hex(&overlay.base_root_id)
+                )));
+            };
+            let base_entries = reader.collect_entries(&decoded.root_hash)?;
+            let base_lthash = state_entries_lthash(&base_entries);
+            if decoded.state_group_id != base_lthash {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "overlay base root {} does not match its MTHR lattice digest",
+                    hex(&overlay.base_root_id)
+                )));
+            }
+            let overlay_map =
+                crate::state_overlay::load_state_overlay_map(store, room_id, overlay)?;
+            let mut state: std::collections::BTreeMap<(String, String), String> = base_entries
+                .into_iter()
+                .map(|(event_type, state_key, event_id)| ((event_type, state_key), event_id))
+                .collect();
+            for ((event_type, state_key), value) in overlay_map {
+                match value {
+                    Some(event_id) => {
+                        state.insert((event_type, state_key), event_id);
+                    }
+                    None => {
+                        state.remove(&(event_type, state_key));
+                    }
+                }
+            }
+            let entries: Vec<StateEntry> = state
+                .into_iter()
+                .map(|((event_type, state_key), event_id)| (event_type, state_key, event_id))
+                .collect();
+            if state_entries_lthash(&entries) != instance.lthash {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "state-group {} overlay does not match its STGP lattice digest",
+                    hex(state_group_id)
+                )));
+            }
+            Ok(Some(entries))
+        }
     }
-    Ok(Some(reader.collect_entries(&decoded.root_hash)?))
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// Read one state entry from a persisted state group, applying any overlay.
+///
+/// The outer `None` means the group is absent or unresolved; `Some(None)` means
+/// the requested key is deleted/absent from the final state.
+///
+/// # Errors
+/// Returns an error for a malformed group, root, or overlay payload.
+pub fn load_state_group_entry(
+    store: &PackfileStorage,
+    room_id: &str,
+    state_group_id: &[u8; 16],
+    event_type: &str,
+    state_key: &str,
+) -> Result<Option<Option<String>>, StateHamtError> {
+    let Some(stgp_collection) = crate::state_group_collection_id(room_id) else {
+        return Ok(None);
+    };
+    let Some(group) = store.get(&stgp_collection, state_group_id)? else {
+        return Ok(None);
+    };
+    let instance = crate::decode_state_group_record(&group.bytes).map_err(|error| {
+        StateHamtError::InvalidRecord(format!(
+            "invalid state-group record {}: {error}",
+            hex(state_group_id)
+        ))
+    })?;
+    let Some(mut reader) = StateHamtReader::new(store, room_id) else {
+        return Ok(None);
+    };
+    match &instance.representation {
+        crate::StateRepresentation::Materialized { root_id } => {
+            let Some(root) = store.get(&reader.collection(), root_id)? else {
+                return Ok(None);
+            };
+            let Some(decoded) = decode_state_hamt_root(&root.bytes) else {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "state-group root {} is not an MTHR v1 record",
+                    hex(root_id)
+                )));
+            };
+            if decoded.state_group_id != instance.lthash {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "state-group root {} does not match its STGP lattice digest",
+                    hex(root_id)
+                )));
+            }
+            Ok(Some(reader.get(
+                &decoded.root_hash,
+                event_type,
+                state_key,
+            )?))
+        }
+        crate::StateRepresentation::Overlay(overlay) => {
+            let overlay_map =
+                crate::state_overlay::load_state_overlay_map(store, room_id, overlay)?;
+            if let Some(value) = overlay_map.get(&(event_type.to_owned(), state_key.to_owned())) {
+                return Ok(Some(value.clone()));
+            }
+            let Some(base_root) = store.get(&reader.collection(), &overlay.base_root_id)? else {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "overlay base root {} is missing",
+                    hex(&overlay.base_root_id)
+                )));
+            };
+            let Some(decoded) = decode_state_hamt_root(&base_root.bytes) else {
+                return Err(StateHamtError::InvalidRecord(format!(
+                    "overlay base root {} is not an MTHR v1 record",
+                    hex(&overlay.base_root_id)
+                )));
+            };
+            Ok(Some(reader.get(
+                &decoded.root_hash,
+                event_type,
+                state_key,
+            )?))
+        }
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use fmt::Write as _;
     bytes.iter().fold(
         String::with_capacity(bytes.len().saturating_mul(2)),

@@ -2106,7 +2106,12 @@ fn decode_state_group(bytes: &[u8]) -> Option<Vec<u8>> {
         hex::encode(instance.lthash)
     )
     .unwrap();
-    writeln!(out, "  STAT root id: 0x{}", hex::encode(instance.root_id)).unwrap();
+    writeln!(
+        out,
+        "  STAT root id: 0x{}",
+        hex::encode(instance.representation.primary_id())
+    )
+    .unwrap();
     writeln!(out, "  derivation: {}", instance.derivation.as_str()).unwrap();
     Some(out)
 }
@@ -7022,15 +7027,13 @@ fn collection_metadata_for(
 
 /// Build and persist the state HAMTs and `STGP` derivation records for a room.
 ///
-/// `STAT` content is materialized once per distinct state `LtHash`; every
-/// derivation, including merges that reach the same state through different
-/// parents, gets its own `STGP` record whose id is derived from the sorted
-/// parent instance ids and the `LtHash`. Returns the number of records written.
-/// Node ids are the first 16 bytes of each node's structural hash; roots use a
-/// domain-separated id derived from the room and `LtHash`, so roots and
-/// structural-hash nodes cannot collide. A record already present with
-/// identical bytes is skipped; a different value under the same id is a hard
-/// error.
+/// Eligible single-parent histories append immutable state deltas to a B+win
+/// overlay, folding every 64 deltas into a cumulative checkpoint. Joins whose
+/// parents share one base root publish a merged checkpoint; other joins and
+/// parents outside this batch fall back to a materialized HAMT. Every
+/// derivation gets its own `STGP` record. Returns the number of records written.
+/// A record already present with identical bytes is skipped; a different value
+/// under the same id is a hard error.
 #[allow(clippy::too_many_lines)]
 fn materialize_state_hamts(
     state_store: &PackfileStorage,
@@ -7044,120 +7047,305 @@ fn materialize_state_hamts(
         return Ok(0);
     };
     let room_prefix = crate::state_hamt::room_hamt_prefix(room_id);
+    prepare_state_collection(state_store, &stat_collection, &state_hamt_metadata(room_id))?;
+    prepare_state_collection(
+        state_store,
+        &stgp_collection,
+        &state_group_metadata(room_id),
+    )?;
 
-    let mut seen_stat: HashMap<[u8; 16], bytes::Bytes> = HashMap::new();
-    let mut stat_records: Vec<(NodeId, NodeData)> = Vec::new();
-    let mut seen_stgp: HashMap<[u8; 16], bytes::Bytes> = HashMap::new();
-    let mut stgp_records: Vec<(NodeId, NodeData)> = Vec::new();
-    let mut content_done: HashSet<[u8; 32]> = HashSet::new();
-
-    // A group's content is immutable and addressed by its lattice digest, so a
-    // root that already exists means every node under it was already written.
-    // Rebuilding the tree to discover that is the dominant per-file cost when
-    // the same room arrives in many chunks: check the roots in one batch first
-    // and skip the build for content this store already has.
-    let mut existing_roots: HashSet<NodeId> = HashSet::new();
-    if !instances.is_empty() && state_store.collection_exists(&stat_collection) {
-        let mut root_ids = Vec::with_capacity(instances.len());
-        let mut seen_content = HashSet::with_capacity(instances.len());
-        for instance in instances.values() {
-            if instance.set.entries.is_empty() || !seen_content.insert(instance.lthash) {
-                continue;
-            }
-            root_ids.push(crate::state_hamt::state_hamt_root_node_id(
-                room_id,
-                &instance.lthash,
-            ));
-        }
-        for (node, record) in root_ids
-            .iter()
-            .zip(state_store.get_many(&stat_collection, &root_ids)?)
-        {
-            if record.is_some() {
-                existing_roots.insert(*node);
-            }
-        }
-    }
-
-    for (instance_id, instance) in instances {
+    // Parent references must be durable before a child can publish its overlay
+    // snapshot. Sort the in-batch DAG topologically; parents outside this batch
+    // use the conservative materialized representation below.
+    let mut pending: Vec<[u8; 16]> = instances.keys().copied().collect();
+    pending.sort_unstable();
+    let mut done = HashSet::with_capacity(pending.len());
+    let mut representations: HashMap<[u8; 16], mtxdb::StateRepresentation> =
+        HashMap::with_capacity(pending.len());
+    let mut overlay_bases: HashMap<[u8; 16], (NodeId, StateSet)> =
+        HashMap::with_capacity(pending.len());
+    let mut external_parent_states: HashMap<[u8; 16], StateSet> = HashMap::new();
+    let mut written = 0_usize;
+    while !pending.is_empty() {
+        let Some(position) = pending.iter().position(|id| {
+            instances[id]
+                .parents
+                .iter()
+                .all(|parent| !instances.contains_key(parent) || done.contains(parent))
+        }) else {
+            bail!("state-group instance dependency cycle in room {room_id}");
+        };
+        let instance_id = pending.remove(position);
+        let instance = &instances[&instance_id];
         if instance.set.entries.is_empty() {
+            done.insert(instance_id);
             continue;
         }
-        let content_root = crate::state_hamt::state_hamt_root_node_id(room_id, &instance.lthash);
-        if content_done.insert(instance.lthash) && !existing_roots.contains(&content_root) {
-            let mut entries: Vec<(String, String, String)> = instance
-                .set
-                .entries
+
+        // An existing snapshot is authoritative because storage layout does
+        // not participate in state-group identity.
+        if let Some(existing) = state_store.get(&stgp_collection, &instance_id)? {
+            let decoded = mtxdb::decode_state_group_record(&existing.bytes)
+                .map_err(|error| anyhow!("invalid existing STGP record: {error}"))?;
+            if decoded.lthash != instance.lthash {
+                bail!("existing state-group id has a different lattice digest");
+            }
+            if let mtxdb::StateRepresentation::Materialized { root_id } = decoded.representation {
+                overlay_bases.insert(instance_id, (root_id, instance.set.clone()));
+                representations.insert(
+                    instance_id,
+                    mtxdb::StateRepresentation::Materialized { root_id },
+                );
+            } else {
+                representations.insert(instance_id, decoded.representation);
+                if instance.parents.len() == 1 {
+                    if let Some(base) = overlay_bases.get(&instance.parents[0]).cloned() {
+                        overlay_bases.insert(instance_id, base);
+                    }
+                }
+            }
+            done.insert(instance_id);
+            continue;
+        }
+
+        if instance.parents.len() == 1 && !representations.contains_key(&instance.parents[0]) {
+            let parent_id = instance.parents[0];
+            if let Some(record) = state_store.get(&stgp_collection, &parent_id)? {
+                let parent_record = mtxdb::decode_state_group_record(&record.bytes)
+                    .map_err(|error| anyhow!("invalid parent STGP record: {error}"))?;
+                if let Some(parent_state) =
+                    load_state_set_for_group(state_store, room_id, &parent_id)?
+                {
+                    match &parent_record.representation {
+                        mtxdb::StateRepresentation::Materialized { root_id } => {
+                            overlay_bases.insert(parent_id, (*root_id, parent_state.clone()));
+                        }
+                        mtxdb::StateRepresentation::Overlay(overlay) => {
+                            if let Some(base_state) = load_state_set_for_root(
+                                state_store,
+                                room_id,
+                                &overlay.base_root_id,
+                            )? {
+                                overlay_bases.insert(parent_id, (overlay.base_root_id, base_state));
+                            }
+                        }
+                    }
+                    representations.insert(parent_id, parent_record.representation);
+                    external_parent_states.insert(parent_id, parent_state);
+                }
+            }
+        }
+
+        let parent_plan = if instance.parents.len() == 1 {
+            let parent_id = instance.parents[0];
+            representations.get(&parent_id).and_then(|representation| {
+                let has_base = matches!(
+                    representation,
+                    mtxdb::StateRepresentation::Materialized { .. }
+                ) || overlay_bases.contains_key(&parent_id);
+                let parent_state = instances
+                    .get(&parent_id)
+                    .map(|parent| &parent.set)
+                    .or_else(|| external_parent_states.get(&parent_id));
+                parent_state
+                    .filter(|_| has_base)
+                    .map(|parent_state| (parent_id, parent_state, representation))
+            })
+        } else {
+            None
+        };
+
+        let join_base = if instance.parents.len() > 1 {
+            let candidates: Vec<_> = instance
+                .parents
                 .iter()
-                .map(|((event_type, state_key), event_id)| {
-                    (event_type.clone(), state_key.clone(), event_id.clone())
+                .filter_map(|parent_id| match representations.get(parent_id) {
+                    Some(mtxdb::StateRepresentation::Overlay(overlay)) => overlay_bases
+                        .get(parent_id)
+                        .filter(|(root_id, _)| *root_id == overlay.base_root_id)
+                        .map(|(root_id, base_state)| (*root_id, base_state)),
+                    _ => None,
                 })
                 .collect();
-            entries.sort();
-            let built = crate::state_hamt::build_state_hamt(room_id, &room_prefix, &entries)
-                .map_err(|error| anyhow!(error))?;
-            if built.state_group_id != instance.lthash {
-                bail!("state HAMT digest mismatch for room {room_id}");
+            if let Some((root_id, base_state)) = candidates.first().copied() {
+                if candidates.len() == instance.parents.len()
+                    && candidates.iter().skip(1).all(|(other_root, other_state)| {
+                        *other_root == root_id && other_state.entries == base_state.entries
+                    })
+                {
+                    Some((root_id, base_state.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            for (hash, node_bytes) in built.nodes {
-                let mut id = [0u8; 16];
-                id.copy_from_slice(&hash[..16]);
-                push_hamt_record(
-                    &mut seen_stat,
-                    &mut stat_records,
-                    id,
-                    bytes::Bytes::from(node_bytes),
-                )?;
-            }
-            let root_node =
-                crate::state_hamt::state_hamt_root_node_id(room_id, &built.state_group_id);
-            push_hamt_record(
-                &mut seen_stat,
-                &mut stat_records,
-                root_node,
-                bytes::Bytes::from(built.root_record),
-            )?;
-        }
+        } else {
+            None
+        };
+
+        let (representation, next_overlay_base) =
+            if let Some((parent_id, parent_state, parent_representation)) = parent_plan {
+                let base = match parent_representation {
+                    mtxdb::StateRepresentation::Materialized { root_id } => {
+                        mtxdb::StateOverlayRef::new(*root_id)
+                    }
+                    mtxdb::StateRepresentation::Overlay(overlay) => overlay.clone(),
+                };
+                let mutation = state_overlay_diff(parent_state, &instance.set);
+                let prepared =
+                    mtxdb::prepare_state_overlay_commit(state_store, room_id, &base, &mutation)?;
+                let records: Vec<(NodeId, NodeData)> = prepared
+                    .records
+                    .iter()
+                    .map(|(id, bytes)| (*id, NodeData::new(bytes::Bytes::copy_from_slice(bytes))))
+                    .collect();
+                let records = filter_new_records(state_store, &stat_collection, records)?;
+                if !records.is_empty() {
+                    state_store.put_many(&stat_collection, &records)?;
+                    written = written.saturating_add(records.len());
+                }
+                let next_base = match parent_representation {
+                    mtxdb::StateRepresentation::Materialized { root_id } => {
+                        (*root_id, parent_state.clone())
+                    }
+                    mtxdb::StateRepresentation::Overlay(_) => overlay_bases[&parent_id].clone(),
+                };
+                (
+                    mtxdb::StateRepresentation::Overlay(prepared.reference),
+                    Some(next_base),
+                )
+            } else if let Some((base_root_id, base_state)) = join_base {
+                let mutation = state_overlay_diff(&base_state, &instance.set);
+                let prepared = mtxdb::prepare_state_overlay_checkpoint(base_root_id, &mutation);
+                let records: Vec<(NodeId, NodeData)> = prepared
+                    .records
+                    .iter()
+                    .map(|(id, bytes)| (*id, NodeData::new(bytes::Bytes::copy_from_slice(bytes))))
+                    .collect();
+                let records = filter_new_records(state_store, &stat_collection, records)?;
+                if !records.is_empty() {
+                    state_store.put_many(&stat_collection, &records)?;
+                    written = written.saturating_add(records.len());
+                }
+                (
+                    mtxdb::StateRepresentation::Overlay(prepared.reference),
+                    Some((base_root_id, base_state)),
+                )
+            } else {
+                let hamt_root =
+                    crate::state_hamt::state_hamt_root_node_id(room_id, &instance.lthash);
+                if state_store.get(&stat_collection, &hamt_root)?.is_none() {
+                    let mut entries: Vec<(String, String, String)> = instance
+                        .set
+                        .entries
+                        .iter()
+                        .map(|((event_type, state_key), event_id)| {
+                            (event_type.clone(), state_key.clone(), event_id.clone())
+                        })
+                        .collect();
+                    entries.sort();
+                    let built =
+                        crate::state_hamt::build_state_hamt(room_id, &room_prefix, &entries)
+                            .map_err(|error| anyhow!(error))?;
+                    if built.state_group_id != instance.lthash {
+                        bail!("state HAMT digest mismatch for room {room_id}");
+                    }
+                    let mut records = Vec::with_capacity(built.nodes.len().saturating_add(1));
+                    for (hash, node_bytes) in built.nodes {
+                        let mut id = [0_u8; 16];
+                        id.copy_from_slice(&hash[..16]);
+                        records.push((id, NodeData::new(bytes::Bytes::from(node_bytes))));
+                    }
+                    records.push((
+                        hamt_root,
+                        NodeData::new(bytes::Bytes::from(built.root_record)),
+                    ));
+                    let records = filter_new_records(state_store, &stat_collection, records)?;
+                    if !records.is_empty() {
+                        state_store.put_many(&stat_collection, &records)?;
+                        written = written.saturating_add(records.len());
+                    }
+                }
+                (
+                    mtxdb::StateRepresentation::Materialized { root_id: hamt_root },
+                    Some((hamt_root, instance.set.clone())),
+                )
+            };
 
         let record = mtxdb::StateGroupInstance {
             parents: instance.parents.clone(),
             lthash: instance.lthash,
-            root_id: crate::state_hamt::state_hamt_root_node_id(room_id, &instance.lthash),
+            representation: representation.clone(),
             derivation: instance.derivation,
         };
-        push_hamt_record(
-            &mut seen_stgp,
-            &mut stgp_records,
-            *instance_id,
-            bytes::Bytes::from(mtxdb::encode_state_group_record(&record)),
-        )?;
-    }
-
-    let stat_records = if stat_records.is_empty() {
-        Vec::new()
-    } else {
-        prepare_state_collection(state_store, &stat_collection, &state_hamt_metadata(room_id))?;
-        let records = filter_new_records(state_store, &stat_collection, stat_records)?;
-        if !records.is_empty() {
-            state_store.put_many(&stat_collection, &records)?;
-        }
-        records
-    };
-    let stgp_records = if stgp_records.is_empty() {
-        Vec::new()
-    } else {
-        prepare_state_collection(
-            state_store,
-            &stgp_collection,
-            &state_group_metadata(room_id),
-        )?;
-        let records = filter_new_records(state_store, &stgp_collection, stgp_records)?;
+        let snapshot = (
+            instance_id,
+            NodeData::new(bytes::Bytes::from(mtxdb::encode_state_group_record(
+                &record,
+            ))),
+        );
+        let records = filter_new_records(state_store, &stgp_collection, vec![snapshot])?;
         if !records.is_empty() {
             state_store.put_many(&stgp_collection, &records)?;
+            written = written.saturating_add(records.len());
         }
-        records
+        representations.insert(instance_id, representation);
+        if let Some(base) = next_overlay_base {
+            overlay_bases.insert(instance_id, base);
+        }
+        done.insert(instance_id);
+    }
+    Ok(written)
+}
+
+fn state_overlay_diff(from: &StateSet, to: &StateSet) -> mtxdb::StateOverlay {
+    let mut mutation = mtxdb::StateOverlay::new();
+    for (key, old_value) in &from.entries {
+        if to.entries.get(key) != Some(old_value) {
+            mutation.insert(key.clone(), to.entries.get(key).cloned());
+        }
+    }
+    for (key, new_value) in &to.entries {
+        if !from.entries.contains_key(key) {
+            mutation.insert(key.clone(), Some(new_value.clone()));
+        }
+    }
+    mutation
+}
+
+fn load_state_set_for_group(
+    state_store: &PackfileStorage,
+    room_id: &str,
+    state_group_id: &[u8; 16],
+) -> anyhow::Result<Option<StateSet>> {
+    mtxdb::state_hamt::load_state_group_entries(state_store, room_id, state_group_id)
+        .map(|entries| entries.map(state_set_from_entries))
+        .map_err(anyhow::Error::from)
+}
+
+fn load_state_set_for_root(
+    state_store: &PackfileStorage,
+    room_id: &str,
+    hamt_root: &[u8; 16],
+) -> anyhow::Result<Option<StateSet>> {
+    let Some(mut reader) = mtxdb::state_hamt::StateHamtReader::new(state_store, room_id) else {
+        return Ok(None);
     };
-    Ok(stat_records.len().saturating_add(stgp_records.len()))
+    let Some(root) = state_store.get(&reader.collection(), hamt_root)? else {
+        return Ok(None);
+    };
+    let Some(decoded) = mtxdb::state_hamt::decode_state_hamt_root(&root.bytes) else {
+        bail!("state overlay base is not an MTHR v1 record");
+    };
+    let entries = reader
+        .collect_entries(&decoded.root_hash)
+        .map_err(anyhow::Error::from)?;
+    let state = state_set_from_entries(entries);
+    if state.lthash() != decoded.state_group_id {
+        bail!("state overlay base MTHR lattice digest mismatch");
+    }
+    Ok(Some(state))
 }
 
 /// Establish a state collection, resetting one that already has records but no
@@ -7218,30 +7406,6 @@ fn filter_new_records<S: StorageEngine + ?Sized>(
         }
     }
     Ok(fresh)
-}
-
-/// Insert a HAMT record unless an identical one was already queued.
-fn push_hamt_record(
-    seen: &mut HashMap<[u8; 16], bytes::Bytes>,
-    records: &mut Vec<(NodeId, NodeData)>,
-    id: [u8; 16],
-    value: bytes::Bytes,
-) -> anyhow::Result<()> {
-    match seen.entry(id) {
-        std::collections::hash_map::Entry::Occupied(existing) => {
-            if existing.get() != &value {
-                bail!(
-                    "HAMT record id {} collides with a different value",
-                    format_id(&id)
-                );
-            }
-        }
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(value.clone());
-            records.push((id, NodeData::new(value)));
-        }
-    }
-    Ok(())
 }
 
 /// Genesis metadata for a room's `STAT` HAMT collection, matching the layout
