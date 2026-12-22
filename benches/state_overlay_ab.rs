@@ -50,7 +50,7 @@
 //! Environment: `MTXDB_OVL_COMMITS` (256), `MTXDB_OVL_REBASE` (512 mutations),
 //! `MTXDB_OVL_TAIL` (16), `MTXDB_OVL_BIG` (20000-mutation event), `MTXDB_OVL_READS`
 //! (300 sampled snapshots), `MTXDB_OVL_COLD=1` (cold reads via `vmtouch -e`),
-//! `MTXDB_OVL_COLD_SAMPLES` (5), `MTXDB_BENCH_ROOT`.
+//! `MTXDB_OVL_COLD_SAMPLES` (25), `MTXDB_BENCH_ROOT`.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -715,10 +715,21 @@ fn measure_reads(db: &Database, design: Design, built: &Built, limit: usize) -> 
     }
 }
 
-fn cold_read(dir: &Path, design: Design, built: &Built, samples: usize) -> Option<f64> {
-    let pick = sample_ids(&built.snaps, usize::MAX).into_iter().next_back()?;
-    let mut times = Vec::new();
-    for _ in 0..samples {
+fn cold_read(dir: &Path, design: Design, built: &Built, samples: usize) -> Option<(f64, f64)> {
+    // Spread deterministic pseudo-random picks across the history. A fixed
+    // permutation makes runs comparable without adding a benchmark RNG dep.
+    let mut picks = sample_ids(&built.snaps, usize::MAX);
+    picks.sort_by_key(|pick| {
+        let mut x = u64::try_from(*pick)
+            .expect("snapshot index fits u64")
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    });
+    picks.truncate(samples.min(picks.len()));
+    let mut times = Vec::with_capacity(picks.len());
+    for pick in picks {
         if !bench_evict::evict_dir(dir) {
             eprintln!("vmtouch -e failed; skipping cold sample");
             return None;
@@ -732,7 +743,13 @@ fn cold_read(dir: &Path, design: Design, built: &Built, samples: usize) -> Optio
         check(&built.snaps[pick], &got);
     }
     times.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
-    Some(times[times.len() / 2])
+    let percentile = |q: f64| {
+        times
+            .get(((times.len().saturating_sub(1) as f64) * q) as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    Some((percentile(0.5), percentile(0.95)))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -744,7 +761,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reads: env_usize("MTXDB_OVL_READS", 300),
     };
     let cold = std::env::var_os("MTXDB_OVL_COLD").is_some_and(|v| v == "1");
-    let cold_samples = env_usize("MTXDB_OVL_COLD_SAMPLES", 5);
+    let cold_samples = env_usize("MTXDB_OVL_COLD_SAMPLES", 25);
     let root = std::env::var_os("MTXDB_BENCH_ROOT")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(format!("mtxdb-state-overlay-ab-{}", std::process::id()));
@@ -789,8 +806,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             if cold {
                 drop(db);
-                if let Some(us) = cold_read(&dir, design, &built, cold_samples) {
-                    println!("{:<14} cold read of the longest overlay: median {us:.0} us", "");
+                if let Some((p50, p95)) = cold_read(&dir, design, &built, cold_samples) {
+                    println!(
+                        "{:<14} cold random reads (n={}): p50 {p50:.0} us p95 {p95:.0} us",
+                        "",
+                        cold_samples.min(built.snaps.len())
+                    );
                 }
             }
         }

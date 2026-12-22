@@ -244,3 +244,9 @@ harness = false
 name = "run_store_vs_bucket"
 path = "run_store_vs_bucket.rs"
 harness = false
+
+# A/B storage layouts for the state-overlay decision.
+[[bench]]
+name = "state_overlay"
+path = "state_overlay.rs"
+harness = false
