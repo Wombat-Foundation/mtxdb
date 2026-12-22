@@ -26,19 +26,33 @@
 //! bounded by the tail length. This is the doc's option B with the cumulative
 //! variant of C spelled out.
 //!
-//! **Common rules.** Both designs rebase identically: a commit whose parent has
-//! accumulated at least `MTXDB_OVL_REBASE` mutations is "materialized" into a
-//! new base root. The CHAMP node writes are identical for A and B, so they are
-//! counted as rebases but not written. Every commit also writes a snapshot
-//! record, and every read begins by reading it.
+//! **Common rules.** Both designs rebase identically: a commit whose parent
+//! with the most accumulated mutations reaches `MTXDB_OVL_REBASE`, or whose
+//! parents have different bases, is "materialized" into a new base root. The
+//! CHAMP node writes are identical for A and B, so they are counted as rebases
+//! but not written. Every commit also writes a snapshot record, and every read
+//! begins by reading it.
 //!
 //! **Correctness gate.** A `BTreeMap` model gives the expected overlay for each
 //! snapshot. Every read in both designs must equal it exactly, tombstones
 //! included. Fork workloads additionally assert that a sibling's keys never
 //! appear in another sibling's read.
 //!
-//! Counters come first; timings are warm and noisy. Not covered yet: joins, GC
-//! scan time, concurrent head contention, delete-heavy workloads. `OrderedIndex`
+//! **Joins.** A commit may name several parents. A+ckpt snapshots union the
+//! parents' ancestor segments (keeping the greatest visible sequence per scope)
+//! in parent order, then append the join's own delta in a fresh scope; B
+//! materializes a cumulative checkpoint at the join, because its single
+//! checkpoint+tail chain cannot name two parents without a multi-chain
+//! encoding. The model resolves value conflicts in parent order (later parent
+//! wins) for both designs.
+//!
+//! **GC/reachability.** After building, payload records (deltas, checkpoints,
+//! windows) reachable from the live leaf snapshots are compared against all
+//! payload records written. This excludes snapshot records and A's index
+//! entries, and assumes old snapshots below the retention horizon are dropped.
+//!
+//! Counters come first; timings are warm and noisy. Not covered yet: concurrent
+//! head contention and cold-device confirmation of the window hop. `OrderedIndex`
 //! is a prototype and this uses one shared index for the whole database, as a
 //! per-room index would.
 //!
@@ -58,7 +72,7 @@
     clippy::pedantic
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -128,10 +142,22 @@ impl Rng {
     /// `n` mutations over `base..base + universe`; about one in ten is a
     /// tombstone.
     fn mutations(&mut self, n: usize, base: u64, universe: u64) -> Vec<Mutation> {
+        self.mutations_one_in(n, base, universe, 10)
+    }
+
+    /// `n` mutations over `base..base + universe`; one in `tombstone_one_in`
+    /// is a tombstone.
+    fn mutations_one_in(
+        &mut self,
+        n: usize,
+        base: u64,
+        universe: u64,
+        tombstone_one_in: u64,
+    ) -> Vec<Mutation> {
         (0..n)
             .map(|_| {
                 let key = base + self.below(universe);
-                let value = if self.below(10) == 0 {
+                let value = if self.below(tombstone_one_in) == 0 {
                     None
                 } else {
                     Some(self.value())
@@ -156,7 +182,7 @@ fn hash16(parts: &[&[u8]]) -> [u8; 16] {
 // --- workloads ---------------------------------------------------------------
 
 struct Commit {
-    parent: Option<usize>,
+    parents: Vec<usize>,
     mutations: Vec<Mutation>,
     /// `0` for trunk commits, `1..=SIBLINGS` for a fork's commits.
     tag: usize,
@@ -175,7 +201,7 @@ fn small(rng: &mut Rng) -> Vec<Mutation> {
 fn chain(rng: &mut Rng, count: usize) -> Vec<Commit> {
     (0..count)
         .map(|i| Commit {
-            parent: i.checked_sub(1),
+            parents: i.checked_sub(1).into_iter().collect(),
             mutations: small(rng),
             tag: 0,
         })
@@ -197,12 +223,54 @@ fn fork_workload(
         for _ in 0..each {
             let n = 1 + usize::try_from(rng.below(8)).expect("count");
             commits.push(Commit {
-                parent: Some(parent),
+                parents: vec![parent],
                 mutations: rng.mutations(n, key_base, 1024),
                 tag,
             });
             parent = commits.len() - 1;
         }
+    }
+    Workload { name, commits }
+}
+
+/// Two branches diverge from the trunk, overlap on the same key space, then a
+/// two-parent join merges them and the trunk continues. Later parent wins on
+/// conflicting keys.
+fn join_workload(name: &'static str, rng: &mut Rng, total: usize) -> Workload {
+    let branch_len = (total / 8).max(2);
+    // Offset the join point so it does not coincide with a checkpoint boundary
+    // for any of the tails we sweep.
+    let max_trunk = total.saturating_sub(2 * branch_len + 1).max(1);
+    let trunk = (total / 2 + 7).min(max_trunk).max(1);
+    let mut commits = chain(rng, trunk);
+    let mut ends = Vec::new();
+    for b in 0..2 {
+        let mut parent = trunk - 1;
+        for _ in 0..branch_len {
+            let n = 1 + usize::try_from(rng.below(4)).expect("count");
+            commits.push(Commit {
+                parents: vec![parent],
+                mutations: rng.mutations(n, 0, 256),
+                tag: b + 1,
+            });
+            parent = commits.len() - 1;
+        }
+        ends.push(parent);
+    }
+    commits.push(Commit {
+        parents: ends,
+        mutations: rng.mutations(3, 0, 256),
+        tag: 0,
+    });
+    let mut parent = commits.len() - 1;
+    for _ in commits.len()..total {
+        let n = 1 + usize::try_from(rng.below(8)).expect("count");
+        commits.push(Commit {
+            parents: vec![parent],
+            mutations: rng.mutations(n, 0, 256),
+            tag: 0,
+        });
+        parent = commits.len() - 1;
     }
     Workload { name, commits }
 }
@@ -217,7 +285,7 @@ fn workloads(p: Params) -> Vec<Workload> {
         name: "hot-key",
         commits: (0..p.commits)
             .map(|i| Commit {
-                parent: i.checked_sub(1),
+                parents: i.checked_sub(1).into_iter().collect(),
                 mutations: rng.mutations(4, 0, 4),
                 tag: 0,
             })
@@ -228,14 +296,14 @@ fn workloads(p: Params) -> Vec<Workload> {
     let deep = fork_workload("fork-deep", &mut rng, p.commits, p.commits - 4, each);
     let mut big_commits = chain(&mut rng, 32);
     big_commits.push(Commit {
-        parent: Some(31),
+        parents: vec![31],
         mutations: rng.mutations(p.big, 0, 1_000_000),
         tag: 0,
     });
     for i in 0..8 {
         let mutations = small(&mut rng);
         big_commits.push(Commit {
-            parent: Some(32 + i),
+            parents: vec![32 + i],
             mutations,
             tag: 0,
         });
@@ -244,7 +312,18 @@ fn workloads(p: Params) -> Vec<Workload> {
         name: "oversized-event",
         commits: big_commits,
     };
-    vec![linear, hot, shallow, deep, big]
+    let delete_heavy = Workload {
+        name: "delete-heavy",
+        commits: (0..p.commits)
+            .map(|i| Commit {
+                parents: i.checked_sub(1).into_iter().collect(),
+                mutations: rng.mutations_one_in(6, 0, 4096, 2),
+                tag: 0,
+            })
+            .collect(),
+    };
+    let join = join_workload("join", &mut rng, p.commits);
+    vec![linear, hot, shallow, deep, big, delete_heavy, join]
 }
 
 // --- encodings (bench-local) ---------------------------------------------------
@@ -391,7 +470,11 @@ fn decode_b_snapshot(bytes: &[u8]) -> Vec<NodeId> {
     let count = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("count")) as usize;
     at += 4;
     for i in 0..count {
-        ids.push(bytes[at + i * 16..at + i * 16 + 16].try_into().expect("tail"));
+        ids.push(
+            bytes[at + i * 16..at + i * 16 + 16]
+                .try_into()
+                .expect("tail"),
+        );
     }
     ids
 }
@@ -451,6 +534,10 @@ struct WriteTotals {
 struct Built {
     snaps: Vec<Snap>,
     writes: WriteTotals,
+    /// Every payload record written (id -> encoded bytes), for reachability.
+    payloads: BTreeMap<NodeId, u64>,
+    /// B+win window record -> sealed delta ids.
+    window_members: BTreeMap<NodeId, Vec<NodeId>>,
 }
 
 fn stored(store: &PackfileStorage) -> (u64, u64) {
@@ -474,21 +561,36 @@ fn build(
     let mut writes = WriteTotals::default();
     let mut branch_tip: BTreeMap<[u8; 16], i64> = BTreeMap::new();
     let mut branch_counter = 0_u64;
+    let mut payloads: BTreeMap<NodeId, u64> = BTreeMap::new();
+    let mut window_members: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
 
     for (n, commit) in workload.commits.iter().enumerate() {
         let id = hash16(&[workload.name.as_bytes(), &(n as u64).to_be_bytes(), b"snap"]);
-        let parent = commit.parent.map(|p| &snaps[p]);
-        let parent_cum = parent.map_or(0, |p| p.cumulative);
-        let rebased = parent_cum >= params.rebase;
-        let mut overlay = if rebased {
+        let parent_refs: Vec<&Snap> = commit.parents.iter().map(|p| &snaps[*p]).collect();
+        let single_parent = parent_refs.len() == 1;
+        let first_parent = parent_refs.first().copied();
+        let parent_cum = parent_refs.iter().map(|p| p.cumulative).max().unwrap_or(0);
+        let bases_differ = parent_refs
+            .windows(2)
+            .any(|pair| pair[0].base != pair[1].base);
+        let rebased = !parent_refs.is_empty()
+            && (parent_refs.iter().any(|p| p.cumulative >= params.rebase) || bases_differ);
+        let mut overlay = if rebased || parent_refs.is_empty() {
             Overlay::new()
         } else {
-            parent.map_or_else(Overlay::new, |p| p.overlay.clone())
+            // Merge parents in order: later parent wins on conflicting keys.
+            let mut merged = Overlay::new();
+            for parent in &parent_refs {
+                merged.extend(parent.overlay.clone());
+            }
+            merged
         };
-        let base = if rebased {
+        let base = if parent_refs.is_empty() {
+            [0; 16]
+        } else if rebased {
             hash16(&[&id, b"base"])
         } else {
-            parent.map_or([0; 16], |p| p.base)
+            parent_refs[0].base
         };
         let delta = delta_of(&commit.mutations);
         if !rebased {
@@ -513,14 +615,26 @@ fn build(
             let delta_bytes = encode_overlay(&delta);
             match design {
                 Design::A | Design::AFold => {
-                    let parent_tail = parent.map_or(0, |p| p.a_tail);
+                    let parent_tail = parent_refs.iter().map(|p| p.a_tail).max().unwrap_or(0);
                     let fold = design == Design::AFold && parent_tail + 1 >= params.tail;
-                    let parent_segments = parent.map(|p| p.segments.clone()).unwrap_or_default();
+                    let mut parent_segments: Vec<([u8; 16], i64)> = Vec::new();
+                    for parent in &parent_refs {
+                        for seg in &parent.segments {
+                            if let Some((_, visible)) =
+                                parent_segments.iter_mut().find(|(scope, _)| scope == &seg.0)
+                            {
+                                *visible = (*visible).max(seg.1);
+                            } else {
+                                parent_segments.push(*seg);
+                            }
+                        }
+                    }
                     let continues = !fold
+                        && single_parent
                         && parent_segments
-                        .last()
-                        .is_some_and(|(scope, seq)| branch_tip.get(scope) == Some(seq))
-                        && parent.is_some_and(|p| p.base == base);
+                            .last()
+                            .is_some_and(|(scope, seq)| branch_tip.get(scope) == Some(seq))
+                        && first_parent.is_some_and(|p| p.base == base);
                     let (scope, seq) = if fold {
                         // Cumulative checkpoint: a fresh scope supersedes every
                         // ancestor segment, so reads need no start bound.
@@ -546,6 +660,7 @@ fn build(
                         delta_bytes
                     };
                     let payload_id = hash16(&[&scope, &seq.to_be_bytes()]);
+                    payloads.insert(payload_id, delta_bytes.len() as u64);
                     txn.put(
                         ShardType::State,
                         PAYLOADS,
@@ -560,14 +675,25 @@ fn build(
                     logical += delta_bytes.len() as u64;
                 }
                 Design::B | Design::BWin => {
-                    let parent_checkpoint = parent.and_then(|p| p.checkpoint);
-                    let parent_tails = parent.map(|p| p.tails.clone()).unwrap_or_default();
-                    let parent_windows = parent.map(|p| p.windows.clone()).unwrap_or_default();
+                    let (parent_checkpoint, parent_tails, parent_windows) = if single_parent {
+                        let parent = first_parent.expect("single parent");
+                        (
+                            parent.checkpoint,
+                            parent.tails.clone(),
+                            parent.windows.clone(),
+                        )
+                    } else {
+                        (None, Vec::new(), Vec::new())
+                    };
                     let since = parent_windows.len() * WINDOW + parent_tails.len();
-                    if since + 1 >= params.tail {
+                    // A join has no single chain to inherit from in this
+                    // encoding, so it materializes a cumulative checkpoint.
+                    let join_checkpoint = parent_refs.len() > 1;
+                    if join_checkpoint || since + 1 >= params.tail {
                         // Cumulative checkpoint replaces this commit's delta.
                         let bytes = encode_overlay(&overlay);
                         let checkpoint_id = hash16(&[&id, b"ckpt"]);
+                        payloads.insert(checkpoint_id, bytes.len() as u64);
                         txn.put(
                             ShardType::State,
                             PAYLOADS,
@@ -579,6 +705,7 @@ fn build(
                         checkpoint = Some(checkpoint_id);
                     } else {
                         let delta_id = hash16(&[&id, b"delta"]);
+                        payloads.insert(delta_id, delta_bytes.len() as u64);
                         txn.put(
                             ShardType::State,
                             PAYLOADS,
@@ -594,6 +721,8 @@ fn build(
                             // Seal the full tail into one immutable window record.
                             let record: Vec<u8> = tails.iter().flatten().copied().collect();
                             let window_id = hash16(&[&id, b"win"]);
+                            payloads.insert(window_id, record.len() as u64);
+                            window_members.insert(window_id, tails.clone());
                             txn.put(
                                 ShardType::State,
                                 PAYLOADS,
@@ -643,7 +772,12 @@ fn build(
             windows,
         });
     }
-    Ok(Built { snaps, writes })
+    Ok(Built {
+        snaps,
+        writes,
+        payloads,
+        window_members,
+    })
 }
 
 // --- reading -------------------------------------------------------------------------
@@ -739,7 +873,8 @@ fn check(snap: &Snap, got: &Overlay) {
     if snap.tag > 0 {
         let tag = u64::try_from(snap.tag).expect("tag");
         assert!(
-            got.keys().all(|key| *key < FORK_STRIDE || key / FORK_STRIDE == tag),
+            got.keys()
+                .all(|key| *key < FORK_STRIDE || key / FORK_STRIDE == tag),
             "a sibling's keys leaked into fork {tag}"
         );
     }
@@ -789,7 +924,12 @@ fn measure_reads(db: &Database, design: Design, built: &Built, limit: usize) -> 
     }
     let n = picks.len().max(1) as u64;
     times.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
-    let pct = |q: f64| times.get(((times.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0.0);
+    let pct = |q: f64| {
+        times
+            .get(((times.len() as f64 - 1.0) * q) as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
     ReadStats {
         samples: picks.len(),
         mean: ReadCounters {
@@ -843,6 +983,73 @@ fn cold_read(dir: &Path, design: Design, built: &Built, samples: usize) -> Optio
     Some((percentile(0.5), percentile(0.95)))
 }
 
+struct Reachability {
+    written_records: u64,
+    written_bytes: u64,
+    reachable_records: u64,
+    reachable_bytes: u64,
+}
+
+/// Payload records reachable from the live leaf snapshots (commits with no
+/// children) against every payload record written.
+fn reachability(design: Design, built: &Built, workload: &Workload) -> Reachability {
+    let mut has_child = vec![false; workload.commits.len()];
+    for commit in &workload.commits {
+        for &parent in &commit.parents {
+            has_child[parent] = true;
+        }
+    }
+    let mut reachable: BTreeSet<NodeId> = BTreeSet::new();
+    for (i, snap) in built.snaps.iter().enumerate() {
+        if has_child[i] {
+            continue;
+        }
+        match design {
+            Design::A | Design::AFold => {
+                for (scope, seq) in &snap.segments {
+                    for visible in 1..=*seq {
+                        reachable.insert(hash16(&[scope.as_slice(), &visible.to_be_bytes()]));
+                    }
+                }
+            }
+            Design::B => {
+                if let Some(checkpoint) = snap.checkpoint {
+                    reachable.insert(checkpoint);
+                }
+                reachable.extend(snap.tails.iter().copied());
+            }
+            Design::BWin => {
+                if let Some(checkpoint) = snap.checkpoint {
+                    reachable.insert(checkpoint);
+                }
+                reachable.extend(snap.tails.iter().copied());
+                for window in &snap.windows {
+                    reachable.insert(*window);
+                    let members = built
+                        .window_members
+                        .get(window)
+                        .expect("window record was written");
+                    reachable.extend(members.iter().copied());
+                }
+            }
+        }
+    }
+    let mut reachable_bytes = 0_u64;
+    for id in &reachable {
+        reachable_bytes += built
+            .payloads
+            .get(id)
+            .copied()
+            .expect("reachable payload was written");
+    }
+    Reachability {
+        written_records: built.payloads.len() as u64,
+        written_bytes: built.payloads.values().sum(),
+        reachable_records: reachable.len() as u64,
+        reachable_bytes,
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let params = Params {
         commits: env_usize("MTXDB_OVL_COMMITS", 256).max(16),
@@ -864,9 +1071,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         params.commits, params.rebase, params.tail, params.big
     );
     for workload in workloads(params) {
-        println!("\n== {} ({} commits)", workload.name, workload.commits.len());
+        println!(
+            "\n== {} ({} commits)",
+            workload.name,
+            workload.commits.len()
+        );
         for design in [Design::A, Design::AFold, Design::B, Design::BWin] {
-            let dir = root.join(format!("{}-{}", workload.name, design.label().replace([' ', '+'], "_")));
+            let dir = root.join(format!(
+                "{}-{}",
+                workload.name,
+                design.label().replace([' ', '+'], "_")
+            ));
             let db = Database::open(dir.clone())?;
             let built = build(&db, design, &workload, params)?;
             let w = built.writes;
@@ -894,6 +1109,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reads.mean.frame_bytes,
                 reads.p50_us,
                 reads.p95_us,
+            );
+            let reach = reachability(design, &built, &workload);
+            let reclaim = if reach.written_bytes == 0 {
+                0.0
+            } else {
+                100.0 * (reach.written_bytes - reach.reachable_bytes) as f64
+                    / reach.written_bytes as f64
+            };
+            println!(
+                "{:<14} payload GC (live heads): written {} rec {} B, reachable {} rec {} B ({reclaim:.1}% bytes reclaimable)",
+                "",
+                reach.written_records,
+                reach.written_bytes,
+                reach.reachable_records,
+                reach.reachable_bytes,
             );
             if cold {
                 drop(db);
