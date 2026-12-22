@@ -67,7 +67,8 @@
 //! Environment: `MTXDB_OVL_COMMITS` (256), `MTXDB_OVL_REBASE` (512 mutations),
 //! `MTXDB_OVL_TAIL` (16), `MTXDB_OVL_BIG` (20000-mutation event), `MTXDB_OVL_READS`
 //! (300 sampled snapshots), `MTXDB_OVL_COLD=1` (cold reads via `vmtouch -e`),
-//! `MTXDB_OVL_COLD_SAMPLES` (25), `MTXDB_BENCH_ROOT`.
+//! `MTXDB_OVL_COLD_SAMPLES` (25), `MTXDB_OVL_GC=1` (payload mark/sweep after
+//! reads), `MTXDB_BENCH_ROOT`.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -1061,20 +1062,25 @@ struct Reachability {
     reachable_bytes: u64,
 }
 
-/// Payload records reachable from the live leaf snapshots (commits with no
-/// children) against every payload record written.
-fn reachability(design: Design, built: &Built, workload: &Workload) -> Reachability {
+/// Live leaf commits (commits with no child), which define the retained state.
+fn live_leaves(workload: &Workload) -> Vec<usize> {
     let mut has_child = vec![false; workload.commits.len()];
     for commit in &workload.commits {
         for &parent in &commit.parents {
             has_child[parent] = true;
         }
     }
+    (0..workload.commits.len())
+        .filter(|i| !has_child[*i])
+        .collect()
+}
+
+/// Payload records reachable from the live leaf snapshots (commits with no
+/// children) against every payload record written.
+fn reachability(design: Design, built: &Built, workload: &Workload) -> Reachability {
     let mut reachable: BTreeSet<NodeId> = BTreeSet::new();
-    for (i, snap) in built.snaps.iter().enumerate() {
-        if has_child[i] {
-            continue;
-        }
+    for i in live_leaves(workload) {
+        let snap = &built.snaps[i];
         match design {
             Design::A | Design::AFold => {
                 for (scope, seq) in &snap.segments {
@@ -1121,6 +1127,158 @@ fn reachability(design: Design, built: &Built, workload: &Workload) -> Reachabil
     }
 }
 
+struct GcStats {
+    reachable_records: u64,
+    mark_us: f64,
+    mark_reads: ReadCounters,
+    scanned_records: u64,
+    removed_records: u64,
+    removed_bytes: u64,
+    sweep_us: f64,
+}
+
+/// Mark payloads reachable from live heads through real storage reads, scan the
+/// payload collection, remove everything unmarked, and re-check the live heads
+/// against the model. Snapshot records and A's index entries are not swept.
+fn gc_sweep(
+    db: &Database,
+    design: Design,
+    built: &Built,
+    workload: &Workload,
+) -> Result<GcStats, Box<dyn std::error::Error>> {
+    let store = db.pool(ShardType::State);
+    let index = OrderedIndex::<PackfileStorage, ScopedSeqKey>::open(&**store, LOG_NAME);
+    let leaves = live_leaves(workload);
+    store.reset_stats();
+    let start = Instant::now();
+    let mut reachable: BTreeSet<NodeId> = BTreeSet::new();
+    for &leaf in &leaves {
+        let snap = &built.snaps[leaf];
+        let record = store
+            .get(&SNAPSHOTS, &snap.id)?
+            .expect("live head snapshot present");
+        match design {
+            Design::A | Design::AFold => {
+                for (scope, up_to) in decode_a_snapshot(&record.bytes) {
+                    let end =
+                        ScopedSeqKey::new(scope, up_to, i64::MAX, [0xFF; 16], [0xFF; 32]);
+                    let mut cursor = None;
+                    loop {
+                        let page = index.page_range(
+                            &scope,
+                            cursor.as_ref(),
+                            true,
+                            PAGE_LIMIT,
+                            Bound::Included(end),
+                        )?;
+                        reachable.extend(page.entries.iter().map(|entry| entry.id));
+                        cursor = page.next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Design::B => {
+                reachable.extend(decode_b_snapshot(&record.bytes));
+            }
+            Design::BWin => {
+                let (checkpoint, windows, tails) = decode_bwin_snapshot(&record.bytes);
+                if let Some(checkpoint) = checkpoint {
+                    reachable.insert(checkpoint);
+                }
+                if !windows.is_empty() {
+                    for window in store.get_many(&PAYLOADS, &windows)? {
+                        let bytes = window.expect("window present").bytes;
+                        reachable.extend(
+                            bytes
+                                .chunks_exact(16)
+                                .map(|id| <NodeId>::try_from(id).expect("window id")),
+                        );
+                    }
+                }
+                reachable.extend(windows);
+                reachable.extend(tails);
+            }
+        }
+    }
+    let mark_us = start.elapsed().as_secs_f64() * 1e6;
+    let mark_reads = counters(store);
+
+    let expected = reachability(design, built, workload);
+    assert_eq!(
+        reachable.len() as u64, expected.reachable_records,
+        "{} mark phase disagrees with reachability model",
+        design.label()
+    );
+
+    let start = Instant::now();
+    let mut scanned_records = 0_u64;
+    let mut found_reachable = 0_u64;
+    let mut to_remove: Vec<(NodeId, u64)> = Vec::new();
+    for item in store.scan_collection(&PAYLOADS)? {
+        let (id, data) = item?;
+        scanned_records += 1;
+        if reachable.contains(&id) {
+            found_reachable += 1;
+        } else {
+            to_remove.push((id, data.bytes.len() as u64));
+        }
+    }
+    assert_eq!(
+        scanned_records,
+        built.payloads.len() as u64,
+        "{} scan saw a different payload count",
+        design.label()
+    );
+    assert_eq!(
+        found_reachable,
+        reachable.len() as u64,
+        "{} marked payload missing from scan",
+        design.label()
+    );
+    let removed_records = to_remove.len() as u64;
+    let removed_bytes: u64 = to_remove.iter().map(|(_, bytes)| *bytes).sum();
+    for (id, _) in &to_remove {
+        let removed = store.remove(&PAYLOADS, id)?;
+        assert!(removed, "{} removing unreachable payload", design.label());
+    }
+    let sweep_us = start.elapsed().as_secs_f64() * 1e6;
+
+    // The sweep must leave every live head readable and equal to the model.
+    for &leaf in &leaves {
+        let snap = &built.snaps[leaf];
+        let got = read_overlay(store, &index, design, &snap.id);
+        check(design, snap, &got, leaf);
+    }
+
+    Ok(GcStats {
+        reachable_records: reachable.len() as u64,
+        mark_us,
+        mark_reads,
+        scanned_records,
+        removed_records,
+        removed_bytes,
+        sweep_us,
+    })
+}
+
+fn print_gc(stats: &GcStats) {
+    println!(
+        "{:<14} payload GC sweep: mark {} rec in {:.0} us (get {} + get_many {} calls / {} recs), scan {} rec, remove {} rec {} B in {:.0} us",
+        "",
+        stats.reachable_records,
+        stats.mark_us,
+        stats.mark_reads.get_calls,
+        stats.mark_reads.get_many_calls,
+        stats.mark_reads.get_many_records,
+        stats.scanned_records,
+        stats.removed_records,
+        stats.removed_bytes,
+        stats.sweep_us,
+    );
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let params = Params {
         commits: env_usize("MTXDB_OVL_COMMITS", 256).max(16),
@@ -1131,6 +1289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cold = std::env::var_os("MTXDB_OVL_COLD").is_some_and(|v| v == "1");
     let cold_samples = env_usize("MTXDB_OVL_COLD_SAMPLES", 25);
+    let gc = std::env::var_os("MTXDB_OVL_GC").is_some_and(|v| v == "1");
     let root = std::env::var_os("MTXDB_BENCH_ROOT")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(format!("mtxdb-state-overlay-ab-{}", std::process::id()));
@@ -1205,6 +1364,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cold_samples.min(built.snaps.len())
                     );
                 }
+                if gc {
+                    let db = Database::open(dir.clone())?;
+                    let stats = gc_sweep(&db, design, &built, &workload)?;
+                    print_gc(&stats);
+                }
+            } else if gc {
+                let stats = gc_sweep(&db, design, &built, &workload)?;
+                print_gc(&stats);
             }
         }
     }
