@@ -39,12 +39,15 @@
 //! appear in another sibling's read.
 //!
 //! **Joins.** A commit may name several parents. A+ckpt snapshots union the
-//! parents' ancestor segments (keeping the greatest visible sequence per scope)
-//! in parent order, then append the join's own delta in a fresh scope; B
-//! materializes a cumulative checkpoint at the join, because its single
-//! checkpoint+tail chain cannot name two parents without a multi-chain
-//! encoding. The model resolves value conflicts in parent order (later parent
-//! wins) for both designs.
+//! parents' ancestor segments in parent order, keeping one entry per scope at
+//! its furthest visible sequence (such as a branch that continued the trunk
+//! scope), then append the join's own delta in a fresh scope. A+ckpt and B
+//! materialize a merged cumulative checkpoint at the join: concatenating two
+//! cumulative checkpoints would replay inherited base values over the other
+//! branch's changes, and B's single checkpoint+tail chain cannot name two
+//! parents without a multi-chain encoding. The model merges
+//! each branch's changes since the parents' lowest common ancestor, with the
+//! later parent winning on conflicting keys.
 //!
 //! **GC/reachability.** After building, payload records (deltas, checkpoints,
 //! windows) reachable from the live leaf snapshots are compared against all
@@ -548,6 +551,31 @@ fn stored(store: &PackfileStorage) -> (u64, u64) {
     )
 }
 
+/// Lowest common ancestor of two commits, using the fact that every parent
+/// index is smaller than its child's index.
+fn lowest_common_ancestor(workload: &Workload, a: usize, b: usize) -> Option<usize> {
+    let mut ancestors = BTreeSet::new();
+    let mut stack = vec![a];
+    while let Some(node) = stack.pop() {
+        if ancestors.insert(node) {
+            stack.extend(workload.commits[node].parents.iter().copied());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![b];
+    let mut best: Option<usize> = None;
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if ancestors.contains(&node) {
+            best = Some(best.map_or(node, |current| current.max(node)));
+        }
+        stack.extend(workload.commits[node].parents.iter().copied());
+    }
+    best
+}
+
 fn build(
     db: &Database,
     design: Design,
@@ -575,22 +603,46 @@ fn build(
             .any(|pair| pair[0].base != pair[1].base);
         let rebased = !parent_refs.is_empty()
             && (parent_refs.iter().any(|p| p.cumulative >= params.rebase) || bases_differ);
-        let mut overlay = if rebased || parent_refs.is_empty() {
-            Overlay::new()
-        } else {
-            // Merge parents in order: later parent wins on conflicting keys.
-            let mut merged = Overlay::new();
-            for parent in &parent_refs {
-                merged.extend(parent.overlay.clone());
-            }
-            merged
-        };
         let base = if parent_refs.is_empty() {
             [0; 16]
         } else if rebased {
             hash16(&[&id, b"base"])
         } else {
             parent_refs[0].base
+        };
+        let mut overlay = if rebased || parent_refs.is_empty() {
+            Overlay::new()
+        } else if single_parent {
+            parent_refs[0].overlay.clone()
+        } else {
+            // Merge each branch's changes since the parents' LCA; the later
+            // parent wins on conflicting keys. Falling back to a full overlay
+            // merge is only for a base change that skipped the rebase rule.
+            let lca_idx = commit
+                .parents
+                .iter()
+                .copied()
+                .reduce(|a, b| lowest_common_ancestor(workload, a, b).unwrap_or(a));
+            match lca_idx.and_then(|i| snaps.get(i)).filter(|s| s.base == base) {
+                Some(lca) => {
+                    let mut merged = lca.overlay.clone();
+                    for parent in &parent_refs {
+                        for (key, value) in &parent.overlay {
+                            if lca.overlay.get(key) != Some(value) {
+                                merged.insert(*key, value.clone());
+                            }
+                        }
+                    }
+                    merged
+                }
+                None => {
+                    let mut merged = Overlay::new();
+                    for parent in &parent_refs {
+                        merged.extend(parent.overlay.clone());
+                    }
+                    merged
+                }
+            }
         };
         let delta = delta_of(&commit.mutations);
         if !rebased {
@@ -616,16 +668,19 @@ fn build(
             match design {
                 Design::A | Design::AFold => {
                     let parent_tail = parent_refs.iter().map(|p| p.a_tail).max().unwrap_or(0);
-                    let fold = design == Design::AFold && parent_tail + 1 >= params.tail;
+                    let fold = design == Design::AFold
+                        && (parent_refs.len() > 1 || parent_tail + 1 >= params.tail);
                     let mut parent_segments: Vec<([u8; 16], i64)> = Vec::new();
                     for parent in &parent_refs {
-                        for seg in &parent.segments {
+                        for &(scope, seq) in &parent.segments {
                             if let Some((_, visible)) =
-                                parent_segments.iter_mut().find(|(scope, _)| scope == &seg.0)
+                                parent_segments.iter_mut().find(|(s, _)| *s == scope)
                             {
-                                *visible = (*visible).max(seg.1);
+                                // Same scope seen through two parents: cover the
+                                // union up to its furthest visible sequence.
+                                *visible = (*visible).max(seq);
                             } else {
-                                parent_segments.push(*seg);
+                                parent_segments.push((scope, seq));
                             }
                         }
                     }
@@ -868,8 +923,24 @@ fn read_overlay(
     overlay
 }
 
-fn check(snap: &Snap, got: &Overlay) {
-    assert_eq!(got, &snap.overlay, "overlay differs from the model");
+fn check(design: Design, snap: &Snap, got: &Overlay, index: usize) {
+    if got != &snap.overlay {
+        let keys: BTreeSet<u64> = got.keys().chain(snap.overlay.keys()).copied().collect();
+        let mismatches: Vec<_> = keys
+            .into_iter()
+            .filter(|key| got.get(key) != snap.overlay.get(key))
+            .take(8)
+            .map(|key| (key, got.get(&key), snap.overlay.get(&key)))
+            .collect();
+        panic!(
+            "{} snapshot {} {:?} differs from model (got {} keys, expected {}); first differences: {mismatches:?}",
+            design.label(),
+            index,
+            snap.id,
+            got.len(),
+            snap.overlay.len(),
+        );
+    }
     if snap.tag > 0 {
         let tag = u64::try_from(snap.tag).expect("tag");
         assert!(
@@ -920,7 +991,7 @@ fn measure_reads(db: &Database, design: Design, built: &Built, limit: usize) -> 
         total.runs += c.runs;
         total.frame_bytes += c.frame_bytes;
         entries += got.len();
-        check(snap, &got);
+        check(design, snap, &got, *pick);
     }
     let n = picks.len().max(1) as u64;
     times.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
@@ -971,7 +1042,7 @@ fn cold_read(dir: &Path, design: Design, built: &Built, samples: usize) -> Optio
         let start = Instant::now();
         let got = read_overlay(store, &index, design, &built.snaps[pick].id);
         times.push(start.elapsed().as_secs_f64() * 1e6);
-        check(&built.snaps[pick], &got);
+        check(design, &built.snaps[pick], &got, pick);
     }
     times.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
     let percentile = |q: f64| {
