@@ -78,6 +78,8 @@ const LOG_NAME: &str = "ovl-ab-log";
 const PAGE_LIMIT: usize = 1024;
 const FORK_STRIDE: u64 = 1_000_000;
 const SIBLINGS: usize = 8;
+/// Delta ids per sealed window record in the B+win design.
+const WINDOW: usize = 16;
 
 type Overlay = BTreeMap<u64, Option<Vec<u8>>>;
 type Mutation = (u64, Option<Vec<u8>>);
@@ -330,6 +332,53 @@ fn encode_b_snapshot(base: &NodeId, checkpoint: Option<NodeId>, tails: &[NodeId]
     out
 }
 
+/// B+win snapshot record: base, optional checkpoint, sealed window ids, open
+/// tail ids.
+fn encode_bwin_snapshot(
+    base: &NodeId,
+    checkpoint: Option<NodeId>,
+    windows: &[NodeId],
+    tails: &[NodeId],
+) -> Vec<u8> {
+    let mut out = base.to_vec();
+    match checkpoint {
+        Some(id) => {
+            out.push(1);
+            out.extend_from_slice(&id);
+        }
+        None => out.push(0),
+    }
+    for list in [windows, tails] {
+        out.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        for id in list {
+            out.extend_from_slice(id);
+        }
+    }
+    out
+}
+
+fn decode_bwin_snapshot(bytes: &[u8]) -> (Option<NodeId>, Vec<NodeId>, Vec<NodeId>) {
+    let mut at = 16;
+    let checkpoint = if bytes[at] == 1 {
+        at += 17;
+        Some(bytes[at - 16..at].try_into().expect("checkpoint"))
+    } else {
+        at += 1;
+        None
+    };
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in &mut lists {
+        let count = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("count")) as usize;
+        at += 4;
+        for _ in 0..count {
+            list.push(bytes[at..at + 16].try_into().expect("id"));
+            at += 16;
+        }
+    }
+    let [windows, tails] = lists;
+    (checkpoint, windows, tails)
+}
+
 fn decode_b_snapshot(bytes: &[u8]) -> Vec<NodeId> {
     let mut at = 16;
     let mut ids = Vec::new();
@@ -355,6 +404,8 @@ enum Design {
     /// A with B's fold rule: a cumulative checkpoint opens a fresh log scope.
     AFold,
     B,
+    /// B with a compact tail: sealed windows of ids replace a flat id list.
+    BWin,
 }
 
 impl Design {
@@ -363,6 +414,7 @@ impl Design {
             Self::A => "A ordered-log",
             Self::AFold => "A+ckpt log",
             Self::B => "B delta-blobs",
+            Self::BWin => "B+win blobs",
         }
     }
 }
@@ -381,6 +433,8 @@ struct Snap {
     // Design B bookkeeping.
     checkpoint: Option<NodeId>,
     tails: Vec<NodeId>,
+    /// Sealed window records (B+win only); each lists `WINDOW` delta ids.
+    windows: Vec<NodeId>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -452,6 +506,7 @@ fn build(
         let mut segments = Vec::new();
         let mut checkpoint = None;
         let mut tails = Vec::new();
+        let mut windows: Vec<NodeId> = Vec::new();
         let mut a_tail = 0;
 
         if !rebased {
@@ -504,10 +559,12 @@ fn build(
                     )?;
                     logical += delta_bytes.len() as u64;
                 }
-                Design::B => {
+                Design::B | Design::BWin => {
                     let parent_checkpoint = parent.and_then(|p| p.checkpoint);
                     let parent_tails = parent.map(|p| p.tails.clone()).unwrap_or_default();
-                    if parent_tails.len() + 1 >= params.tail {
+                    let parent_windows = parent.map(|p| p.windows.clone()).unwrap_or_default();
+                    let since = parent_windows.len() * WINDOW + parent_tails.len();
+                    if since + 1 >= params.tail {
                         // Cumulative checkpoint replaces this commit's delta.
                         let bytes = encode_overlay(&overlay);
                         let checkpoint_id = hash16(&[&id, b"ckpt"]);
@@ -532,6 +589,21 @@ fn build(
                         checkpoint = parent_checkpoint;
                         tails = parent_tails;
                         tails.push(delta_id);
+                        windows = parent_windows;
+                        if design == Design::BWin && tails.len() == WINDOW {
+                            // Seal the full tail into one immutable window record.
+                            let record: Vec<u8> = tails.iter().flatten().copied().collect();
+                            let window_id = hash16(&[&id, b"win"]);
+                            txn.put(
+                                ShardType::State,
+                                PAYLOADS,
+                                window_id,
+                                &NodeData::new(Bytes::from(record.clone())),
+                            )?;
+                            logical += record.len() as u64;
+                            windows.push(window_id);
+                            tails.clear();
+                        }
                     }
                 }
             }
@@ -542,6 +614,7 @@ fn build(
         let record = match design {
             Design::A | Design::AFold => encode_a_snapshot(&base, &segments),
             Design::B => encode_b_snapshot(&base, checkpoint, &tails),
+            Design::BWin => encode_bwin_snapshot(&base, checkpoint, &windows, &tails),
         };
         logical += record.len() as u64;
         txn.put(
@@ -567,6 +640,7 @@ fn build(
             a_tail,
             checkpoint,
             tails,
+            windows,
         });
     }
     Ok(Built { snaps, writes })
@@ -632,6 +706,23 @@ fn read_overlay(
             ids
         }
         Design::B => decode_b_snapshot(&record.bytes),
+        Design::BWin => {
+            let (checkpoint, windows, tails) = decode_bwin_snapshot(&record.bytes);
+            let mut ids: Vec<NodeId> = checkpoint.into_iter().collect();
+            if !windows.is_empty() {
+                // First hop: window records name the sealed deltas.
+                for window in store.get_many(&PAYLOADS, &windows).expect("read windows") {
+                    let bytes = window.expect("window present").bytes;
+                    ids.extend(
+                        bytes
+                            .chunks_exact(16)
+                            .map(|id| <NodeId>::try_from(id).expect("window id")),
+                    );
+                }
+            }
+            ids.extend(tails);
+            ids
+        }
     };
     let mut overlay = Overlay::new();
     if ids.is_empty() {
@@ -774,7 +865,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for workload in workloads(params) {
         println!("\n== {} ({} commits)", workload.name, workload.commits.len());
-        for design in [Design::A, Design::AFold, Design::B] {
+        for design in [Design::A, Design::AFold, Design::B, Design::BWin] {
             let dir = root.join(format!("{}-{}", workload.name, design.label().replace([' ', '+'], "_")));
             let db = Database::open(dir.clone())?;
             let built = build(&db, design, &workload, params)?;
