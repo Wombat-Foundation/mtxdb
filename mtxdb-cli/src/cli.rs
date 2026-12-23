@@ -5,6 +5,7 @@ mod cmd;
 mod export_import;
 mod gap_manifest;
 mod interchange;
+mod migrations;
 mod state_hamt;
 mod state_policy;
 mod state_resolve;
@@ -282,6 +283,7 @@ pub(crate) enum Commands {
         room: String,
         auth: bool,
         prevs: bool,
+        legacy_auth: bool,
         state_members: bool,
         status: Option<String>,
         history: bool,
@@ -1322,6 +1324,7 @@ fn sub_auth_check() -> Command {
         )
         .arg(Arg::new("auth").long("auth").action(ArgAction::SetTrue).help("Check auth_events graph integrity (default when neither --auth nor --prevs is given)"))
         .arg(Arg::new("prevs").long("prevs").action(ArgAction::SetTrue).help("List unresolved prev_events gaps (default when neither --auth nor --prevs is given)"))
+        .arg(Arg::new("legacy-auth").long("legacy-auth").action(ArgAction::SetTrue).help("Read auth edges from the legacy AUTH collection even when CSR adjacency exists (the only auth check that is meaningful after the edge rebuild or once the homeserver has written)"))
         .arg(
             Arg::new("status")
                 .long("status")
@@ -1585,6 +1588,7 @@ fn parse_room_command(m: &clap::ArgMatches) -> Commands {
             room: sub.get_one::<String>("room").unwrap().clone(),
             auth: sub.get_flag("auth"),
             prevs: sub.get_flag("prevs"),
+            legacy_auth: sub.get_flag("legacy-auth"),
             state_members: sub.get_flag("state-members"),
             status: sub.get_one::<String>("status").cloned(),
             history: sub.get_flag("history"),

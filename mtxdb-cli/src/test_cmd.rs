@@ -12556,7 +12556,7 @@ fn auth_check_reads_adjacency_in_the_homeserver_event_collection_scope() {
             json: false,
         },
     );
-    let report = cmd_auth_check(&cli, room, false, 0).unwrap();
+    let report = cmd_auth_check(&cli, room, false, false, 0).unwrap();
     assert_eq!(report.allocated, 2);
     assert_eq!(report.with_edges, 2);
     assert_eq!(report.mismatched.len(), 0);
@@ -12627,7 +12627,7 @@ fn auth_check_reports_a_stored_auth_owner_without_an_event_body() {
             json: false,
         },
     );
-    let report = cmd_auth_check(&cli, room, false, 0).unwrap();
+    let report = cmd_auth_check(&cli, room, false, false, 0).unwrap();
     assert_eq!(report.with_edges, 3);
     assert_eq!(report.no_record, vec![edge_only]);
     drop(db);
@@ -13226,3 +13226,6 @@ fn cli_snapshot_publication_uses_record_version_cas() {
     drop(db);
     let _ = std::fs::remove_dir_all(scratch);
 }
+
+#[path = "migrations/test_legacy_auth.rs"]
+mod legacy_auth;

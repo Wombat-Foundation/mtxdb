@@ -667,6 +667,7 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
             room,
             auth,
             prevs,
+            legacy_auth,
             state_members,
             status,
             history,
@@ -682,6 +683,7 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
                         (true, false) => CheckSections::Auth,
                         (false, true) => CheckSections::Prevs,
                     },
+                    legacy_auth: *legacy_auth,
                     state_members: *state_members,
                     status: status.as_deref(),
                     history: *history,
@@ -17614,6 +17616,7 @@ enum CheckSections {
 /// Selected `room check` sections and their modifiers.
 struct RoomCheckOptions<'a> {
     sections: CheckSections,
+    legacy_auth: bool,
     state_members: bool,
     status: Option<&'a str>,
     history: bool,
@@ -17624,6 +17627,7 @@ struct RoomCheckOptions<'a> {
 fn cmd_room_check(cli: &Cli, room: &str, options: &RoomCheckOptions<'_>) -> anyhow::Result<()> {
     let RoomCheckOptions {
         sections,
+        legacy_auth,
         state_members,
         status,
         history,
@@ -17640,7 +17644,7 @@ fn cmd_room_check(cli: &Cli, room: &str, options: &RoomCheckOptions<'_>) -> anyh
 
     if run_auth {
         println!("== auth_events ==");
-        if let Err(error) = cmd_auth_check(cli, room, state_members, limit) {
+        if let Err(error) = cmd_auth_check(cli, room, state_members, legacy_auth, limit) {
             failures.push(format!("auth_events: {error:#}"));
         }
     }
@@ -17668,6 +17672,7 @@ fn cmd_auth_check(
     cli: &Cli,
     room: &str,
     check_state_members: bool,
+    legacy_auth: bool,
     limit: usize,
 ) -> anyhow::Result<crate::auth_check::Report> {
     use crate::auth_check::EventAuth;
@@ -17710,7 +17715,7 @@ fn cmd_auth_check(
     // collection scope (`CsrAdjacency::for_collection`).
     let adjacency = CsrAdjacency::for_collection(&event_collection);
     let graph_records = auth_check_records_from_csr(&adjacency, &graph)?;
-    let use_csr = graph_records.contains_key(&crate::auth_check::counter_node_id());
+    let use_csr = crate::migrations::legacy_auth::reads_csr_auth(legacy_auth, &graph_records);
     let unreadable_by_node: HashMap<[u8; 16], String> = scanned
         .values()
         .filter_map(|entry| match &entry.auth {
