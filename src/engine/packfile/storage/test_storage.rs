@@ -9663,6 +9663,128 @@ fn shared_read_committed_accepts_another_pools_reclaimed_prefix() {
 }
 
 #[cfg(feature = "multi-reader")]
+/// Once a shared reader has reloaded and accepted a base gap made of other
+/// pools' reclaimed frames, that base must stay accepted: every later read used
+/// to see the same gap and reload the checkpoint again. A *new* reclaim must
+/// still be noticed.
+#[test]
+fn shared_read_committed_reloads_once_per_reclaimed_prefix() {
+    use crate::journal::{Journal, JournalCoordinator};
+    use crate::layout::ShardType;
+
+    let root = test_dir("shared_reload_once_root");
+    let dir_state = test_dir("shared_reload_once_state");
+    let dir_event = test_dir("shared_reload_once_event");
+    let wal = root.join("wal.bin");
+
+    let coordinator = Arc::new({
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        JournalCoordinator::new(journal, &scan)
+    });
+    let state = PackfileStorage::open(dir_state.clone()).unwrap();
+    let event = PackfileStorage::open(dir_event).unwrap();
+    state
+        .enable_shared_journal(Arc::clone(&coordinator), ShardType::State)
+        .unwrap();
+    event
+        .enable_shared_journal(Arc::clone(&coordinator), ShardType::EventDag)
+        .unwrap();
+
+    let put = |store: &PackfileStorage, collection: &[u8; 16], id: u8, value: &'static [u8]| {
+        store
+            .put(
+                collection,
+                &distinct_id(id),
+                &NodeData::new(bytes::Bytes::from_static(value)),
+            )
+            .unwrap();
+    };
+    // Reclaim event-DAG groups only, moving the shared base past state.
+    let reclaim_events = |first: u8| {
+        let before = Journal::read_base_lsn_read_only(&wal).unwrap();
+        for id in first..first.saturating_add(3) {
+            put(&event, &OTHER_COLLECTION, id, b"event");
+            event.sync_all().unwrap();
+            event.force_index_checkpoint().unwrap();
+        }
+        assert!(
+            Journal::read_base_lsn_read_only(&wal).unwrap() > before,
+            "the event-DAG checkpoint must reclaim the shared segment"
+        );
+    };
+
+    put(&state, &TEST_COLLECTION, 0, b"state-1");
+    state.sync_all().unwrap();
+    state.force_index_checkpoint().unwrap();
+    let reader = PackfileStorage::open_read_only(dir_state).unwrap();
+    reader
+        .enable_read_journal_shared(&wal, ShardType::State)
+        .unwrap();
+    assert!(
+        reader.read_journal_publish_signal_active(),
+        "the gap is only re-inspected on the publish-signal path"
+    );
+    let read = |id: u8| {
+        reader
+            .get_read_committed(&TEST_COLLECTION, &[distinct_id(id)])
+            .unwrap()[0]
+            .as_ref()
+            .map(|data| data.bytes.to_vec())
+    };
+
+    reclaim_events(1);
+    let start = reader.stats().read_reloads;
+    for _ in 0..20 {
+        assert_eq!(read(0).as_deref(), Some(&b"state-1"[..]));
+    }
+    let accepted = reader.stats().read_reloads;
+    assert_eq!(
+        accepted.saturating_sub(start),
+        1,
+        "an accepted base gap must not reload the checkpoint on every read"
+    );
+
+    // Publications above the unchanged base stay visible. The first append to
+    // an emptied segment rebuilds the overlay (it had observed no LSN to
+    // continue from), which may reload once more; after that, none may.
+    // Sync only the journal: a pool sync could itself reclaim the segment.
+    let base = Journal::read_base_lsn_read_only(&wal).unwrap();
+    put(&event, &OTHER_COLLECTION, 20, b"event");
+    put(&state, &TEST_COLLECTION, 9, b"state-2");
+    coordinator.sync().unwrap();
+    assert_eq!(read(9).as_deref(), Some(&b"state-2"[..]));
+    let appended = reader.stats().read_reloads;
+    assert!(appended.saturating_sub(accepted) <= 1);
+    for id in 21..41 {
+        put(&event, &OTHER_COLLECTION, id, b"event");
+        coordinator.sync().unwrap();
+        assert_eq!(read(9).as_deref(), Some(&b"state-2"[..]));
+    }
+    assert_eq!(Journal::read_base_lsn_read_only(&wal).unwrap(), base);
+    assert_eq!(
+        reader.stats().read_reloads,
+        appended,
+        "appends above an accepted base must not reload the checkpoint"
+    );
+
+    // A later reclaim is a different gap: state's own frame moves into the
+    // checkpoint and out of the journal, so the reader must reload to see it.
+    put(&state, &TEST_COLLECTION, 10, b"state-3");
+    state.sync_all().unwrap();
+    state.force_index_checkpoint().unwrap();
+    reclaim_events(50);
+    for _ in 0..20 {
+        assert_eq!(read(9).as_deref(), Some(&b"state-2"[..]));
+        assert_eq!(read(10).as_deref(), Some(&b"state-3"[..]));
+    }
+    assert_eq!(
+        reader.stats().read_reloads.saturating_sub(appended),
+        1,
+        "a new reclaim must be noticed, once"
+    );
+}
+
+#[cfg(feature = "multi-reader")]
 /// A read-only worker on a shared WAL must observe only its own pool's
 /// tagged frames, not the other pools' interleaved in the same segment.
 #[test]

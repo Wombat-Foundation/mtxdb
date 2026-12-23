@@ -165,6 +165,11 @@ pub(super) struct ReadJournal {
     /// is reset, forcing a resync.
     last_epoch: Option<u64>,
     last_revision: Option<u64>,
+    /// Segment base LSN of a coverage gap this overlay was rebuilt across after
+    /// a checkpoint reload, because the missing prefix held only other pools'
+    /// frames. While the base stays there nothing further was reclaimed, so the
+    /// same gap needs no second reload. Cleared whenever the overlay is reset.
+    accepted_base_lsn: Option<u64>,
     /// Raw file length at the last scan. Skips a rescan when unchanged, so an
     /// unchanged partial tail is not re-probed on every read.
     observed_len: u64,
@@ -292,6 +297,7 @@ impl ReadJournal {
             publish_signal: None,
             last_epoch: None,
             last_revision: None,
+            accepted_base_lsn: None,
             observed_len: 0,
             observed_valid_len: 0,
             observed_lsn: 0,
@@ -336,6 +342,7 @@ impl ReadJournal {
         // refresh must rescan rather than trust it.
         self.last_epoch = None;
         self.last_revision = None;
+        self.accepted_base_lsn = None;
     }
 
     /// Discard overlay state the durable index this reader loaded now covers.
@@ -672,11 +679,11 @@ impl ReadJournal {
             // must be gap-checked too — not only an explicit shrink. Without
             // this, a reload that rebinds `covered` below the segment base
             // would silently serve a hole.
-            if (reset || full_scan)
-                && self.reset_has_coverage_gap(&scan)
-                && (!accept_reclaimed_prefix || !still_covered())
-            {
-                return Ok(ReadRefresh::NeedsReload);
+            if (reset || full_scan) && self.reset_has_coverage_gap(&scan) {
+                if !accept_reclaimed_prefix || !still_covered() {
+                    return Ok(ReadRefresh::NeedsReload);
+                }
+                self.accepted_base_lsn = Some(scan.base_lsn);
             }
             for group in &scan.groups {
                 for entry in &group.entries {
@@ -737,12 +744,17 @@ impl PackfileStorage {
             // path is skipped for an equal-length rewrite. The publish signal
             // tells us when to inspect the small header; if its base advanced
             // beyond this reader's durable coverage, reload the durable index
-            // before trusting the now-shorter journal history.
-            if overlay.observed_len != 0
-                && Journal::read_base_lsn_read_only(&overlay.path)?
-                    > overlay.covered.saturating_add(1)
-            {
-                return Ok(ReadRefresh::NeedsReload);
+            // before trusting the now-shorter journal history. A base this
+            // overlay was already rebuilt across is not a new gap: reloading
+            // for it again would repeat on every read, since other pools'
+            // reclaims never advance this pool's coverage.
+            if overlay.observed_len != 0 {
+                let base_lsn = Journal::read_base_lsn_read_only(&overlay.path)?;
+                if base_lsn > overlay.covered.saturating_add(1)
+                    && overlay.accepted_base_lsn != Some(base_lsn)
+                {
+                    return Ok(ReadRefresh::NeedsReload);
+                }
             }
         }
         let before = overlay.scanned_bytes;
