@@ -13027,7 +13027,7 @@ fn materializer_accepts_existing_matching_state_group_with_other_representation(
             derivation,
         },
     );
-    let written = super::materialize_state_hamts(state_store, room, &instances).unwrap();
+    let written = super::materialize_state_hamts(&db, state_store, room, &instances).unwrap();
     assert_eq!(written, 0, "existing matching snapshot is kept");
     assert_eq!(
         state_store
@@ -13092,7 +13092,7 @@ fn materializer_rejects_existing_state_group_with_different_identity() {
             derivation,
         },
     );
-    let error = super::materialize_state_hamts(state_store, room, &instances).unwrap_err();
+    let error = super::materialize_state_hamts(&db, state_store, room, &instances).unwrap_err();
     assert!(
         error
             .to_string()
@@ -13100,6 +13100,129 @@ fn materializer_rejects_existing_state_group_with_different_identity() {
         "unexpected error: {error}"
     );
 
+    drop(db);
+    let _ = std::fs::remove_dir_all(scratch);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "full CAS interleaving scenario in one test"
+)]
+fn cli_snapshot_publication_uses_record_version_cas() {
+    let scratch = unique_temp_dir().join("cli-stgp-cas");
+    let room = "!overlay-cas:example.org";
+    let db = Database::open(scratch.clone()).unwrap();
+    let state_store = db.pool(ShardType::State);
+    let collection = mtxdb::state_group_collection_id(room).unwrap();
+    super::prepare_state_collection(state_store, &collection, &super::state_group_metadata(room))
+        .unwrap();
+    let derivation = mtxdb::StateGroupDerivation::new(
+        mtxdb::StateGroupResolver::V2,
+        mtxdb::StateGroupTrust::TrustedImport,
+    );
+    let lthash = [0x22; 32];
+    let parents = vec![[0x44; 16]];
+    let instance_id = mtxdb::state_group_instance_id(room, &parents, &lthash, derivation);
+    let first = mtxdb::StateGroupInstance {
+        parents: parents.clone(),
+        lthash,
+        representation: mtxdb::StateRepresentation::Materialized {
+            root_id: [0xAA; 16],
+        },
+        derivation,
+    };
+    let second = mtxdb::StateGroupInstance {
+        representation: mtxdb::StateRepresentation::Overlay(mtxdb::StateOverlayRef::new(
+            [0xBB; 16],
+        )),
+        ..first.clone()
+    };
+    assert_eq!(
+        super::write_state_group_snapshot(&db, &collection, instance_id, &first).unwrap(),
+        1
+    );
+    let first_bytes = mtxdb::encode_state_group_record(&first);
+    assert_eq!(
+        super::write_state_group_snapshot(&db, &collection, instance_id, &second).unwrap(),
+        0,
+        "the first representation wins"
+    );
+    assert_eq!(
+        state_store
+            .get(&collection, &instance_id)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        Bytes::from(first_bytes),
+        "a later matching representation must not replace the winner"
+    );
+
+    let conflicting = mtxdb::StateGroupInstance {
+        lthash: [0x33; 32],
+        ..first.clone()
+    };
+    let error =
+        super::write_state_group_snapshot(&db, &collection, instance_id, &conflicting).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already exists with different parents, lattice digest, or derivation"),
+        "unexpected error: {error}"
+    );
+
+    // A transaction that read the absent record before another writer commits
+    // must lose the version check instead of overwriting the winner.
+    let stale = db.begin_transaction();
+    let race_lthash = [0x55; 32];
+    let race_id = mtxdb::state_group_instance_id(room, &[], &race_lthash, derivation);
+    let (_existing, versions) = stale
+        .get_with_record_versions(ShardType::State, &collection, &[race_id])
+        .unwrap();
+    let winner = mtxdb::StateGroupInstance {
+        parents: Vec::new(),
+        lthash: race_lthash,
+        representation: mtxdb::StateRepresentation::Materialized {
+            root_id: [0xCC; 16],
+        },
+        derivation,
+    };
+    let winner_id = super::write_state_group_snapshot(&db, &collection, race_id, &winner).unwrap();
+    assert_eq!(winner_id, 1);
+    stale
+        .expect_record_version(ShardType::State, collection, race_id, versions[0])
+        .unwrap();
+    stale
+        .put(
+            ShardType::State,
+            collection,
+            race_id,
+            &NodeData::new(Bytes::from(mtxdb::encode_state_group_record(
+                &mtxdb::StateGroupInstance {
+                    representation: mtxdb::StateRepresentation::Materialized {
+                        root_id: [0xDD; 16],
+                    },
+                    ..winner.clone()
+                },
+            ))),
+        )
+        .unwrap();
+    let error = stale.commit().unwrap_err();
+    assert!(
+        matches!(error, mtxdb::storage::StorageError::StaleRead { .. }),
+        "stale writer must fail with StaleRead, got {error:?}"
+    );
+    assert_eq!(
+        state_store
+            .get(&collection, &race_id)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        Bytes::from(mtxdb::encode_state_group_record(&winner)),
+        "the stale writer must not replace the winner"
+    );
+
+    drop(stale);
     drop(db);
     let _ = std::fs::remove_dir_all(scratch);
 }

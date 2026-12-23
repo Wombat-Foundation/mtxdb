@@ -7036,6 +7036,7 @@ fn collection_metadata_for(
 /// under the same id is a hard error.
 #[allow(clippy::too_many_lines)]
 fn materialize_state_hamts(
+    db: &Database,
     state_store: &PackfileStorage,
     room_id: &str,
     instances: &HashMap<[u8; STATE_GROUP_ID_LENGTH], StateInstance>,
@@ -7282,7 +7283,7 @@ fn materialize_state_hamts(
             derivation: instance.derivation,
         };
         written = written.saturating_add(write_state_group_snapshot(
-            state_store,
+            db,
             &stgp_collection,
             instance_id,
             &record,
@@ -7325,51 +7326,43 @@ fn check_existing_state_group_identity(
 }
 
 fn write_state_group_snapshot(
-    state_store: &PackfileStorage,
+    db: &Database,
     stgp_collection: &[u8; 16],
     instance_id: [u8; 16],
     record: &mtxdb::StateGroupInstance,
 ) -> anyhow::Result<usize> {
-    if let Some(existing) = state_store.get(stgp_collection, &instance_id)? {
-        let _ = check_existing_state_group_identity(
-            &existing.bytes,
-            &instance_id,
-            &record.parents,
-            &record.lthash,
-            record.derivation,
+    let snapshot_bytes = bytes::Bytes::from(mtxdb::encode_state_group_record(record));
+    for _ in 0..8 {
+        let txn = db.begin_transaction();
+        let (existing, versions) =
+            txn.get_with_record_versions(ShardType::State, stgp_collection, &[instance_id])?;
+        if let Some(existing) = &existing[0] {
+            let _ = check_existing_state_group_identity(
+                &existing.bytes,
+                &instance_id,
+                &record.parents,
+                &record.lthash,
+                record.derivation,
+            )?;
+            return Ok(0);
+        }
+        txn.expect_record_version(ShardType::State, *stgp_collection, instance_id, versions[0])?;
+        txn.put(
+            ShardType::State,
+            *stgp_collection,
+            instance_id,
+            &NodeData::new(snapshot_bytes.clone()),
         )?;
-        return Ok(0);
-    }
-    let snapshot = (
-        instance_id,
-        NodeData::new(bytes::Bytes::from(mtxdb::encode_state_group_record(record))),
-    );
-    match filter_new_records(state_store, stgp_collection, vec![snapshot]) {
-        Ok(records) => {
-            if records.is_empty() {
-                return Ok(0);
-            }
-            let count = records.len();
-            state_store.put_many(stgp_collection, &records)?;
-            Ok(count)
-        }
-        Err(error) => {
-            // A concurrent writer may have published the same group id between
-            // the read above and filter_new_records. Accept its record when it
-            // names the same logical snapshot, regardless of representation.
-            if let Some(existing) = state_store.get(stgp_collection, &instance_id)? {
-                let _ = check_existing_state_group_identity(
-                    &existing.bytes,
-                    &instance_id,
-                    &record.parents,
-                    &record.lthash,
-                    record.derivation,
-                )?;
-                return Ok(0);
-            }
-            Err(error)
+        match txn.commit() {
+            Ok(()) => return Ok(1),
+            Err(mtxdb::storage::StorageError::StaleRead { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
     }
+    bail!(
+        "state-group snapshot publication for id {} raced repeatedly",
+        format_id(&instance_id)
+    )
 }
 
 fn state_overlay_diff(from: &StateSet, to: &StateSet) -> mtxdb::StateOverlay {
@@ -12293,6 +12286,7 @@ impl ImportContext<'_> {
         self.room_cache.gap_rooms.insert(export.room_id.clone());
         if self.write_state_hamts {
             repair_import_state_groups(
+                self.db,
                 self.state_store,
                 &events,
                 &[],
@@ -13498,6 +13492,7 @@ fn import_pdu_events_with_raw_state_hamts(
         if write_state_hamts {
             let phase_publish = Instant::now();
             repair_import_state_groups(
+                db,
                 state_store,
                 &all_events,
                 &[],
@@ -14299,7 +14294,7 @@ fn try_direct_raw_import(
     // them, then publish the event -> group mappings.
     let publish_started = Instant::now();
     if !computation.instances.is_empty() {
-        materialize_state_hamts(state_store, room_id, &computation.instances)?;
+        materialize_state_hamts(db, state_store, room_id, &computation.instances)?;
     }
     let mappings: Vec<(String, [u8; STATE_GROUP_ID_LENGTH])> = computation
         .groups
@@ -14594,6 +14589,7 @@ fn warn_incomplete_merges(missing: &[String]) {
     reason = "the repair phase owns cache loading, judging, and state publication together"
 )]
 fn repair_import_state_groups(
+    db: &Database,
     state_store: &PackfileStorage,
     events: &[OwnedValue],
     auth_chain: &[OwnedValue],
@@ -14733,7 +14729,7 @@ fn repair_import_state_groups(
     let phase_hamt = Instant::now();
     let mut materialized = computed_instances.is_empty();
     if !computed_instances.is_empty() {
-        match materialize_state_hamts(state_store, canonical_id, &computed_instances) {
+        match materialize_state_hamts(db, state_store, canonical_id, &computed_instances) {
             Ok(written) => {
                 materialized = true;
                 eprintln!(
