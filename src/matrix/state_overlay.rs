@@ -73,6 +73,24 @@ fn overlay_record_id(magic: [u8; 4], bytes: &[u8]) -> NodeId {
     id
 }
 
+fn verify_record_id(
+    expected: NodeId,
+    magic: [u8; 4],
+    bytes: &[u8],
+    kind: &str,
+    room_id: &str,
+) -> Result<(), StateHamtError> {
+    let actual = overlay_record_id(magic, bytes);
+    if actual != expected {
+        return Err(StateHamtError::InvalidRecord(format!(
+            "{kind} {} content address mismatch: bytes hash to {} in room {room_id}",
+            hex(&expected),
+            hex(&actual)
+        )));
+    }
+    Ok(())
+}
+
 fn write_str(out: &mut Vec<u8>, text: &str) {
     let len = u32::try_from(text.len()).expect("state overlay string length fits u32");
     out.extend_from_slice(&len.to_be_bytes());
@@ -279,6 +297,13 @@ pub fn load_state_overlay_map(
                     hex(&id)
                 )));
             };
+            verify_record_id(
+                id,
+                STATE_OVERLAY_WINDOW_MAGIC,
+                &window.bytes,
+                "overlay window",
+                room_id,
+            )?;
             let ids = decode_state_overlay_window(&window.bytes).map_err(|error| {
                 StateHamtError::InvalidRecord(format!(
                     "invalid overlay window {}: {error}",
@@ -311,6 +336,13 @@ pub fn load_state_overlay_map(
         };
         let decoded = if next_is_checkpoint {
             next_is_checkpoint = false;
+            verify_record_id(
+                id,
+                STATE_OVERLAY_CHECKPOINT_MAGIC,
+                &record.bytes,
+                "overlay checkpoint",
+                room_id,
+            )?;
             decode_state_overlay_checkpoint(&record.bytes).map_err(|error| {
                 StateHamtError::InvalidRecord(format!(
                     "invalid overlay checkpoint {}: {error}",
@@ -318,6 +350,13 @@ pub fn load_state_overlay_map(
                 ))
             })?
         } else {
+            verify_record_id(
+                id,
+                STATE_OVERLAY_DELTA_MAGIC,
+                &record.bytes,
+                "overlay delta",
+                room_id,
+            )?;
             decode_state_overlay_delta(&record.bytes).map_err(|error| {
                 StateHamtError::InvalidRecord(format!(
                     "invalid overlay delta {}: {error}",

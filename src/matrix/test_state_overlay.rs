@@ -500,3 +500,51 @@ fn first_committed_representation_wins_and_bad_snapshots_fail() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn overlay_payload_bytes_must_match_their_content_address() {
+    let root = test_root("content-address");
+    let _ = std::fs::remove_dir_all(&root);
+    let db = Database::open(root.clone()).expect("open db");
+    let base_entries = state(&[
+        ("m.room.create", "", "$create"),
+        ("m.room.name", "", "$name-0"),
+    ]);
+    let base_root_id = install_base(&db, &base_entries);
+    let store = db.pool(ShardType::State);
+    let mutation = overlay(vec![(("m.room.name", ""), Some("$name-1"))]);
+    let mut prepared = prepare_state_overlay_commit(
+        &**store,
+        ROOM,
+        &StateOverlayRef::new(base_root_id),
+        &mutation,
+    )
+    .expect("prepare delta");
+    // Keep the referenced delta id but store different bytes under it.
+    prepared.records[0].1 =
+        encode_state_overlay_delta(&overlay(vec![(("m.room.name", ""), Some("$tampered"))]));
+    let mut expected = base_entries
+        .into_iter()
+        .map(|(event_type, state_key, event_id)| ((event_type, state_key), event_id))
+        .collect::<BTreeMap<_, _>>();
+    apply(&mut expected, &mutation);
+    let id = publish(
+        &db,
+        Vec::new(),
+        state_entries_lthash(&state_vec(&expected)),
+        &prepared,
+    );
+    let error = load_state_group_entries(store, ROOM, &id).expect_err("mismatched payload");
+    assert!(
+        error.to_string().contains("content address mismatch"),
+        "unexpected error: {error}"
+    );
+    let error = load_state_group_entry(store, ROOM, &id, "m.room.member", "@missing:x")
+        .expect_err("mismatched payload point read");
+    assert!(
+        error.to_string().contains("content address mismatch"),
+        "unexpected error: {error}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
