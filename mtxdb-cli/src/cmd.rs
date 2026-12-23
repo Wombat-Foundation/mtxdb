@@ -7085,11 +7085,13 @@ fn materialize_state_hamts(
         // An existing snapshot is authoritative because storage layout does
         // not participate in state-group identity.
         if let Some(existing) = state_store.get(&stgp_collection, &instance_id)? {
-            let decoded = mtxdb::decode_state_group_record(&existing.bytes)
-                .map_err(|error| anyhow!("invalid existing STGP record: {error}"))?;
-            if decoded.lthash != instance.lthash {
-                bail!("existing state-group id has a different lattice digest");
-            }
+            let decoded = check_existing_state_group_identity(
+                &existing.bytes,
+                &instance_id,
+                &instance.parents,
+                &instance.lthash,
+                instance.derivation,
+            )?;
             if let mtxdb::StateRepresentation::Materialized { root_id } = decoded.representation {
                 overlay_bases.insert(instance_id, (root_id, instance.set.clone()));
                 representations.insert(
@@ -7279,17 +7281,12 @@ fn materialize_state_hamts(
             representation: representation.clone(),
             derivation: instance.derivation,
         };
-        let snapshot = (
+        written = written.saturating_add(write_state_group_snapshot(
+            state_store,
+            &stgp_collection,
             instance_id,
-            NodeData::new(bytes::Bytes::from(mtxdb::encode_state_group_record(
-                &record,
-            ))),
-        );
-        let records = filter_new_records(state_store, &stgp_collection, vec![snapshot])?;
-        if !records.is_empty() {
-            state_store.put_many(&stgp_collection, &records)?;
-            written = written.saturating_add(records.len());
-        }
+            &record,
+        )?);
         representations.insert(instance_id, representation);
         if let Some(base) = next_overlay_base {
             overlay_bases.insert(instance_id, base);
@@ -7297,6 +7294,82 @@ fn materialize_state_hamts(
         done.insert(instance_id);
     }
     Ok(written)
+}
+
+fn canonical_state_group_parents(parents: &[[u8; 16]]) -> Vec<[u8; 16]> {
+    let mut canonical = parents.to_vec();
+    canonical.sort_unstable();
+    canonical.dedup();
+    canonical
+}
+
+fn check_existing_state_group_identity(
+    existing_bytes: &[u8],
+    instance_id: &[u8; 16],
+    parents: &[[u8; 16]],
+    lthash: &[u8; 32],
+    derivation: mtxdb::StateGroupDerivation,
+) -> anyhow::Result<mtxdb::StateGroupInstance> {
+    let decoded = mtxdb::decode_state_group_record(existing_bytes)
+        .map_err(|error| anyhow!("invalid existing STGP record: {error}"))?;
+    if decoded.lthash != *lthash
+        || decoded.derivation != derivation
+        || canonical_state_group_parents(&decoded.parents) != canonical_state_group_parents(parents)
+    {
+        bail!(
+            "state-group id {} already exists with different parents, lattice digest, or derivation",
+            format_id(instance_id)
+        );
+    }
+    Ok(decoded)
+}
+
+fn write_state_group_snapshot(
+    state_store: &PackfileStorage,
+    stgp_collection: &[u8; 16],
+    instance_id: [u8; 16],
+    record: &mtxdb::StateGroupInstance,
+) -> anyhow::Result<usize> {
+    if let Some(existing) = state_store.get(stgp_collection, &instance_id)? {
+        let _ = check_existing_state_group_identity(
+            &existing.bytes,
+            &instance_id,
+            &record.parents,
+            &record.lthash,
+            record.derivation,
+        )?;
+        return Ok(0);
+    }
+    let snapshot = (
+        instance_id,
+        NodeData::new(bytes::Bytes::from(mtxdb::encode_state_group_record(record))),
+    );
+    match filter_new_records(state_store, stgp_collection, vec![snapshot]) {
+        Ok(records) => {
+            if records.is_empty() {
+                return Ok(0);
+            }
+            let count = records.len();
+            state_store.put_many(stgp_collection, &records)?;
+            Ok(count)
+        }
+        Err(error) => {
+            // A concurrent writer may have published the same group id between
+            // the read above and filter_new_records. Accept its record when it
+            // names the same logical snapshot, regardless of representation.
+            if let Some(existing) = state_store.get(stgp_collection, &instance_id)? {
+                let _ = check_existing_state_group_identity(
+                    &existing.bytes,
+                    &instance_id,
+                    &record.parents,
+                    &record.lthash,
+                    record.derivation,
+                )?;
+                return Ok(0);
+            }
+            Err(error)
+        }
+    }
 }
 
 fn state_overlay_diff(from: &StateSet, to: &StateSet) -> mtxdb::StateOverlay {

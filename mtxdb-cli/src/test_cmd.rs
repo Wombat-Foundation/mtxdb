@@ -12974,3 +12974,132 @@ fn auth_check_keeps_using_the_body_for_non_msc4242_records() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn materializer_accepts_existing_matching_state_group_with_other_representation() {
+    let scratch = unique_temp_dir().join("matching-stgp-representation");
+    let room = "!overlay:example.org";
+    let db = Database::open(scratch.clone()).unwrap();
+    let state_store = db.pool(ShardType::State);
+    let collection = mtxdb::state_group_collection_id(room).unwrap();
+    super::prepare_state_collection(state_store, &collection, &super::state_group_metadata(room))
+        .unwrap();
+
+    let set = super::state_set_from_entries(vec![
+        (
+            "m.room.create".to_owned(),
+            String::new(),
+            "$create".to_owned(),
+        ),
+        ("m.room.name".to_owned(), String::new(), "$name".to_owned()),
+    ]);
+    let lthash = set.lthash();
+    let parents: Vec<[u8; 16]> = Vec::new();
+    let derivation = mtxdb::StateGroupDerivation::new(
+        mtxdb::StateGroupResolver::V2,
+        mtxdb::StateGroupTrust::TrustedImport,
+    );
+    let instance_id = mtxdb::state_group_instance_id(room, &parents, &lthash, derivation);
+    let existing_record = mtxdb::StateGroupInstance {
+        parents: parents.clone(),
+        lthash,
+        representation: mtxdb::StateRepresentation::Materialized {
+            root_id: [0xAA; 16],
+        },
+        derivation,
+    };
+    let existing_bytes = mtxdb::encode_state_group_record(&existing_record);
+    state_store
+        .put(
+            &collection,
+            &instance_id,
+            &NodeData::new(Bytes::from(existing_bytes.clone())),
+        )
+        .unwrap();
+
+    let mut instances = HashMap::new();
+    instances.insert(
+        instance_id,
+        super::StateInstance {
+            parents,
+            lthash,
+            set,
+            derivation,
+        },
+    );
+    let written = super::materialize_state_hamts(state_store, room, &instances).unwrap();
+    assert_eq!(written, 0, "existing matching snapshot is kept");
+    assert_eq!(
+        state_store
+            .get(&collection, &instance_id)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        Bytes::from(existing_bytes),
+        "materializer must not replace the existing representation"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(scratch);
+}
+
+#[test]
+fn materializer_rejects_existing_state_group_with_different_identity() {
+    let scratch = unique_temp_dir().join("different-stgp-identity");
+    let room = "!overlay-conflict:example.org";
+    let db = Database::open(scratch.clone()).unwrap();
+    let state_store = db.pool(ShardType::State);
+    let collection = mtxdb::state_group_collection_id(room).unwrap();
+    super::prepare_state_collection(state_store, &collection, &super::state_group_metadata(room))
+        .unwrap();
+
+    let set = super::state_set_from_entries(vec![(
+        "m.room.name".to_owned(),
+        String::new(),
+        "$name".to_owned(),
+    )]);
+    let lthash = set.lthash();
+    let derivation = mtxdb::StateGroupDerivation::new(
+        mtxdb::StateGroupResolver::V2,
+        mtxdb::StateGroupTrust::TrustedImport,
+    );
+    let instance_id = mtxdb::state_group_instance_id(room, &[], &lthash, derivation);
+    let conflicting_record = mtxdb::StateGroupInstance {
+        parents: Vec::new(),
+        lthash: [0x11; 32],
+        representation: mtxdb::StateRepresentation::Materialized {
+            root_id: [0xAA; 16],
+        },
+        derivation,
+    };
+    state_store
+        .put(
+            &collection,
+            &instance_id,
+            &NodeData::new(Bytes::from(mtxdb::encode_state_group_record(
+                &conflicting_record,
+            ))),
+        )
+        .unwrap();
+
+    let mut instances = HashMap::new();
+    instances.insert(
+        instance_id,
+        super::StateInstance {
+            parents: Vec::new(),
+            lthash,
+            set,
+            derivation,
+        },
+    );
+    let error = super::materialize_state_hamts(state_store, room, &instances).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already exists with different parents, lattice digest, or derivation"),
+        "unexpected error: {error}"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(scratch);
+}
