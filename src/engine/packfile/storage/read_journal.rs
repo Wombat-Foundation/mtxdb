@@ -952,10 +952,18 @@ impl PackfileStorage {
         }
         let advanced = self.read_covered_lsn.load(Ordering::Acquire) > coverage_before_attempts;
         if reload_failed || advanced {
-            Err(StorageError::WouldBlock(
-                "read-committed reload failed or checkpoint coverage advanced; retry the read"
-                    .to_owned(),
-            ))
+            let message = match super::migrations::unsupported_checkpoint_magic(&self.base_dir) {
+                Some(found) => format!(
+                    "read-committed reload failed: index.checkpoint is in an unsupported format \
+                     ({found}); a read-only handle cannot rebuild it, so a writable open (for \
+                     example `mtxdb sync`) must rewrite it first"
+                ),
+                None => {
+                    "read-committed reload failed or checkpoint coverage advanced; retry the read"
+                        .to_owned()
+                }
+            };
+            Err(StorageError::WouldBlock(message))
         } else {
             Err(StorageError::Corrupt(
                 "read-committed journal segment skips LSNs not covered by the loaded checkpoint"

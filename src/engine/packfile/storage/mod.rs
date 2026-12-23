@@ -39,6 +39,7 @@ mod read_journal;
 use read_journal::ReadJournal;
 pub use read_journal::ReadSnapshot;
 mod checkpoint_sync;
+mod migrations;
 mod open;
 mod pack_backing;
 mod recovery;
