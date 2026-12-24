@@ -146,6 +146,26 @@ impl AuthGraph {
         }
     }
 
+    /// The closure of each of several events, in order, walking shared
+    /// ancestors once. `None` marks one that is incomplete.
+    ///
+    /// The closure of every event reached stays in memory until this returns.
+    ///
+    /// # Errors
+    /// As [`Self::compute`].
+    pub fn compute_many(&self, short_ids: &[u32]) -> Result<Vec<Option<BitmapSet>>, StorageError> {
+        let mut walk = Walk::new(self);
+        short_ids
+            .iter()
+            .map(|&short_id| {
+                Ok(match walk.closure(short_id)? {
+                    WalkOutcome::Complete(set) => Some(set),
+                    WalkOutcome::Incomplete => None,
+                })
+            })
+            .collect()
+    }
+
     /// The union of several events' ancestors. The queried events themselves
     /// are not included.
     ///
@@ -419,7 +439,7 @@ impl AuthClosure {
         Self {
             adjacency,
             store: ClosureStore::new(pool, closure_scope(events)),
-            domain: DomainTag::for_scope(pool, &events),
+            domain: adjacency.closure_domain(),
         }
     }
 

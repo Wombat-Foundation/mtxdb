@@ -539,3 +539,29 @@ fn persisted_closure_is_absent_until_a_generation_covers_the_event() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn closures_computed_together_match_those_computed_alone() {
+    let root = test_root("compute-many");
+    let db = Database::open(root.clone()).unwrap();
+    let closure = AuthClosure::from_adjacency(record_room(&db));
+    let graph = closure.graph(&db).unwrap();
+    // `$orphan` cites an event that was never recorded; it must not affect the
+    // events around it.
+    let ids: Vec<u32> = ["$m1", "$orphan", "$create", "$m2"]
+        .iter()
+        .map(|id| graph.short_id(id).unwrap())
+        .collect();
+    let together = graph.compute_many(&ids).unwrap();
+    for (id, set) in ids.iter().zip(&together) {
+        let alone = match graph.compute_at(*id).unwrap() {
+            ClosureOutcome::Complete(set) => Some(set),
+            ClosureOutcome::Incomplete { .. } => None,
+        };
+        assert_eq!(set, &alone);
+    }
+    assert!(together[1].is_none());
+    assert_eq!(together.iter().flatten().count(), 3);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -799,3 +799,78 @@ fn state_dag_events_take_their_auth_events_from_the_metadata() {
         Some(vec!["$a".to_owned(), "$create".to_owned()])
     );
 }
+
+/// State events carry their whole auth chain. Messages do not, and neither does a
+/// state event with an auth event that is not in the store.
+#[test]
+fn converted_state_events_carry_their_auth_closure() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let room_id = "!v1:old.example";
+    let db = Database::open(source.clone()).unwrap();
+    let auth_of = |id: &str, state: bool, auth: &[&str]| {
+        let auth: Vec<String> = auth
+            .iter()
+            .map(|id| format!(r#"["{id}",{{"sha256":"x"}}]"#))
+            .collect();
+        let state = if state { r#""state_key":"","# } else { "" };
+        let body = format!(
+            r#"{{"type":"x",{state}"event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[{}],"prev_events":[]}}"#,
+            auth.join(",")
+        );
+        put_old_event(&db, room_id, id, r#"{"outlier":true}"#, &body);
+    };
+    auth_of("$create:x", true, &[]);
+    auth_of("$member:x", true, &["$create:x"]);
+    auth_of("$power:x", true, &["$create:x", "$member:x"]);
+    auth_of("$rejected:x", true, &["$power:x"]);
+    auth_of("$message:x", false, &["$power:x"]);
+    auth_of("$gap:x", true, &["$create:x", "$never-stored:x"]);
+    auth_of("$after-gap:x", true, &["$gap:x"]);
+    db.pool(ShardType::EventDag).sync().unwrap();
+    drop(db);
+    let rejected = root.join("rejected.txt");
+    std::fs::write(&rejected, "$rejected:x auth_error\n").unwrap();
+    let outliers = root.join("outliers.txt");
+    std::fs::write(&outliers, "").unwrap();
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+
+    let db =
+        Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
+    let collection = event_collection(room_id);
+    let adjacency = mtxdb::csr_adjacency::CsrAdjacency::for_collection(&collection);
+    let closure = |id: &str| {
+        let record = db
+            .pool(ShardType::EventDag)
+            .get(&collection, &mtxdb::event_record_id(id.as_bytes()))
+            .unwrap()
+            .unwrap();
+        let bytes = mtxdb::event_record::decode_event_record_for(id.as_bytes(), &record.bytes)
+            .unwrap()
+            .auth_closure?;
+        let set = mtxdb::BitmapSet::decode_in_domain(&bytes, adjacency.closure_domain()).unwrap();
+        let ids: Vec<u32> = set.iter().collect();
+        let mut names: Vec<String> = adjacency
+            .resolve_event_ids(&db, &ids)
+            .unwrap()
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
+        names.sort();
+        Some(names)
+    };
+    let names = |ids: &[&str]| Some(ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+    assert_eq!(closure("$create:x"), names(&[]));
+    assert_eq!(closure("$member:x"), names(&["$create:x"]));
+    assert_eq!(
+        closure("$rejected:x"),
+        names(&["$create:x", "$member:x", "$power:x"])
+    );
+    assert_eq!(closure("$message:x"), None);
+    assert_eq!(closure("$gap:x"), None);
+    assert_eq!(closure("$after-gap:x"), None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}

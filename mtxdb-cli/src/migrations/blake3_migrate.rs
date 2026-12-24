@@ -11,18 +11,20 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _};
+use mtxdb::auth_closure::AuthClosure;
 use mtxdb::csr_adjacency::{AppendDurability, CsrAdjacency, EventEdges};
 use mtxdb::event_record::{
-    encode_event_record, EventRecord as StoredEventRecord, REASON_UNRECORDED,
+    decode_event_record_for, encode_event_record, EventRecord as StoredEventRecord,
+    REASON_UNRECORDED,
 };
 use mtxdb::interop::{
     encode_state_group_refcount, event_state_group_runs, homeserver_pool_policies,
     homeserver_runs_on_disk, state_group_refcount_id, Verdict,
 };
 use mtxdb::{
-    Database, DatabaseLayout, DigestAlgorithm, NodeData, NodeId, PackfileStorage, ShardType,
-    StorageEngine, COLLECTION_METADATA_RECORD_ID, MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_INTL,
-    MEMBER_NAMESPACE_PREV, MEMBER_NAMESPACE_STAT,
+    BitmapSet, Database, DatabaseLayout, DigestAlgorithm, NodeData, NodeId, PackfileStorage,
+    ShardType, StorageEngine, COLLECTION_METADATA_RECORD_ID, MEMBER_NAMESPACE_AUTH,
+    MEMBER_NAMESPACE_INTL, MEMBER_NAMESPACE_PREV, MEMBER_NAMESPACE_STAT,
 };
 use rezzy::json::Value;
 use sha2::{Digest as _, Sha256};
@@ -45,7 +47,6 @@ type MigrationOutput = (
     CollectionMap,
     BTreeMap<i64, Vec<u8>>,
     Vec<SourceEvent>,
-    Writes,
     Writes,
 );
 
@@ -338,6 +339,7 @@ struct SourceEvent {
     target_record: Vec<u8>,
     rejected: bool,
     outlier: bool,
+    is_state: bool,
     prev: Vec<String>,
     /// `None` for a rejected state DAG event whose auth events were never
     /// calculated. Synapse records no edges for it.
@@ -495,6 +497,7 @@ fn build_migration(
                 target_record,
                 rejected: rejected_code.is_some(),
                 outlier,
+                is_state: body_value.get("state_key").is_some(),
                 prev,
                 auth,
                 redacts,
@@ -534,13 +537,8 @@ fn build_migration(
         }
     }
 
-    let mut dag_writes: Writes = HashMap::new();
     let mut state_writes: Writes = HashMap::new();
     for event in &events {
-        dag_writes
-            .entry(event.room_collection)
-            .or_default()
-            .push((event.new_node, NodeData::from_slice(&event.target_record)));
         let locator_collection = target_locator_collection(&event.new_node);
         state_writes
             .entry(locator_collection)
@@ -775,7 +773,6 @@ fn build_migration(
         source_server_pool,
         target_index,
         events,
-        dag_writes,
         state_writes,
     ))
 }
@@ -1156,6 +1153,143 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Add the auth closure of every state event to its record.
+///
+/// Closures are sets of the short ids that `rebuild_csr` assigned, so this must
+/// follow it. A state event with an auth ancestor that is not in the store has
+/// no complete closure, and is left without one.
+fn add_auth_closures(db: &Database, events: &mut [SourceEvent]) -> anyhow::Result<usize> {
+    let mut rooms: BTreeMap<[u8; 16], Vec<&mut SourceEvent>> = BTreeMap::new();
+    for event in events
+        .iter_mut()
+        .filter(|event| event.is_state && event.auth.is_some())
+    {
+        rooms.entry(event.room_collection).or_default().push(event);
+    }
+    let mut stored = 0_usize;
+    for (collection, room_events) in rooms {
+        let graph = AuthClosure::from_adjacency(CsrAdjacency::for_collection(&collection))
+            .graph(db)
+            .map_err(|error| {
+                anyhow!("reading auth edges of {}: {error}", hex::encode(collection))
+            })?;
+        let ids = room_events
+            .iter()
+            .map(|event| {
+                graph
+                    .short_id(&event.event_id)
+                    .ok_or_else(|| anyhow!("event {} has no short id", event.event_id))
+            })
+            .collect::<anyhow::Result<Vec<u32>>>()?;
+        let sets = graph
+            .compute_many(&ids)
+            .map_err(|error| anyhow!("auth closures of {}: {error}", hex::encode(collection)))?;
+        for (event, set) in room_events.into_iter().zip(sets) {
+            let Some(set) = set else { continue };
+            let add = || {
+                let mut record =
+                    decode_event_record_for(event.event_id.as_bytes(), &event.target_record)?;
+                record.auth_closure = Some(set.encode()?);
+                encode_event_record(&record)
+            };
+            event.target_record = add().map_err(|error: mtxdb::storage::StorageError| {
+                anyhow!("adding the auth closure of {}: {error}", event.event_id)
+            })?;
+            stored = stored.saturating_add(1);
+        }
+    }
+    Ok(stored)
+}
+
+/// Check every stored closure against a walk of the auth events named by the
+/// bodies, which uses neither the CSR rows nor the code that built the closures.
+fn verify_auth_closures(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
+    for (collection, room_events) in events_by_room(events) {
+        let room = hex::encode(collection);
+        let names: Vec<&str> = room_events
+            .iter()
+            .flat_map(|event| {
+                std::iter::once(&event.event_id)
+                    .chain(event.auth.iter().flatten())
+                    .map(String::as_str)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let adjacency = CsrAdjacency::for_collection(&collection);
+        let id_of: HashMap<&str, u32> = adjacency
+            .short_ids(db, &names)
+            .map_err(|error| anyhow!("reading the short ids of {room}: {error}"))?
+            .into_iter()
+            .zip(&names)
+            .map(|(id, name)| Ok((*name, id.ok_or_else(|| anyhow!("{name} has no short id"))?)))
+            .collect::<anyhow::Result<_>>()?;
+        let auth: HashMap<u32, Vec<u32>> = room_events
+            .iter()
+            .map(|event| {
+                let parents = event.auth.iter().flatten();
+                let parents = parents.map(|id| id_of[id.as_str()]).collect();
+                (id_of[event.event_id.as_str()], parents)
+            })
+            .collect();
+        for events in room_events.chunks(1_000) {
+            let nodes: Vec<NodeId> = events.iter().map(|event| event.new_node).collect();
+            let records = db
+                .pool(ShardType::EventDag)
+                .get_many(&collection, &nodes)
+                .map_err(|error| anyhow!("reading the events of {room}: {error}"))?;
+            for (event, record) in events.iter().zip(records) {
+                let event_id = &event.event_id;
+                let record = record.ok_or_else(|| anyhow!("event {event_id} is missing"))?;
+                let stored = decode_event_record_for(event_id.as_bytes(), &record.bytes)
+                    .and_then(|record| {
+                        record
+                            .auth_closure
+                            .map(|set| {
+                                BitmapSet::decode_in_domain(&set, adjacency.closure_domain())
+                            })
+                            .transpose()
+                    })
+                    .map_err(|error| anyhow!("auth closure of {event_id}: {error}"))?;
+                let expected = event
+                    .is_state
+                    .then(|| walk_auth(&auth, id_of[event_id.as_str()]))
+                    .flatten();
+                if stored.map(|set| set.iter().collect::<HashSet<u32>>()) != expected {
+                    bail!("the auth closure stored for {event_id} differs from the bodies");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// All auth ancestors of `root`, or `None` if one of them is not stored.
+fn walk_auth(auth: &HashMap<u32, Vec<u32>>, root: u32) -> Option<HashSet<u32>> {
+    let mut found = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        for &parent in auth.get(&id)? {
+            if found.insert(parent) {
+                pending.push(parent);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The event records to write, by room.
+fn event_writes(events: &[SourceEvent]) -> Writes {
+    let mut writes = Writes::new();
+    for event in events {
+        writes
+            .entry(event.room_collection)
+            .or_default()
+            .push((event.new_node, NodeData::from_slice(&event.target_record)));
+    }
+    writes
+}
+
 /// Read every event's CSR rows back and compare them with its body.
 fn verify_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
     fn ids(list: &[String]) -> BTreeSet<String> {
@@ -1361,7 +1495,7 @@ pub(crate) fn migrate(
 
     let _ = server_name;
     let result = (|| -> anyhow::Result<()> {
-        let (source_dag, source_state, _source_server, index, events, dag_writes, state_writes) =
+        let (source_dag, source_state, _source_server, index, mut events, state_writes) =
             build_migration(source, namespace, rejected_path, outliers_path)?;
         let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())]);
         let _ = source_dag;
@@ -1369,9 +1503,12 @@ pub(crate) fn migrate(
 
         let db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("creating destination {}: {error}", temp.display()))?;
-        write_writes(&db, ShardType::EventDag, &dag_writes)?;
         write_writes(&db, ShardType::State, &state_writes)?;
         rebuild_csr(&db, &events)?;
+        // Closures use the short ids the rebuild assigned, so bodies go last.
+        let closures = add_auth_closures(&db, &mut events)?;
+        let dag_writes = event_writes(&events);
+        write_writes(&db, ShardType::EventDag, &dag_writes)?;
 
         // Marker goes in last, after every body/locator/state/adjacency write.
         let marker_node = blake_node(&[FORMAT_MARKER_KEY]);
@@ -1396,13 +1533,14 @@ pub(crate) fn migrate(
         let verify_db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("reopening destination for CSR verification: {error}"))?;
         verify_csr(&verify_db, &events)?;
+        verify_auth_closures(&verify_db, &events)?;
         drop(verify_db);
         let dest_dag = scan_pool(&temp, ShardType::EventDag)?;
         let dest_state = scan_pool(&temp, ShardType::State)?;
         let dest_digest = digest_records(&[(0, dest_dag), (1, dest_state)]);
 
         println!(
-            "{{\"events\":{},\"rooms\":{},\"state_groups\":{},\"source_digest\":\"{}\",\"destination_digest\":\"{}\"}}",
+            "{{\"events\":{},\"rooms\":{},\"state_groups\":{},\"auth_closures\":{closures},\"state_events\":{},\"source_digest\":\"{}\",\"destination_digest\":\"{}\"}}",
             events.len(),
             events
                 .iter()
@@ -1410,6 +1548,7 @@ pub(crate) fn migrate(
                 .collect::<BTreeSet<_>>()
                 .len(),
             index.len(),
+            events.iter().filter(|event| event.is_state).count(),
             hex::encode(source_digest),
             hex::encode(dest_digest),
         );

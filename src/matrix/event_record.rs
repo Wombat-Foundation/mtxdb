@@ -24,6 +24,7 @@ const TAG_OUTLIER: u8 = 0x04;
 const TAG_ARRIVAL_ORDERING: u8 = 0x05;
 const TAG_EVENT_ID: u8 = 0x11;
 const TAG_APPLICATION: u8 = 0x10;
+const TAG_AUTH_CLOSURE: u8 = 0x12;
 
 /// A rejection or soft-fail whose reason was not recorded.
 pub const REASON_UNRECORDED: u8 = 0;
@@ -45,6 +46,14 @@ pub struct EventRecord {
     pub status: Verdict,
     /// Metadata owned by the application; empty when there is none.
     pub application: Vec<u8>,
+    /// The event's transitive auth ancestors, an encoded [`BitmapSet`] over
+    /// its room's event short ids. Only complete closures of state events are
+    /// stored. The room is not known here, so a reader must decode it with
+    /// [`BitmapSet::decode_in_domain`].
+    ///
+    /// [`BitmapSet`]: crate::bitmap_set::BitmapSet
+    /// [`BitmapSet::decode_in_domain`]: crate::bitmap_set::BitmapSet::decode_in_domain
+    pub auth_closure: Option<Vec<u8>>,
     /// Entries this version does not know, kept so a rewrite does not drop them.
     pub unknown: Vec<(u8, Vec<u8>)>,
     /// The event body.
@@ -65,6 +74,7 @@ fn is_known(tag: u8) -> bool {
             | TAG_ARRIVAL_ORDERING
             | TAG_APPLICATION
             | TAG_EVENT_ID
+            | TAG_AUTH_CLOSURE
     )
 }
 
@@ -97,6 +107,12 @@ pub fn encode_event_record(record: &EventRecord) -> Result<Vec<u8>, StorageError
     );
     entries.push((TAG_APPLICATION, record.application.clone()));
     entries.push((TAG_EVENT_ID, record.event_id.clone()));
+    entries.extend(
+        record
+            .auth_closure
+            .clone()
+            .map(|closure| (TAG_AUTH_CLOSURE, closure)),
+    );
     if record.unknown.iter().any(|(tag, _)| is_known(*tag)) {
         return Err(corrupt("known tag passed as unknown"));
     }
@@ -174,6 +190,7 @@ pub fn decode_event_record(bytes: &[u8]) -> Result<EventRecord, StorageError> {
             }
             TAG_EVENT_ID => record.event_id = value.to_vec(),
             TAG_APPLICATION => record.application = value.to_vec(),
+            TAG_AUTH_CLOSURE => record.auth_closure = Some(value.to_vec()),
             _ => record.unknown.push((tag, value.to_vec())),
         }
     }

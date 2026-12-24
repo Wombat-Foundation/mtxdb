@@ -44,6 +44,7 @@ type ClaimedEdges = BTreeSet<(Vec<u8>, u16)>;
 use crate::csr::store::{CsrStore, RowRecord, ScopeId};
 use crate::csr::{Edge, EdgeFamily, EdgeKey, ReverseCsr};
 use crate::database::{Database, DatabaseTransaction};
+use crate::domain_tag::DomainTag;
 use crate::edge_log::{EdgeLog, LoggedEvent};
 use crate::layout::ShardType;
 use crate::short_id::{GraphReader, ShortIdIndex};
@@ -396,6 +397,17 @@ impl CsrAdjacency {
     #[must_use]
     pub const fn events_index(&self) -> ShortIdIndex {
         self.events
+    }
+
+    /// The domain every auth-closure bitmap over this room is tagged with.
+    ///
+    /// It names the scope, not one assignment of its short ids. After
+    /// [`Self::purge`] the ids are handed out again, so closures encoded before
+    /// it would still decode, with the wrong events: drop them first.
+    #[must_use]
+    pub fn closure_domain(&self) -> DomainTag {
+        let (pool, events) = self.events.scope();
+        DomainTag::for_scope(pool, &events)
     }
 
     /// Record an event's `prev`, `auth` and (optional) relation in one

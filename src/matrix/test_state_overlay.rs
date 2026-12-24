@@ -5,8 +5,8 @@ use bytes::Bytes;
 
 use super::*;
 use crate::state_group::{
-    state_group_collection_id, StateGroupDerivation, StateGroupInstance, StateGroupResolver,
-    StateGroupTrust, StateOverlayRef, StateRepresentation,
+    state_group_collection_id, StateGroupDerivation, StateGroupId, StateGroupInstance,
+    StateGroupResolver, StateGroupTrust, StateOverlayRef, StateRepresentation,
 };
 use crate::state_hamt::{
     build_state_hamt, extract_state_edges, load_state_group_entries, load_state_group_entry,
@@ -245,12 +245,20 @@ fn linear_history_seals_windows_checkpoints_and_applies_tombstones() {
 
         if index == 15 {
             assert_eq!(reference.window_ids.len(), 1, "16th delta seals a window");
-            assert!(reference.tail_delta_ids.is_empty());
+            assert_eq!(
+                reference.tail_delta_ids,
+                Vec::<StateGroupId>::new(),
+                "tail deltas must be empty"
+            );
             assert!(reference.checkpoint_id.is_none());
         }
         if index == 47 {
             assert_eq!(reference.window_ids.len(), 3, "three sealed windows");
-            assert!(reference.tail_delta_ids.is_empty());
+            assert_eq!(
+                reference.tail_delta_ids,
+                Vec::<StateGroupId>::new(),
+                "tail deltas must be empty"
+            );
         }
         if index == 50 {
             assert_eq!(reference.window_ids.len(), 3);
@@ -258,8 +266,12 @@ fn linear_history_seals_windows_checkpoints_and_applies_tombstones() {
         }
         if index == 63 {
             assert!(reference.checkpoint_id.is_some(), "64th delta folds");
-            assert!(reference.window_ids.is_empty());
-            assert!(reference.tail_delta_ids.is_empty());
+            assert_eq!(reference.window_ids, Vec::<StateGroupId>::new());
+            assert_eq!(
+                reference.tail_delta_ids,
+                Vec::<StateGroupId>::new(),
+                "tail deltas must be empty"
+            );
         }
         if matches!(index, 0 | 5 | 15 | 16 | 31 | 32 | 50 | 63 | 64 | 69) {
             let store = db.pool(ShardType::State);
@@ -399,8 +411,14 @@ fn forks_are_isolated_and_join_checkpoint_merges() {
     let merged_overlay: StateOverlay = merged_mutation;
     let merged_prepared = prepare_state_overlay_checkpoint(base_root_id, &merged_overlay);
     assert!(merged_prepared.reference.checkpoint_id.is_some());
-    assert!(merged_prepared.reference.window_ids.is_empty());
-    assert!(merged_prepared.reference.tail_delta_ids.is_empty());
+    assert_eq!(
+        merged_prepared.reference.window_ids,
+        Vec::<StateGroupId>::new()
+    );
+    assert_eq!(
+        merged_prepared.reference.tail_delta_ids,
+        Vec::<StateGroupId>::new()
+    );
     let join_id = publish(
         &db,
         vec![member_id, rename_id],

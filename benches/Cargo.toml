@@ -257,3 +257,9 @@ harness = false
 name = "state_overlay"
 path = "state_overlay.rs"
 harness = false
+
+# Inline event-record BitmapSet closure vs CSR auth-row walk for one room.
+[[bench]]
+name = "closure_read_measure"
+path = "closure_read_measure.rs"
+harness = false

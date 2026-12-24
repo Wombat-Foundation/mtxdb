@@ -12,6 +12,7 @@ fn full() -> EventRecord {
             arrival_ordering: Some(7),
         },
         application: b"{\"txn_id\":\"t\"}".to_vec(),
+        auth_closure: Some(b"closure".to_vec()),
         unknown: vec![(0x09, b"later".to_vec()), (0x20, Vec::new())],
         body: b"{\"type\":\"m.room.message\"}".to_vec(),
     }
