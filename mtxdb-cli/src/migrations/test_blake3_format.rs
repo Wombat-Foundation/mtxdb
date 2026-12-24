@@ -1184,6 +1184,13 @@ fn state_side_records_are_all_accounted_for() {
     });
     expect("unknown-event", locator_kind);
     put(&|db| put_old_edge_locator(db, room_id, "$unknown:old.example", false));
+    let redaction_key = format!("redaction:{}:{one}", namespace_hex(SERVER));
+    let redaction = |id: &[u8]| [&14_u32.to_be_bytes()[..], id, &[1]].concat();
+    let cut_short = redaction(b"$r:old");
+    put(&|db| put_old_flat(db, redaction_key.as_bytes(), &cut_short));
+    expect("redaction", "damaged redaction record");
+    let whole = redaction(b"$r:old.example");
+    put(&|db| put_old_flat(db, redaction_key.as_bytes(), &whole));
     let prev_kind = "previous events cannot be verified";
     put(&|db| put_old_prev(db, room_id, edges_node, &old_backward(two, &[one])));
     expect("differs", prev_kind);
@@ -1220,50 +1227,84 @@ fn state_side_records_are_all_accounted_for() {
 /// A converted store has no flag index: its events' own records answer.
 #[test]
 fn flags_are_listed_for_every_room_of_a_converted_store() {
+    use mtxdb::room_flag::Flag;
+
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("source");
     let db = Database::open(source.clone()).unwrap();
-    for (room, id, metadata) in [
-        ("!a:x", "$1:x", r#"{"outlier":true,"soft_failed":true}"#),
-        ("!a:x", "$2:x", r#"{"outlier":true}"#),
-        ("!b:x", "$3:x", r#"{"outlier":true,"soft_failed":true}"#),
+    let redacts = |id: &str| format!(r#""type":"m.room.redaction","redacts":"{id}""#);
+    let plain = || r#""type":"x""#.to_owned();
+    for (room, id, sender, fields, metadata) in [
+        ("!a:x", "$1:x", "@a:x", plain(), r#"{"soft_failed":true}"#),
+        ("!a:x", "$2:x", "@a:x", plain(), "{}"),
+        // The first redaction of `$2:x` is from a server that may not redact it.
+        (
+            "!a:x",
+            "$3:x",
+            "@a:y",
+            redacts("$2:x"),
+            r#"{"recheck_redaction":true}"#,
+        ),
+        (
+            "!a:x",
+            "$4:x",
+            "@b:x",
+            redacts("$2:x"),
+            r#"{"recheck_redaction":true}"#,
+        ),
+        ("!a:x", "$5:x", "@a:x", redacts("$1:x"), "{}"),
+        ("!b:x", "$6:x", "@a:x", plain(), r#"{"soft_failed":true}"#),
     ] {
         let body = format!(
-            r#"{{"type":"x","event_id":"{id}","room_id":"{room}","sender":"@a:x","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}}"#
+            r#"{{{fields},"event_id":"{id}","room_id":"{room}","sender":"{sender}","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}}"#
         );
         put_old_event(&db, room, id, metadata, &body);
     }
+    let namespace = namespace_hex(SERVER);
+    let recorded = [&4_u32.to_be_bytes()[..], b"$3:x", &[0]].concat();
+    put_old_flat(
+        &db,
+        format!("redaction:{namespace}:$2:x").as_bytes(),
+        &recorded,
+    );
     db.pool(ShardType::EventDag).sync().unwrap();
+    db.pool(ShardType::State).sync().unwrap();
     drop(db);
-    let none = root.join("none.txt");
-    std::fs::write(&none, "").unwrap();
+    let rejected = root.join("rejected.txt");
+    std::fs::write(&rejected, "$5:x auth_error\n").unwrap();
+    let outliers = root.join("outliers.txt");
+    std::fs::write(&outliers, "$1:x\n$2:x\n$3:x\n$4:x\n$6:x\n").unwrap();
     let dest = root.join("dest");
-    migrate(&source, &dest, SERVER, SERVER, &none, &none).unwrap();
+    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
 
-    let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
-    let store = PackfileStorage::open_read_committed_shared(
-        layout.pool_path(ShardType::EventDag),
-        layout.shared_wal_path(),
-        ShardType::EventDag,
-    )
-    .unwrap();
-    let soft_failed: Vec<_> = crate::event_flags::read_statuses(&store, None)
-        .unwrap()
-        .into_iter()
-        .map(|room| {
-            assert_eq!(room.unreadable, 0);
-            let ids: Vec<_> = room
-                .events
-                .into_iter()
-                .filter(|(_, status)| status.soft_fail.is_some())
-                .map(|(id, _)| id)
-                .collect();
-            (room.room_id, ids)
-        })
-        .collect();
-    let expected = [("!a:x", "$1:x"), ("!b:x", "$3:x")]
-        .map(|(room, id)| (room.to_owned(), vec![id.to_owned()]));
-    assert_eq!(soft_failed, expected);
-    drop(store);
+    let db =
+        Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
+    let rooms = crate::event_flags::read_statuses(&db, None).unwrap();
+    assert!(rooms
+        .iter()
+        .all(|room| room.unreadable == 0 && !room.has_timeline));
+    let listed = |flag: Flag| -> Vec<(&str, &str)> {
+        rooms
+            .iter()
+            .flat_map(|room| {
+                room.events
+                    .iter()
+                    .map(|event| (room.room_id.as_str(), event))
+            })
+            .filter(|(_, event)| super::super::has_flag(event, flag))
+            .map(|(room, event)| (room, event.id.as_str()))
+            .collect()
+    };
+    assert_eq!(
+        listed(Flag::SoftFailed),
+        [("!a:x", "$1:x"), ("!b:x", "$6:x")]
+    );
+    assert_eq!(listed(Flag::Rejected), [("!a:x", "$5:x")]);
+    assert_eq!(listed(Flag::Redacted), [("!a:x", "$2:x")]);
+    let redacted = rooms[0].events.iter().find(|event| event.id == "$2:x");
+    assert_eq!(
+        redacted.unwrap().status.redacted_by.as_deref(),
+        Some(&b"$4:x"[..])
+    );
 }

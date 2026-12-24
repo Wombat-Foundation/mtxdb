@@ -1,22 +1,33 @@
-//! Status flags read from the stored events themselves.
+//! Event flags read from where they are kept, for one room or for every room.
 //!
-//! An event's outlier, rejected and soft-failed flags are stored with it, so
-//! every room can be listed from the event pool alone, without an index that
-//! would have to be kept up to date.
+//! An event's outlier, rejected, soft-failed and redacted status is stored with
+//! it. Its place in the timeline is the room's timeline index. Neither needs the
+//! flag index, which only some stores have.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Context as _;
 use mtxdb::event_record::decode_event_record;
 use mtxdb::interop::{room_event_collection_id, Verdict};
+use mtxdb::room_flag::RoomFlagIndex;
 use mtxdb::storage::{NodeId, StorageEngine as _};
 use mtxdb::{decode_verdict, event_record_id, event_verdict_collection_id, PackfileStorage};
+use mtxdb::{Database, ShardType};
 use rezzy::json::Value as OwnedValue;
+
+pub(crate) struct StoredEvent {
+    pub(crate) id: String,
+    pub(crate) status: Verdict,
+    pub(crate) in_timeline: bool,
+}
 
 /// The events stored for one room, sorted by event id.
 pub(crate) struct RoomStatuses {
     pub(crate) room_id: String,
-    pub(crate) events: Vec<(String, Verdict)>,
+    pub(crate) events: Vec<StoredEvent>,
+    /// Whether the room has a timeline index. Without one, `in_timeline` says
+    /// nothing.
+    pub(crate) has_timeline: bool,
     /// Records in the room's collection that hold no readable event.
     pub(crate) unreadable: usize,
 }
@@ -32,9 +43,10 @@ struct RawEvent {
 
 /// Read the status of every event of `room`, or of every room, sorted by room.
 pub(crate) fn read_statuses(
-    store: &PackfileStorage,
+    db: &Database,
     room: Option<&str>,
 ) -> anyhow::Result<Vec<RoomStatuses>> {
+    let store = db.pool(ShardType::EventDag);
     let collections = room.map_or_else(
         || store.collection_ids(),
         |room| vec![room_event_collection_id(room.as_bytes())],
@@ -50,11 +62,33 @@ pub(crate) fn read_statuses(
         }
         // Other collections of the pool hold no event of the room they are
         // named after.
-        rooms.extend(found.into_room(&collection));
+        let Some((room_id, unreadable, events)) = found.into_room(&collection) else {
+            continue;
+        };
+        let timeline: HashSet<NodeId> = RoomFlagIndex::new(room_id.as_bytes())
+            .timeline_nodes(db)?
+            .into_iter()
+            .collect();
+        rooms.push(RoomStatuses {
+            room_id,
+            events: events
+                .into_iter()
+                .map(|(id, (node, status))| StoredEvent {
+                    in_timeline: timeline.contains(&node),
+                    id,
+                    status,
+                })
+                .collect(),
+            has_timeline: !timeline.is_empty(),
+            unreadable,
+        });
     }
     rooms.sort_unstable_by(|left, right| left.room_id.cmp(&right.room_id));
     Ok(rooms)
 }
+
+/// A room's id, its number of unreadable records, and its events by id.
+type RoomEvents = (String, usize, BTreeMap<String, (NodeId, Verdict)>);
 
 #[derive(Default)]
 struct CollectionEvents {
@@ -99,7 +133,7 @@ impl CollectionEvents {
 
     /// The room these events belong to, or `None` if `collection` is not the
     /// event collection of the room its records name.
-    fn into_room(self, collection: &[u8; 16]) -> Option<RoomStatuses> {
+    fn into_room(self, collection: &[u8; 16]) -> Option<RoomEvents> {
         let version = self.events.iter().find_map(|event| {
             (event.body.get("type").and_then(OwnedValue::as_str) == Some("m.room.create"))
                 .then(|| event.body.get("content")?.get("room_version")?.as_str())
@@ -107,7 +141,7 @@ impl CollectionEvents {
                 .map(str::to_owned)
         });
         let mut room_id = None;
-        let mut statuses = HashMap::with_capacity(self.events.len());
+        let mut events = BTreeMap::new();
         for event in self.events {
             let id = event
                 .event_id
@@ -121,15 +155,9 @@ impl CollectionEvents {
                 room_id = room_of(&event.body, &id)
                     .filter(|room| room_event_collection_id(room.as_bytes()) == *collection);
             }
-            statuses.insert(id, event.status);
+            events.insert(id, (event.node, event.status));
         }
-        let mut events: Vec<_> = statuses.into_iter().collect();
-        events.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        Some(RoomStatuses {
-            room_id: room_id?,
-            events,
-            unreadable: self.unreadable,
-        })
+        Some((room_id?, self.unreadable, events))
     }
 }
 

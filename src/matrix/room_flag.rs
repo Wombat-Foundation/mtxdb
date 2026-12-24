@@ -996,7 +996,12 @@ impl RoomFlagIndex {
         Ok(())
     }
 
-    fn timeline_nodes(&self, db: &Database) -> Result<Vec<NodeId>, StorageError> {
+    /// The record ids of the events in the room's timeline index, sorted. Empty
+    /// if the room has no such index.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the index cannot be read.
+    pub fn timeline_nodes(&self, db: &Database) -> Result<Vec<NodeId>, StorageError> {
         let timeline_index = EventTopoIndex::open(
             db.pool(ShardType::EventDag).as_ref(),
             crate::event_timeline::EVENT_TIMELINE_INDEX_NAME,

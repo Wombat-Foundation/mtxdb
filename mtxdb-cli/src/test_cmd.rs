@@ -9336,7 +9336,7 @@ fn flags_cli_command_works() {
 
     // The events answer as the index does, and only this room is found.
     let db = Database::open(root).unwrap();
-    let rooms = crate::event_flags::read_statuses(db.pool(ShardType::EventDag), None).unwrap();
+    let rooms = crate::event_flags::read_statuses(&db, None).unwrap();
     assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0].room_id, FIXTURE_ROOM);
     assert_eq!(rooms[0].unreadable, 0);
@@ -9346,12 +9346,14 @@ fn flags_cli_command_works() {
         Flag::Outlier,
         Flag::Rejected,
         Flag::SoftFailed,
+        Flag::Redacted,
+        Flag::Timeline,
     ] {
         let mut stored: Vec<_> = rooms[0]
             .events
             .iter()
-            .filter(|(_, status)| super::stored_flag(flag, status) == Some(true))
-            .map(|(id, _)| id.clone().into_bytes())
+            .filter(|event| super::has_flag(event, flag))
+            .map(|event| event.id.clone().into_bytes())
             .collect();
         let mut listed = index.select(&db, &FlagQuery::has(flag)).unwrap();
         stored.sort_unstable();

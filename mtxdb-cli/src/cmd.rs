@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context};
 
-use crate::event_flags::{read_statuses, RoomStatuses};
+use crate::event_flags::{read_statuses, RoomStatuses, StoredEvent};
 use mtxdb::auxiliary::AuxiliaryIndex;
 use mtxdb::csr_adjacency::{CsrAdjacency, EventRecord, AUTH, PREV};
 use mtxdb::export_schema::{RejectionCode, SoftFailCode};
@@ -742,12 +742,11 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
                 let to = to.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("migrate-format needs --to <dir> unless --check is passed")
                 })?;
-                let rejected = rejected.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("migrate-format needs --rejected <file> for a full conversion")
-                })?;
-                let outliers = outliers.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("migrate-format needs --outliers <file> for a full conversion")
-                })?;
+                let (Some(rejected), Some(outliers)) = (rejected, outliers) else {
+                    anyhow::bail!(
+                        "migrate-format needs both --rejected <file> and --outliers <file>: the store does not say which events were rejected or are outliers, so list them from the server's SQL database"
+                    );
+                };
                 let namespace = namespace.as_deref().unwrap_or(server_name);
                 crate::migrations::blake3_migrate::migrate(
                     from,
@@ -3924,22 +3923,11 @@ fn cmd_flags_single(
     let layout = open_layout(cli)?;
     let db = open_database(layout.root().to_path_buf())
         .with_context(|| format!("opening database at {}", layout.root().display()))?;
-    let store = db.pool(ShardType::EventDag);
-    let rooms = read_statuses(store, room)?;
+    let rooms = read_statuses(&db, room)?;
     if rooms.is_empty() {
         match room {
             Some(room) => bail!("no events are stored for room {room}"),
             None => bail!("no Matrix rooms found in the event pool"),
-        }
-    }
-    let mut indexed = Vec::new();
-    for room in &rooms {
-        let index = RoomFlagIndex::new(room.room_id.as_bytes());
-        if store
-            .get(index.collection(), &mtxdb::FLAG_META_ID)?
-            .is_some()
-        {
-            indexed.push((room.room_id.as_str(), index));
         }
     }
 
@@ -3957,28 +3945,29 @@ fn cmd_flags_single(
     }
 
     match flag {
-        Some(flag) if stored_flag(flag, &Verdict::default()).is_some() => {
-            print_stored_flag(&rooms, flag, not, count_only, limit);
+        // Only the flag index holds flags that a caller defined.
+        Some(flag @ Flag::Custom(_)) => {
+            for room in &rooms {
+                print_indexed_flag(&db, &room.room_id, flag, not, count_only, limit)?;
+            }
         }
         Some(flag) => {
-            if indexed.is_empty() {
-                bail!(
-                    "events do not store `{}` themselves, and no flag index lists it",
-                    flag.as_str()
+            let known: Vec<&RoomStatuses> = rooms
+                .iter()
+                .filter(|room| flag != Flag::Timeline || room.has_timeline)
+                .collect();
+            if known.is_empty() {
+                bail!("no timeline index is stored, so events in the timeline cannot be listed");
+            }
+            print_stored_flag(&known, flag, not, count_only, limit);
+            if known.len() < rooms.len() {
+                println!(
+                    "{} other rooms have no timeline index",
+                    rooms.len().saturating_sub(known.len())
                 );
             }
-            for (room, index) in &indexed {
-                print_indexed_flag(&db, room, index, flag, not, count_only, limit)?;
-            }
         }
-        None => {
-            print_flag_summary(&rooms);
-            for (room, index) in &indexed {
-                for flag in [Flag::Timeline, Flag::Redacted] {
-                    print_indexed_flag(&db, room, index, flag, false, true, 0)?;
-                }
-            }
-        }
+        None => print_flag_summary(&rooms),
     }
 
     let unreadable: Vec<String> = rooms
@@ -3995,15 +3984,16 @@ fn cmd_flags_single(
     Ok(())
 }
 
-/// Whether an event with this status has `flag`, or `None` if events do not
-/// store that flag.
-fn stored_flag(flag: Flag, status: &Verdict) -> Option<bool> {
+/// Whether an event has `flag`. Events do not have custom flags.
+fn has_flag(event: &StoredEvent, flag: Flag) -> bool {
     match flag {
-        Flag::Present => Some(true),
-        Flag::Outlier => Some(status.outlier),
-        Flag::Rejected => Some(status.rejection.is_some()),
-        Flag::SoftFailed => Some(status.soft_fail.is_some()),
-        Flag::Timeline | Flag::Redacted | Flag::Custom(_) => None,
+        Flag::Present => true,
+        Flag::Timeline => event.in_timeline,
+        Flag::Outlier => event.status.outlier,
+        Flag::Rejected => event.status.rejection.is_some(),
+        Flag::SoftFailed => event.status.soft_fail.is_some(),
+        Flag::Redacted => event.status.redacted_by.is_some(),
+        Flag::Custom(_) => false,
     }
 }
 
@@ -4016,7 +4006,7 @@ fn flag_label(flag: Flag, not: bool) -> String {
 }
 
 fn print_stored_flag(
-    rooms: &[RoomStatuses],
+    rooms: &[&RoomStatuses],
     flag: Flag,
     not: bool,
     count_only: bool,
@@ -4028,8 +4018,8 @@ fn print_stored_flag(
         let ids: Vec<&str> = room
             .events
             .iter()
-            .filter(|(_, status)| stored_flag(flag, status) == Some(!not))
-            .map(|(id, _)| id.as_str())
+            .filter(|event| has_flag(event, flag) != not)
+            .map(|event| event.id.as_str())
             .collect();
         if ids.is_empty() {
             continue;
@@ -4057,46 +4047,56 @@ fn print_stored_flag(
 }
 
 fn print_flag_summary(rooms: &[RoomStatuses]) {
-    const FLAGS: [Flag; 4] = [
+    const FLAGS: [Flag; 6] = [
         Flag::Present,
+        Flag::Timeline,
         Flag::Outlier,
         Flag::SoftFailed,
         Flag::Rejected,
+        Flag::Redacted,
     ];
-    let row = |[present, outlier, soft_failed, rejected]: [usize; 4], name: &str| {
-        println!("{present:>10} {outlier:>10} {soft_failed:>12} {rejected:>10}  {name}");
+    let row = |cells: [String; 6], name: &str| {
+        let cells = cells.map(|cell| format!("{cell:>13}")).concat();
+        println!("{cells}  {name}");
     };
-    println!(
-        "{:>10} {:>10} {:>12} {:>10}  Room",
-        "Present", "Outlier", "Soft-failed", "Rejected"
-    );
-    let mut totals = [0_usize; 4];
+    // A timeline count means nothing for a room without a timeline index.
+    let cells = |counts: [usize; 6], has_timeline: bool| {
+        let mut cells = counts.map(|count| count.to_string());
+        if !has_timeline {
+            "-".clone_into(&mut cells[1]);
+        }
+        cells
+    };
+    row(FLAGS.map(|flag| flag.as_str().to_owned()), "room");
+    let mut totals = [0_usize; 6];
     for room in rooms {
         let counts = FLAGS.map(|flag| {
-            room.events
-                .iter()
-                .filter(|(_, status)| stored_flag(flag, status) == Some(true))
-                .count()
+            let with_flag = room.events.iter().filter(|event| has_flag(event, flag));
+            with_flag.count()
         });
         for (total, count) in totals.iter_mut().zip(counts) {
             *total = total.saturating_add(count);
         }
-        row(counts, &room.room_id);
+        row(cells(counts, room.has_timeline), &room.room_id);
     }
     if rooms.len() > 1 {
-        row(totals, &format!("Total ({} rooms)", rooms.len()));
+        let has_timeline = rooms.iter().any(|room| room.has_timeline);
+        row(
+            cells(totals, has_timeline),
+            &format!("total ({} rooms)", rooms.len()),
+        );
     }
 }
 
 fn print_indexed_flag(
     db: &Database,
     room: &str,
-    index: &RoomFlagIndex,
     flag: Flag,
     not: bool,
     count_only: bool,
     limit: usize,
 ) -> anyhow::Result<()> {
+    let index = RoomFlagIndex::new(room.as_bytes());
     let query = if not {
         FlagQuery::not(flag)
     } else {
@@ -14563,6 +14563,37 @@ fn load_collection_events(
 /// One raw event's identity and derived verdict, grouped for flag writing.
 type RawFlagRow = (String, [u8; 16], Verdict, bool);
 
+/// The verdict of a raw event. What only the source knows comes from the file
+/// that supplied the event: the event is stored redacted, so a later file no
+/// longer has it, and the stored verdict is kept.
+fn raw_verdict(
+    event: &RoomEvent,
+    forced: Option<u8>,
+    supplied: bool,
+    existing: Option<&Verdict>,
+) -> Verdict {
+    let (soft_fail, redacted_by) = if supplied {
+        let soft_failed = event.metadata.soft_failed == Some(true);
+        let redacted_by = event.metadata.redacted_by.as_ref();
+        (
+            soft_failed.then(|| SoftFailCode::Imported.to_u8()),
+            redacted_by.map(|id| id.as_bytes().to_vec()),
+        )
+    } else {
+        (
+            existing.and_then(|verdict| verdict.soft_fail),
+            existing.and_then(|verdict| verdict.redacted_by.clone()),
+        )
+    };
+    Verdict {
+        rejection: forced,
+        outlier: forced.is_some(),
+        soft_fail: soft_fail.filter(|_| forced.is_none()),
+        redacted_by,
+        ..Verdict::default()
+    }
+}
+
 /// Store the raw import's derived verdicts and mirror them into the room's
 /// flag bitmap, so rejected events are countable and selectable.
 ///
@@ -14626,21 +14657,8 @@ fn write_raw_verdicts_and_flags(
         } else {
             None
         };
-        let mut verdict = Verdict {
-            rejection: forced,
-            outlier: forced.is_some(),
-            ..Verdict::default()
-        };
-        if forced.is_none() {
-            // The stored event is redacted, so its source soft-fail claim is
-            // gone by the next file. Keep the verdict written by the file that
-            // supplied the event.
-            verdict.soft_fail = if current_ids.contains(&event.event_id) {
-                (event.metadata.soft_failed == Some(true)).then(|| SoftFailCode::Imported.to_u8())
-            } else {
-                existing.as_ref().and_then(|verdict| verdict.soft_fail)
-            };
-        }
+        let supplied = current_ids.contains(&event.event_id);
+        let verdict = raw_verdict(event, forced, supplied, existing.as_ref());
         let write_verdict = existing.as_ref() != Some(&verdict);
         by_room.entry(room).or_default().push((
             event.event_id.clone(),
@@ -14680,6 +14698,7 @@ fn write_raw_verdicts_and_flags(
                 (Flag::Rejected, verdict.rejection.is_some()),
                 (Flag::Outlier, verdict.outlier),
                 (Flag::SoftFailed, verdict.soft_fail.is_some()),
+                (Flag::Redacted, verdict.redacted_by.is_some()),
             ] {
                 changes.push(if wanted {
                     FlagChange::set(short, flag)

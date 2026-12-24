@@ -17,6 +17,7 @@ use super::blake3_migrate::{
     parse_old_root, read_body_field, read_old_room_index, redacted_ids, sha_node, state_collection,
 };
 use super::old_edges::{check_edge_locators, check_prev_collection};
+use super::redactions::decode_recorded_redaction;
 use super::source_scan::scan_pool;
 use super::steps::Steps;
 
@@ -122,10 +123,21 @@ fn check_flat(
             report.problem("state group mapping is not 8 bytes", event.id.clone());
         }
     }
-    for id in events.iter().flat_map(|event| &event.redacts) {
+    // A redaction that was itself redacted may no longer name its event.
+    for id in events
+        .iter()
+        .flat_map(|event| event.redacts.iter().chain([&event.id]))
+    {
         let node = sha_node(&[format!("redaction:{ns}:{id}").as_bytes()]);
-        if records.contains_key(&node) && handled.insert(node) {
-            report.count("redactions", 1);
+        let Some(value) = records.get(&node) else {
+            continue;
+        };
+        if handled.insert(node) {
+            if decode_recorded_redaction(value).is_some() {
+                report.count("redactions", 1);
+            } else {
+                report.problem("damaged redaction record", id.clone());
+            }
         }
     }
     for group in groups.iter() {

@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use super::redactions::{decode_recorded_redaction, find_redactions, EventFacts, Redactions};
 use super::source_scan;
 use super::steps::Steps;
 use anyhow::{anyhow, bail, Context as _};
@@ -373,6 +374,7 @@ fn build_migration(
     let locator_collections = locator_collections();
 
     let mut events = Vec::new();
+    let mut facts = Vec::new();
     let mut old_nodes: HashMap<NodeId, usize> = HashMap::new();
     let mut new_nodes: HashMap<NodeId, String> = HashMap::new();
     let mut old_event_collection_ids = HashSet::new();
@@ -474,6 +476,13 @@ fn build_migration(
                 bail!("state DAG event {event_id} has no calculated auth events");
             }
             let redacts = redacted_ids(&body_value);
+            facts.push(EventFacts::new(
+                &event_id,
+                &room_id,
+                &body_value,
+                metadata_value.as_ref(),
+                rejected_code.is_some(),
+            ));
             if old_nodes.insert(*node, events.len()).is_some() {
                 bail!("duplicate old event node id {}", hex::encode(node));
             }
@@ -598,18 +607,24 @@ fn build_migration(
 
     let redacts_ids: BTreeSet<String> = events
         .iter()
-        .flat_map(|event| event.redacts.iter().cloned())
+        // A redaction that was itself redacted may no longer name its event.
+        .flat_map(|event| event.redacts.iter().chain([&event.event_id]).cloned())
         .collect();
+    let mut recorded_redactions = HashMap::new();
     for redacts_id in redacts_ids {
         let old_key = format!("redaction:{ns_hex}:{redacts_id}").into_bytes();
         let old_node = sha_node(&[&old_key]);
         if let Some(value) = old_flat.get(&old_node) {
             accounted_flat.insert(old_node);
+            let redaction_id = decode_recorded_redaction(value)
+                .ok_or_else(|| anyhow!("damaged redaction record for {redacts_id}"))?;
             let new_key = format!("redaction:{redacts_id}").into_bytes();
             let new_node = blake_node(&[&new_key]);
             new_flat_pairs.push((new_node, value.clone()));
+            recorded_redactions.insert(redacts_id, redaction_id);
         }
     }
+    mark_redacted(&mut events, &find_redactions(&facts, &recorded_redactions))?;
 
     // The old server wrote a mapping and its count separately, so a crash could
     // leave a count wrong. The mappings are complete, so count them again.
@@ -1256,6 +1271,31 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
                     hex::encode(collection)
                 )
             })?;
+    }
+    Ok(())
+}
+
+/// Name the redaction of every redacted event in its record.
+fn mark_redacted(events: &mut [SourceEvent], redactions: &Redactions) -> anyhow::Result<()> {
+    for event in events {
+        let Some(redaction_id) = redactions.redacted_by.get(&event.event_id) else {
+            continue;
+        };
+        let mark = || {
+            let mut record =
+                decode_event_record_for(event.event_id.as_bytes(), &event.target_record)?;
+            record.status.redacted_by = Some(redaction_id.clone().into_bytes());
+            encode_event_record(&record)
+        };
+        event.target_record =
+            mark().map_err(|error| anyhow!("redaction of {}: {error}", event.event_id))?;
+    }
+    eprintln!(
+        "events marked as redacted: {}",
+        redactions.redacted_by.len()
+    );
+    for (reason, count) in &redactions.not_applied {
+        eprintln!("  redactions not applied, {reason}: {count}");
     }
     Ok(())
 }
