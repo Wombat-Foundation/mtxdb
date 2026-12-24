@@ -343,3 +343,24 @@ fn state_batches_split_under_the_budget_and_read_back() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn homeserver_record_ids_are_distinct_and_fixed() {
+    let ids = [
+        event_to_state_group_id(b"$event"),
+        state_group_refcount_id(1),
+        hamt_root_pointer_id(1),
+        hamt_root_id(&[1; 32]),
+        hamt_root_refcount_id(&[1; 32]),
+        auth_chain_counter_id(),
+        auth_chain_forward_id(b"$event"),
+        auth_chain_reverse_id(1),
+        auth_chain_edges_id(1),
+        auth_chain_children_id(1),
+    ];
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len());
+    // The stored form: BLAKE3 of the tagged input the adapter uses.
+    let digest = blake3::hash(b"state_group_refcount:\0\0\0\0\0\0\0\x01");
+    assert_eq!(ids[1], digest.as_bytes()[..16]);
+}

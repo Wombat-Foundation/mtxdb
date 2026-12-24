@@ -76,7 +76,7 @@ fn install_base(db: &Database, entries: &[StateEntry]) -> NodeId {
     let built =
         build_state_hamt(ROOM, &room_hamt_prefix(ROOM), entries).expect("build base state HAMT");
     let collection = state_hamt_collection_id(ROOM).expect("STAT collection");
-    let root_id = state_hamt_root_node_id("overlay-test", &built.state_group_id);
+    let root_id = state_hamt_root_node_id(&built.state_group_id);
     let txn = db.begin_transaction();
     for (structural_hash, payload) in &built.nodes {
         txn.put(

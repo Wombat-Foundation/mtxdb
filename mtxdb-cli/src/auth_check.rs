@@ -29,8 +29,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sha2::{Digest, Sha256};
-
 const EDGE_ENCODING_VERSION: u8 = 1;
 
 /// The event format tags the homeserver stores ahead of each event record: its
@@ -46,7 +44,7 @@ pub(crate) const MSC4242_FORMAT_VERSION: i32 = 5;
 type NodeId = [u8; 16];
 
 fn node_id(parts: &[&[u8]]) -> NodeId {
-    let mut hasher = Sha256::new();
+    let mut hasher = mtxdb::DigestAlgorithm::Blake3.hasher();
     for part in parts {
         hasher.update(part);
     }
@@ -117,7 +115,30 @@ pub(crate) fn event_record_parts(bytes: &[u8]) -> Result<(i32, &[u8], &[u8]), St
 /// so it is the authoritative side of the audit. Missing or malformed metadata
 /// is an error: the record is then uncomparable, not empty.
 pub(crate) fn metadata_auth_ids(metadata: &[u8]) -> Result<Vec<String>, String> {
-    let value = rezzy::json::Value::parse_bytes(metadata)
+    // The metadata block is versioned TLV; tag 0x10 is the opaque
+    // application metadata JSON (the current Synapse codec).
+    let mut application: Option<&[u8]> = None;
+    if metadata.first() == Some(&1) {
+        let mut offset = 1usize;
+        while offset < metadata.len() {
+            let Some(header) = metadata.get(offset..offset + 5) else {
+                return Err("truncated event metadata TLV".to_owned());
+            };
+            let tag = header[0];
+            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            offset += 5;
+            let Some(value) = metadata.get(offset..offset + len) else {
+                return Err("truncated event metadata TLV value".to_owned());
+            };
+            if tag == 0x10 {
+                application = Some(value);
+            }
+            offset += len;
+        }
+    }
+    let application =
+        application.ok_or_else(|| "event record has no application metadata tag".to_owned())?;
+    let value = rezzy::json::Value::parse_bytes(application)
         .map_err(|error| format!("internal metadata is not valid JSON: {error}"))?;
     let Some(ids) = value.get("calculated_auth_event_ids") else {
         return Err(
@@ -617,32 +638,51 @@ mod tests {
             .contains("unsupported event format version 99"));
     }
 
+    fn application_metadata(json: &[u8]) -> Vec<u8> {
+        let mut metadata = vec![1u8, 0x10];
+        metadata.extend_from_slice(&u32::try_from(json.len()).unwrap().to_be_bytes());
+        metadata.extend_from_slice(json);
+        metadata
+    }
+
     #[test]
     fn metadata_auth_ids_reads_the_recorded_list() {
         assert_eq!(
-            metadata_auth_ids(br#"{"calculated_auth_event_ids":["$a","$b"],"device_id":"DEV"}"#)
-                .unwrap(),
+            metadata_auth_ids(&application_metadata(
+                br#"{"calculated_auth_event_ids":["$a","$b"],"device_id":"DEV"}"#,
+            ))
+            .unwrap(),
             vec!["$a".to_owned(), "$b".to_owned()]
         );
         assert_eq!(
-            metadata_auth_ids(br#"{"calculated_auth_event_ids":[]}"#).unwrap(),
+            metadata_auth_ids(&application_metadata(
+                br#"{"calculated_auth_event_ids":[]}"#,
+            ))
+            .unwrap(),
             Vec::<String>::new()
         );
     }
 
     #[test]
     fn metadata_auth_ids_rejects_missing_or_malformed_lists() {
-        let cases: [(&[u8], &str); 4] = [
-            (b"{}", "has no calculated_auth_event_ids"),
-            (br#"{"calculated_auth_event_ids":"$a"}"#, "is not an array"),
+        let cases: [(Vec<u8>, &str); 5] = [
             (
-                br#"{"calculated_auth_event_ids":["$a",1]}"#,
+                application_metadata(b"{}"),
+                "has no calculated_auth_event_ids",
+            ),
+            (
+                application_metadata(br#"{"calculated_auth_event_ids":"$a"}"#),
+                "is not an array",
+            ),
+            (
+                application_metadata(br#"{"calculated_auth_event_ids":["$a",1]}"#),
                 "contains a non-string",
             ),
-            (b"not json", "not valid JSON"),
+            (application_metadata(b"not json"), "not valid JSON"),
+            (vec![1u8, 0x10, 0], "truncated event metadata TLV"),
         ];
         for (metadata, expected) in cases {
-            let error = metadata_auth_ids(metadata).unwrap_err();
+            let error = metadata_auth_ids(&metadata).unwrap_err();
             assert!(
                 error.contains(expected),
                 "{error} does not contain {expected}"

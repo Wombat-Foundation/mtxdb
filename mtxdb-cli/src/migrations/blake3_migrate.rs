@@ -1,0 +1,1293 @@
+//! `migrate-format`: convert a stopped homeserver's old SHA-256 store into the
+//! target BLAKE3 event-record store.
+//!
+//! The source is opened read-only and never modified. All source records are
+//! inventoried and validated before the destination is created; every target
+//! record is read back and compared after syncing the destination.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context as _};
+use mtxdb::csr_adjacency::{CsrAdjacency, EventRecord as CsrEventRecord};
+use mtxdb::event_record::{
+    encode_event_record, EventRecord as StoredEventRecord, REASON_UNRECORDED,
+};
+use mtxdb::interop::Verdict;
+use mtxdb::{
+    Database, DatabaseLayout, DigestAlgorithm, NodeData, NodeId, PackfileStorage, ShardType,
+    StorageEngine, COLLECTION_METADATA_RECORD_ID, MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_INTL,
+    MEMBER_NAMESPACE_PREV, MEMBER_NAMESPACE_STAT,
+};
+use rezzy::json::Value;
+use sha2::{Digest as _, Sha256};
+
+use super::blake3_format::{
+    event_collection_id, event_room_id, old_event_node_id, recover_event_id,
+};
+
+const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
+const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v1";
+const OLD_INDEX_RECORD_LEN: usize = 36;
+const NEW_INDEX_RECORD_LEN: usize = 20;
+const INDEX_MAGIC: &[u8; 4] = b"MTRI";
+
+type CollectionMap = BTreeMap<[u8; 16], BTreeMap<NodeId, Vec<u8>>>;
+type Writes = HashMap<[u8; 16], Vec<(NodeId, NodeData)>>;
+
+fn sha_node(parts: &[&[u8]]) -> NodeId {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
+}
+
+fn blake_node(parts: &[&[u8]]) -> NodeId {
+    let mut hasher = DigestAlgorithm::Blake3.hasher();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
+}
+
+fn namespace_digest(namespace: &str) -> [u8; 16] {
+    let digest = Sha256::digest(namespace.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn member_collection(namespace: [u8; 4], room_id: &str) -> [u8; 16] {
+    mtxdb::derive_member_collection_id_from_group(
+        namespace,
+        mtxdb::derive_group_full_id(room_id.as_bytes()),
+    )
+    .expect("registered Matrix member namespace")
+}
+
+fn flat_kv_collection() -> [u8; 16] {
+    mtxdb::derive_collection_id(Some(MEMBER_NAMESPACE_INTL), b"sys:flat-kv")
+}
+
+fn target_locator_collection(node: &NodeId) -> [u8; 16] {
+    let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
+    event_collection_id(format!("sys:event-locator:{bucket}").as_bytes())
+        .expect("EVNT member namespace is registered")
+}
+
+fn old_root_node_id(namespace: &str, state_group: i64) -> NodeId {
+    sha_node(&[
+        b"hamt:root:",
+        namespace.as_bytes(),
+        &state_group.to_be_bytes(),
+    ])
+}
+
+fn old_state_group_root_node_id(namespace: &str, state_group_id: &[u8; 32]) -> NodeId {
+    let len = u32::try_from(namespace.len()).expect("namespace fits u32");
+    sha_node(&[
+        b"hamt:root-id:v1:",
+        &len.to_be_bytes(),
+        namespace.as_bytes(),
+        state_group_id,
+    ])
+}
+
+fn old_state_group_refcount_node_id(namespace: &str, state_group_id: &[u8; 32]) -> NodeId {
+    let len = u32::try_from(namespace.len()).expect("namespace fits u32");
+    sha_node(&[
+        b"hamt:root-refcount:v1:",
+        &len.to_be_bytes(),
+        namespace.as_bytes(),
+        state_group_id,
+    ])
+}
+
+fn old_auth_counter_node_id() -> NodeId {
+    sha_node(&[b"authchain:counter"])
+}
+
+fn old_auth_forward_node_id(event_id: &str) -> NodeId {
+    sha_node(&[b"authchain:fwd:", event_id.as_bytes()])
+}
+
+fn old_auth_reverse_node_id(short_id: u32) -> NodeId {
+    sha_node(&[b"authchain:rev:", &short_id.to_be_bytes()])
+}
+
+fn old_auth_edges_node_id(short_id: u32) -> NodeId {
+    sha_node(&[b"authchain:edges:", &short_id.to_be_bytes()])
+}
+
+fn old_auth_children_node_id(short_id: u32) -> NodeId {
+    sha_node(&[b"authchain:children:", &short_id.to_be_bytes()])
+}
+
+fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
+    let layout = DatabaseLayout::open_read_only(root.to_path_buf())
+        .with_context(|| format!("opening source root {}", root.display()))?;
+    let pool_path = layout.pool_path(pool);
+    if !pool_path.is_dir() {
+        return Ok(BTreeMap::new());
+    }
+    let store =
+        PackfileStorage::open_read_committed_shared(pool_path, layout.shared_wal_path(), pool)
+            .with_context(|| format!("opening source {:?} pool read-only", pool))?;
+    let mut collections = BTreeMap::new();
+    for collection in store.collection_ids() {
+        let mut records = BTreeMap::new();
+        for entry in store.scan_collection(&collection)? {
+            let (node, data) = entry?;
+            if node == COLLECTION_METADATA_RECORD_ID || data.bytes.is_empty() {
+                continue;
+            }
+            records.insert(node, data.bytes.to_vec());
+        }
+        if !records.is_empty() {
+            collections.insert(collection, records);
+        }
+    }
+    Ok(collections)
+}
+
+fn read_id_set(path: &Path, label: &str) -> anyhow::Result<BTreeSet<String>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading {label} file {}", path.display()))?;
+    let mut out = BTreeSet::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !out.insert(line.to_owned()) {
+            bail!("duplicate event id {line} on {label} line {}", line_no + 1);
+        }
+    }
+    Ok(out)
+}
+
+fn read_rejected(path: &Path) -> anyhow::Result<BTreeMap<String, u8>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading rejected file {}", path.display()))?;
+    let mut out = BTreeMap::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let event_id = parts.next().expect("non-empty line has a token");
+        let reason = parts.next().unwrap_or("auth_error");
+        let code = match reason {
+            "auth_error" | "1" => 1,
+            "oversized_event" | "2" => 2,
+            "partial_state_auth_error" | "3" => 3,
+            other => other.parse::<u8>().with_context(|| {
+                format!(
+                    "invalid rejection reason {other:?} on line {} of {}",
+                    line_no + 1,
+                    path.display()
+                )
+            })?,
+        };
+        if out.insert(event_id.to_owned(), code).is_some() {
+            bail!(
+                "duplicate rejected event {event_id} on line {}",
+                line_no + 1
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn read_old_room_index(source: &Path, namespace: &str) -> anyhow::Result<BTreeMap<i64, Vec<u8>>> {
+    let dir = source.join("room_index");
+    let mut out = BTreeMap::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let want = namespace_digest(namespace);
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    for path in files {
+        let bytes = fs::read(&path)?;
+        if bytes.len() % OLD_INDEX_RECORD_LEN != 0 {
+            bail!(
+                "old room index {} has a partial record ({} bytes)",
+                path.display(),
+                bytes.len()
+            );
+        }
+        for (record_no, chunk) in bytes.chunks_exact(OLD_INDEX_RECORD_LEN).enumerate() {
+            if &chunk[..4] != INDEX_MAGIC {
+                bail!(
+                    "old room index {} record {} has bad magic",
+                    path.display(),
+                    record_no
+                );
+            }
+            let digest = &chunk[4..20];
+            if digest != want {
+                bail!(
+                    "room index {} record {} belongs to another namespace; --server-name/--namespace does not match the source store",
+                    path.display(),
+                    record_no
+                );
+            }
+            let state_group = i64::from_be_bytes(chunk[20..28].try_into().unwrap());
+            let prefix = chunk[28..36].to_vec();
+            out.insert(state_group, prefix);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_old_root(value: &[u8]) -> anyhow::Result<(Vec<u8>, String, [u8; 32])> {
+    if value.len() < 7 || &value[..4] != b"MTHR" || value[4] != 1 {
+        bail!("invalid or unsupported HAMT root record");
+    }
+    let prefix_len = u16::from_be_bytes([value[5], value[6]]) as usize;
+    let room_len_offset = 7usize
+        .checked_add(prefix_len)
+        .ok_or_else(|| anyhow!("HAMT root prefix length overflow"))?;
+    let room_len_end = room_len_offset
+        .checked_add(2)
+        .ok_or_else(|| anyhow!("HAMT root room length overflow"))?;
+    let room_len_bytes = value
+        .get(room_len_offset..room_len_end)
+        .ok_or_else(|| anyhow!("truncated HAMT root record"))?;
+    let room_len = u16::from_be_bytes([room_len_bytes[0], room_len_bytes[1]]) as usize;
+    let hash_start = room_len_end
+        .checked_add(room_len)
+        .ok_or_else(|| anyhow!("HAMT root length overflow"))?;
+    let lattice_start = hash_start
+        .checked_add(32)
+        .ok_or_else(|| anyhow!("HAMT root hash length overflow"))?;
+    let lattice_end = lattice_start
+        .checked_add(2048)
+        .ok_or_else(|| anyhow!("HAMT root lattice length overflow"))?;
+    if value.len() != lattice_end {
+        bail!("HAMT root record must contain one 2048-byte lattice");
+    }
+    let room_id = std::str::from_utf8(&value[room_len_end..hash_start])
+        .context("HAMT root record room id is not UTF-8")?
+        .to_owned();
+    let lattice_bytes = &value[lattice_start..lattice_end];
+    let mut lanes = [0u16; 1024];
+    for (index, chunk) in lattice_bytes.as_chunks::<2>().0.iter().enumerate() {
+        lanes[index] = u16::from_le_bytes(*chunk);
+    }
+    let lattice = rezzy::incremental::LtHash::from_lanes(lanes);
+    let state_group_id = rezzy::hamt::state_group_id_from_lthash(&lattice);
+    Ok((value[7..room_len_offset].to_vec(), room_id, state_group_id))
+}
+
+struct SourceEvent {
+    event_id: String,
+    room_id: String,
+    room_collection: [u8; 16],
+    new_node: NodeId,
+    target_record: Vec<u8>,
+    rejected: bool,
+    outlier: bool,
+    prev: Vec<String>,
+    auth: Vec<String>,
+    redacts: Vec<String>,
+}
+
+fn read_body_field(value: &Value, field: &str) -> Vec<String> {
+    crate::state_resolve::reference_list(value, field)
+}
+
+fn build_migration(
+    source: &Path,
+    namespace: &str,
+    rejected_path: &Path,
+    outliers_path: &Path,
+) -> anyhow::Result<(
+    CollectionMap,
+    CollectionMap,
+    CollectionMap,
+    BTreeMap<i64, Vec<u8>>,
+    Vec<SourceEvent>,
+    Writes,
+    Writes,
+)> {
+    let source_event_pool = scan_pool(source, ShardType::EventDag)?;
+    let source_state_pool = scan_pool(source, ShardType::State)?;
+    let source_server_pool = scan_pool(source, ShardType::ServerInfo)?;
+    if !source_server_pool.is_empty() {
+        bail!(
+            "source has {} ServerInfo pool collection(s); this converter does not re-key server-info records",
+            source_server_pool.len()
+        );
+    }
+    let rejected = read_rejected(rejected_path)?;
+    let outliers = read_id_set(outliers_path, "outliers")?;
+    let old_index = read_old_room_index(source, namespace)?;
+
+    let locator_collections: HashSet<[u8; 16]> = (0..256)
+        .filter_map(|bucket| event_collection_id(format!("sys:event-locator:{bucket}").as_bytes()))
+        .collect();
+
+    let mut events = Vec::new();
+    let mut old_nodes: HashMap<NodeId, usize> = HashMap::new();
+    let mut new_nodes: HashMap<NodeId, String> = HashMap::new();
+    let mut old_event_collection_ids = HashSet::new();
+
+    // First read event bodies, so locator records can be checked in a second
+    // pass regardless of collection iteration order.
+    for (collection, records) in &source_event_pool {
+        if locator_collections.contains(collection) {
+            continue;
+        }
+        old_event_collection_ids.insert(*collection);
+        for (node, bytes) in records {
+            let (format_version, metadata, body) = crate::auth_check::event_record_parts(bytes)
+                .map_err(|error| {
+                    anyhow!(
+                        "event record {} in collection {} is malformed: {error}",
+                        hex::encode(node),
+                        hex::encode(collection)
+                    )
+                })?;
+            let metadata_value = if metadata.is_empty() {
+                None
+            } else {
+                Some(Value::parse_bytes(metadata).map_err(|error| {
+                    anyhow!(
+                        "event record {} metadata is not JSON: {error}",
+                        hex::encode(node)
+                    )
+                })?)
+            };
+            if let Some(value) = metadata_value.as_ref() {
+                if !matches!(value, Value::Object(_)) {
+                    bail!(
+                        "event record {} metadata is not a JSON object",
+                        hex::encode(node)
+                    );
+                }
+            }
+            let body_value = Value::parse_bytes(body).map_err(|error| {
+                anyhow!(
+                    "event record {} body is not JSON: {error}",
+                    hex::encode(node)
+                )
+            })?;
+            let event_id = recover_event_id(namespace, &node, &body_value).ok_or_else(|| {
+                anyhow!(
+                    "event record {} does not match any event id hashed with namespace {}",
+                    hex::encode(node),
+                    namespace
+                )
+            })?;
+            let room_id = event_room_id(&body_value, &event_id)
+                .ok_or_else(|| anyhow!("event {event_id} names no room"))?;
+            if event_collection_id(room_id.as_bytes()) != Some(*collection) {
+                bail!("event {event_id} is stored outside its room {room_id}");
+            }
+            let metadata_outlier = metadata_value
+                .as_ref()
+                .is_some_and(|value| matches!(value.get("outlier"), Some(Value::Bool(true))));
+            let soft_failed = metadata_value
+                .as_ref()
+                .is_some_and(|value| matches!(value.get("soft_failed"), Some(Value::Bool(true))));
+            let outlier = outliers.contains(&event_id) || metadata_outlier;
+            let rejected_code = rejected.get(&event_id).copied();
+            let new_node = mtxdb::event_record_id(event_id.as_bytes());
+            if let Some(existing) = new_nodes.insert(new_node, event_id.clone()) {
+                bail!(
+                    "event id key collision between {existing} and {event_id} at {}",
+                    hex::encode(new_node)
+                );
+            }
+            let mut record = StoredEventRecord {
+                format_version: (format_version != -1).then_some(format_version),
+                event_id: event_id.as_bytes().to_vec(),
+                application: metadata.to_vec(),
+                body: body.to_vec(),
+                ..StoredEventRecord::default()
+            };
+            record.status = Verdict {
+                rejection: rejected_code,
+                soft_fail: soft_failed.then_some(REASON_UNRECORDED),
+                outlier,
+                ..Verdict::default()
+            };
+            let target_record = encode_event_record(&record)
+                .map_err(|error| anyhow!("encoding event {event_id}: {error}"))?;
+            let prev = read_body_field(&body_value, "prev_events");
+            // Only rooms named after their create event have no server part.
+            // Their events leave that auth event out of the body.
+            let auth_version = if room_id.contains(':') { "11" } else { "12" };
+            let auth = crate::auth_check::authoritative_auth_ids(&body_value, auth_version);
+            let mut redacts = Vec::new();
+            if let Some(id) = body_value.get("redacts").and_then(Value::as_str) {
+                redacts.push(id.to_owned());
+            }
+            if let Some(id) = body_value
+                .get("content")
+                .and_then(|content| content.get("redacts"))
+                .and_then(Value::as_str)
+            {
+                if !redacts.iter().any(|existing| existing == id) {
+                    redacts.push(id.to_owned());
+                }
+            }
+            if old_nodes.insert(*node, events.len()).is_some() {
+                bail!("duplicate old event node id {}", hex::encode(node));
+            }
+            events.push(SourceEvent {
+                event_id,
+                room_id,
+                room_collection: *collection,
+                new_node,
+                target_record,
+                rejected: rejected_code.is_some(),
+                outlier,
+                prev,
+                auth,
+                redacts,
+            });
+        }
+    }
+
+    let mut located = HashSet::new();
+    for (collection, records) in &source_event_pool {
+        if !locator_collections.contains(collection) {
+            continue;
+        }
+        for (node, value) in records {
+            let Some(&index) = old_nodes.get(node) else {
+                bail!(
+                    "old event locator {} in collection {} names no event record",
+                    hex::encode(node),
+                    hex::encode(collection)
+                );
+            };
+            let event = &events[index];
+            if value.as_slice() != event.room_collection.as_slice() {
+                bail!(
+                    "old event locator for {} names the wrong room collection",
+                    event.event_id
+                );
+            }
+            if !located.insert(*node) {
+                bail!("duplicate old event locator for {}", event.event_id);
+            }
+        }
+    }
+    for event in &events {
+        let old_node = old_event_node_id(namespace, &event.event_id);
+        if !located.contains(&old_node) {
+            bail!("event {} has no old locator record", event.event_id);
+        }
+    }
+
+    let mut dag_writes: Writes = HashMap::new();
+    let mut state_writes: Writes = HashMap::new();
+    for event in &events {
+        dag_writes
+            .entry(event.room_collection)
+            .or_default()
+            .push((event.new_node, NodeData::from_slice(&event.target_record)));
+        let locator_collection = target_locator_collection(&event.new_node);
+        state_writes
+            .entry(locator_collection)
+            .or_default()
+            .push((event.new_node, NodeData::from_slice(&event.room_collection)));
+    }
+
+    // Flat KV: event_to_state_group, state_group_refcount, redaction.
+    let flat_collection = flat_kv_collection();
+    let old_flat = source_state_pool
+        .get(&flat_collection)
+        .cloned()
+        .unwrap_or_default();
+    let mut accounted_flat: HashSet<NodeId> = HashSet::new();
+    let ns_hex = hex::encode(namespace_digest(namespace));
+    let mut state_groups: BTreeSet<i64> = old_index.keys().copied().collect();
+    let mut new_flat_pairs: Vec<(NodeId, Vec<u8>)> = Vec::new();
+
+    for event in &events {
+        let old_key = format!("event_to_state_group:{ns_hex}:{}", event.event_id).into_bytes();
+        let old_node = sha_node(&[&old_key]);
+        if let Some(value) = old_flat.get(&old_node) {
+            if value.len() != 8 {
+                bail!(
+                    "event_to_state_group value for {} is not 8 bytes",
+                    event.event_id
+                );
+            }
+            accounted_flat.insert(old_node);
+            let new_key = format!("event_to_state_group:{}", event.event_id).into_bytes();
+            let new_node = blake_node(&[&new_key]);
+            new_flat_pairs.push((new_node, value.clone()));
+            let state_group = i64::from_be_bytes(value.as_slice().try_into().unwrap());
+            state_groups.insert(state_group);
+        } else if !event.outlier && !event.rejected {
+            bail!(
+                "non-outlier, non-rejected event {} has no event_to_state_group record",
+                event.event_id
+            );
+        }
+    }
+
+    let redacts_ids: BTreeSet<String> = events
+        .iter()
+        .flat_map(|event| event.redacts.iter().cloned())
+        .collect();
+    for redacts_id in redacts_ids {
+        let old_key = format!("redaction:{ns_hex}:{redacts_id}").into_bytes();
+        let old_node = sha_node(&[&old_key]);
+        if let Some(value) = old_flat.get(&old_node) {
+            accounted_flat.insert(old_node);
+            let new_key = format!("redaction:{redacts_id}").into_bytes();
+            let new_node = blake_node(&[&new_key]);
+            new_flat_pairs.push((new_node, value.clone()));
+        }
+    }
+
+    for state_group in &state_groups {
+        let mut old_key = format!("state_group_refcount:{ns_hex}:").into_bytes();
+        old_key.extend_from_slice(&state_group.to_be_bytes());
+        let old_node = sha_node(&[&old_key]);
+        if let Some(value) = old_flat.get(&old_node) {
+            if value.len() != 8 {
+                bail!("state_group_refcount value for {state_group} is not 8 bytes");
+            }
+            accounted_flat.insert(old_node);
+            let mut new_key = b"state_group_refcount:".to_vec();
+            new_key.extend_from_slice(&state_group.to_be_bytes());
+            let new_node = blake_node(&[&new_key]);
+            new_flat_pairs.push((new_node, value.clone()));
+        }
+    }
+    for old_node in old_flat.keys() {
+        if !accounted_flat.contains(old_node) {
+            bail!(
+                "unclassified flat-KV record {} ({} bytes) in collection {}",
+                hex::encode(old_node),
+                old_flat[old_node].len(),
+                hex::encode(flat_collection)
+            );
+        }
+    }
+    if !new_flat_pairs.is_empty() {
+        state_writes.entry(flat_collection).or_default().extend(
+            new_flat_pairs
+                .into_iter()
+                .map(|(node, value)| (node, NodeData::from_slice(&value))),
+        );
+    }
+
+    // Room state collections, auth-chain closures, legacy auth-chain links and
+    // legacy previous-edge collections.
+    let mut room_ids: BTreeSet<String> = events.iter().map(|event| event.room_id.clone()).collect();
+    for (collection, records) in &source_state_pool {
+        for value in records.values() {
+            if value.starts_with(b"MTHR") {
+                let (_, room_id, _) = parse_old_root(value)?;
+                if member_collection(MEMBER_NAMESPACE_STAT, &room_id) != *collection {
+                    bail!(
+                        "HAMT root in collection {} names another room {room_id}",
+                        hex::encode(collection)
+                    );
+                }
+                room_ids.insert(room_id);
+            }
+        }
+    }
+    let mut prefix_to_room: HashMap<Vec<u8>, String> = HashMap::new();
+    let mut stat_by_collection: HashMap<[u8; 16], String> = HashMap::new();
+    let mut auth_by_collection: HashMap<[u8; 16], String> = HashMap::new();
+    let mut prev_by_collection: HashMap<[u8; 16], String> = HashMap::new();
+    for room_id in &room_ids {
+        let prefix = mtxdb::state_hamt::room_hamt_prefix(room_id).to_vec();
+        if let Some(existing) = prefix_to_room.insert(prefix, room_id.clone()) {
+            if existing != *room_id {
+                bail!("room prefix collision between {existing} and {room_id}");
+            }
+        }
+        let stat = member_collection(MEMBER_NAMESPACE_STAT, room_id);
+        if let Some(existing) = stat_by_collection.insert(stat, room_id.clone()) {
+            if existing != *room_id {
+                bail!("STAT collection collision between {existing} and {room_id}");
+            }
+        }
+        let auth = member_collection(MEMBER_NAMESPACE_AUTH, room_id);
+        if let Some(existing) = auth_by_collection.insert(auth, room_id.clone()) {
+            if existing != *room_id {
+                bail!("AUTH collection collision between {existing} and {room_id}");
+            }
+        }
+        let prev = member_collection(MEMBER_NAMESPACE_PREV, room_id);
+        if let Some(existing) = prev_by_collection.insert(prev, room_id.clone()) {
+            if existing != *room_id {
+                bail!("PREV collection collision between {existing} and {room_id}");
+            }
+        }
+    }
+    let legacy_auth_links_collection = namespace_digest(namespace);
+    let mut index_by_stat: HashMap<[u8; 16], Vec<(i64, Vec<u8>)>> = HashMap::new();
+    for (&state_group, prefix) in &old_index {
+        let Some(room_id) = prefix_to_room.get(prefix) else {
+            bail!(
+                "room_index state group {state_group} has room prefix {} with no corresponding room",
+                hex::encode(prefix)
+            );
+        };
+        let stat = member_collection(MEMBER_NAMESPACE_STAT, room_id);
+        index_by_stat
+            .entry(stat)
+            .or_default()
+            .push((state_group, prefix.clone()));
+    }
+
+    for (collection, records) in &source_state_pool {
+        if *collection == flat_collection {
+            continue;
+        }
+        if let Some(room_id) = stat_by_collection.get(collection) {
+            convert_state_collection(
+                namespace,
+                room_id,
+                collection,
+                records,
+                index_by_stat
+                    .get(collection)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                &mut state_writes,
+            )?;
+        } else if auth_by_collection.contains_key(collection) {
+            convert_auth_collection(collection, records, &mut state_writes)?;
+        } else if prev_by_collection.contains_key(collection) {
+            // Legacy PREV edge records are replaced by the CSR graph rebuilt
+            // from converted event bodies after the destination is opened.
+            if records.is_empty() {
+                bail!("empty legacy PREV collection {}", hex::encode(collection));
+            }
+        } else if *collection == legacy_auth_links_collection {
+            // The adapter no longer reads the old auth-chain-links manifest
+            // collection; validate its framing before dropping it.
+            for (node, value) in records {
+                if value.len() < 4 {
+                    bail!(
+                        "legacy auth-chain-links record {} is truncated",
+                        hex::encode(node)
+                    );
+                }
+                let count = u32::from_be_bytes(value[0..4].try_into().unwrap()) as usize;
+                if count.checked_mul(24).and_then(|bytes| bytes.checked_add(4)) != Some(value.len())
+                {
+                    bail!(
+                        "legacy auth-chain-links record {} has a bad length",
+                        hex::encode(node)
+                    );
+                }
+            }
+        } else {
+            bail!(
+                "source State pool has unrecognized collection {}; refusing partial conversion",
+                hex::encode(collection)
+            );
+        }
+    }
+
+    let mut target_index: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+    for (&sg, prefix) in &old_index {
+        target_index.insert(sg, prefix.clone());
+    }
+
+    Ok((
+        source_event_pool,
+        source_state_pool,
+        source_server_pool,
+        target_index,
+        events,
+        dag_writes,
+        state_writes,
+    ))
+}
+
+fn convert_state_collection(
+    namespace: &str,
+    room_id: &str,
+    collection: &[u8; 16],
+    records: &BTreeMap<NodeId, Vec<u8>>,
+    index_entries: &[(i64, Vec<u8>)],
+    writes: &mut Writes,
+) -> anyhow::Result<()> {
+    let mut handled: HashSet<NodeId> = HashSet::new();
+    let mut semantic_ids: HashSet<[u8; 32]> = HashSet::new();
+
+    for (node, value) in records {
+        if !value.starts_with(b"MTHR") {
+            continue;
+        }
+        let (prefix, record_room, state_group_id) = parse_old_root(value)?;
+        if record_room != room_id {
+            bail!(
+                "HAMT root in collection {} names room {record_room}, expected {room_id}",
+                hex::encode(collection)
+            );
+        }
+        if prefix != mtxdb::state_hamt::room_hamt_prefix(room_id) {
+            bail!("HAMT root room prefix does not match room {room_id}");
+        }
+        let old_node = old_state_group_root_node_id(namespace, &state_group_id);
+        if old_node != *node {
+            bail!(
+                "HAMT root for room {room_id} is stored under {} not its old semantic id {}",
+                hex::encode(node),
+                hex::encode(old_node)
+            );
+        }
+        semantic_ids.insert(state_group_id);
+        handled.insert(*node);
+        let new_node = mtxdb::interop::hamt_root_id(&state_group_id);
+        writes
+            .entry(*collection)
+            .or_default()
+            .push((new_node, NodeData::from_slice(value)));
+        let old_refcount = old_state_group_refcount_node_id(namespace, &state_group_id);
+        if let Some(refcount) = records.get(&old_refcount) {
+            if refcount.len() != 8 {
+                bail!("HAMT root refcount for room {room_id} is not 8 bytes");
+            }
+            handled.insert(old_refcount);
+            writes.entry(*collection).or_default().push((
+                mtxdb::interop::hamt_root_refcount_id(&state_group_id),
+                NodeData::from_slice(refcount),
+            ));
+        }
+    }
+
+    for (state_group, _) in index_entries {
+        let old_node = old_root_node_id(namespace, *state_group);
+        let Some(value) = records.get(&old_node) else {
+            continue;
+        };
+        if value.len() != 32 {
+            bail!("HAMT root pointer for state group {state_group} is not 32 bytes");
+        }
+        let state_group_id: [u8; 32] = value.as_slice().try_into().unwrap();
+        if !semantic_ids.contains(&state_group_id) {
+            bail!("HAMT root pointer for state group {state_group} names a missing semantic root");
+        }
+        handled.insert(old_node);
+        writes.entry(*collection).or_default().push((
+            mtxdb::interop::hamt_root_pointer_id(*state_group),
+            NodeData::from_slice(value),
+        ));
+    }
+
+    for (node, value) in records {
+        if handled.contains(node) {
+            continue;
+        }
+        if value.len() == 8 || value.len() == 32 {
+            bail!(
+                "unclassified {}-byte STAT record {} in room {room_id}",
+                value.len(),
+                hex::encode(node)
+            );
+        }
+        if !value.starts_with(b"MTHN") {
+            bail!(
+                "unrecognized STAT record {} in room {room_id}",
+                hex::encode(node)
+            );
+        }
+        writes
+            .entry(*collection)
+            .or_default()
+            .push((*node, NodeData::from_slice(value)));
+    }
+    Ok(())
+}
+
+fn convert_auth_collection(
+    collection: &[u8; 16],
+    records: &BTreeMap<NodeId, Vec<u8>>,
+    writes: &mut Writes,
+) -> anyhow::Result<()> {
+    let mut handled: HashSet<NodeId> = HashSet::new();
+    let counter_old = old_auth_counter_node_id();
+    if let Some(value) = records.get(&counter_old) {
+        if value.len() != 8 {
+            bail!(
+                "auth-chain counter in {} is not 8 bytes",
+                hex::encode(collection)
+            );
+        }
+        handled.insert(counter_old);
+        writes.entry(*collection).or_default().push((
+            mtxdb::interop::auth_chain_counter_id(),
+            NodeData::from_slice(value),
+        ));
+    }
+
+    // Recover reverse records by matching each candidate event id's old
+    // forward key to a 4-byte short id, then validating the old reverse key.
+    let mut short_to_event: BTreeMap<u32, String> = BTreeMap::new();
+    let mut event_to_short: BTreeMap<String, u32> = BTreeMap::new();
+    for (node, value) in records {
+        if *node == counter_old || value.len() == 4 {
+            continue;
+        }
+        let Ok(event_id) = std::str::from_utf8(value) else {
+            continue;
+        };
+        if !event_id.starts_with('$') {
+            continue;
+        }
+        let forward_old = old_auth_forward_node_id(event_id);
+        let Some(short_bytes) = records.get(&forward_old) else {
+            continue;
+        };
+        if short_bytes.len() != 4 {
+            continue;
+        }
+        let short_id = u32::from_be_bytes(short_bytes.as_slice().try_into().unwrap());
+        if old_auth_reverse_node_id(short_id) != *node {
+            continue;
+        }
+        if let Some(existing) = short_to_event.insert(short_id, event_id.to_owned()) {
+            if existing != event_id {
+                bail!("auth-chain short id {short_id} maps to two event ids");
+            }
+        }
+        event_to_short.insert(event_id.to_owned(), short_id);
+        handled.insert(*node);
+        writes.entry(*collection).or_default().push((
+            mtxdb::interop::auth_chain_reverse_id(short_id),
+            NodeData::from_slice(value),
+        ));
+    }
+
+    for (event_id, short_id) in &event_to_short {
+        let old_node = old_auth_forward_node_id(event_id);
+        let value = records
+            .get(&old_node)
+            .ok_or_else(|| anyhow!("missing old forward record for {event_id}"))?;
+        if u32::from_be_bytes(value.as_slice().try_into().unwrap()) != *short_id {
+            bail!("auth-chain forward record for {event_id} disagrees with reverse record");
+        }
+        handled.insert(old_node);
+        writes.entry(*collection).or_default().push((
+            mtxdb::interop::auth_chain_forward_id(event_id.as_bytes()),
+            NodeData::from_slice(value),
+        ));
+    }
+
+    for (&short_id, _) in &short_to_event {
+        let old_edges = old_auth_edges_node_id(short_id);
+        if let Some(value) = records.get(&old_edges) {
+            handled.insert(old_edges);
+            writes.entry(*collection).or_default().push((
+                mtxdb::interop::auth_chain_edges_id(short_id),
+                NodeData::from_slice(value),
+            ));
+        }
+        let old_children = old_auth_children_node_id(short_id);
+        if let Some(value) = records.get(&old_children) {
+            handled.insert(old_children);
+            writes.entry(*collection).or_default().push((
+                mtxdb::interop::auth_chain_children_id(short_id),
+                NodeData::from_slice(value),
+            ));
+        }
+    }
+
+    for (node, value) in records {
+        if handled.contains(node) {
+            continue;
+        }
+        // A forward record whose reverse map is missing cannot be recovered
+        // from its hash-keyed old id.
+        if value.len() == 4 {
+            bail!(
+                "auth-chain forward record {} in {} has no recoverable event id",
+                hex::encode(node),
+                hex::encode(collection)
+            );
+        }
+        bail!(
+            "unclassified auth-chain record {} ({} bytes) in {}",
+            hex::encode(node),
+            value.len(),
+            hex::encode(collection)
+        );
+    }
+    Ok(())
+}
+
+fn write_writes(db: &Database, pool: ShardType, writes: &Writes) -> anyhow::Result<()> {
+    let engine = db.pool(pool);
+    for (collection, pairs) in writes {
+        if pairs.is_empty() {
+            continue;
+        }
+        engine.put_many(collection, pairs).map_err(|error| {
+            anyhow!(
+                "writing {:?} collection {}: {error}",
+                pool,
+                hex::encode(collection)
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn write_room_index(root: &Path, index: &BTreeMap<i64, Vec<u8>>) -> anyhow::Result<()> {
+    if index.is_empty() {
+        return Ok(());
+    }
+    let dir = root.join("room_index");
+    fs::create_dir_all(&dir)?;
+    let mut by_shard: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    for (&state_group, prefix) in index {
+        let shard = (state_group as u64 % 64) as u8;
+        let out = by_shard.entry(shard).or_default();
+        out.extend_from_slice(INDEX_MAGIC);
+        out.extend_from_slice(&state_group.to_be_bytes());
+        let mut fixed = [0u8; 8];
+        let n = prefix.len().min(8);
+        fixed[..n].copy_from_slice(&prefix[..n]);
+        out.extend_from_slice(&fixed);
+    }
+    for (shard, bytes) in by_shard {
+        let path = dir.join(format!("index-{shard:02x}.bin"));
+        if bytes.len() % NEW_INDEX_RECORD_LEN != 0 {
+            bail!("internal room-index layout error");
+        }
+        let mut file = File::create(path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    let dir_file = File::open(&dir)?;
+    dir_file.sync_all()?;
+    Ok(())
+}
+
+fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
+    let mut by_collection: BTreeMap<[u8; 16], Vec<&SourceEvent>> = BTreeMap::new();
+    for event in events {
+        if event.rejected {
+            continue;
+        }
+        by_collection
+            .entry(event.room_collection)
+            .or_default()
+            .push(event);
+    }
+    for (collection, room_events) in by_collection {
+        let prevs: Vec<Vec<&str>> = room_events
+            .iter()
+            .map(|event| event.prev.iter().map(String::as_str).collect())
+            .collect();
+        let auths: Vec<Vec<&str>> = room_events
+            .iter()
+            .map(|event| event.auth.iter().map(String::as_str).collect())
+            .collect();
+        let records: Vec<CsrEventRecord<'_>> = room_events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| CsrEventRecord {
+                event_id: &event.event_id,
+                prev: &prevs[index],
+                auth: &auths[index],
+                relation: None,
+            })
+            .collect();
+        CsrAdjacency::for_collection(&collection)
+            .record_events(db, &records)
+            .map_err(|error| {
+                anyhow!(
+                    "rebuilding CSR adjacency for collection {}: {error}",
+                    hex::encode(collection)
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn digest_records(pools: &[(u8, CollectionMap)]) -> anyhow::Result<[u8; 32]> {
+    let mut hasher = DigestAlgorithm::Blake3.hasher();
+    for (pool_index, collections) in pools {
+        for (collection, records) in collections {
+            for (node, value) in records {
+                hasher.update(&[*pool_index]);
+                hasher.update(collection);
+                hasher.update(node);
+                let len = u32::try_from(value.len()).expect("record fits u32");
+                hasher.update(&len.to_be_bytes());
+                hasher.update(value);
+            }
+        }
+    }
+    Ok(hasher.finalize())
+}
+
+fn verify_destination(
+    dest: &Path,
+    expected_dag: &Writes,
+    expected_state: &Writes,
+    expected_index: &BTreeMap<i64, Vec<u8>>,
+    marker_node: NodeId,
+) -> anyhow::Result<()> {
+    let dag = scan_pool(dest, ShardType::EventDag)?;
+    let state = scan_pool(dest, ShardType::State)?;
+    let server = scan_pool(dest, ShardType::ServerInfo)?;
+    if !server.is_empty() {
+        bail!("destination unexpectedly has ServerInfo records");
+    }
+    let mut expected_dag_map: CollectionMap = BTreeMap::new();
+    for (collection, pairs) in expected_dag {
+        let records = expected_dag_map.entry(*collection).or_default();
+        for (node, data) in pairs {
+            records.insert(*node, data.bytes.to_vec());
+        }
+    }
+    let mut expected_state_map: CollectionMap = BTreeMap::new();
+    for (collection, pairs) in expected_state {
+        let records = expected_state_map.entry(*collection).or_default();
+        for (node, data) in pairs {
+            records.insert(*node, data.bytes.to_vec());
+        }
+    }
+    // Marker is written to flat KV and compared with the rest.
+    let flat = flat_kv_collection();
+    expected_state_map
+        .entry(flat)
+        .or_default()
+        .insert(marker_node, FORMAT_MARKER_VALUE.to_vec());
+
+    if dag != expected_dag_map {
+        let first = dag
+            .iter()
+            .flat_map(|(c, records)| records.keys().map(move |n| (*c, *n)))
+            .find(|(c, n)| {
+                expected_dag_map
+                    .get(c)
+                    .and_then(|records| records.get(n))
+                    .is_none()
+            })
+            .or_else(|| {
+                expected_dag_map
+                    .iter()
+                    .flat_map(|(c, records)| records.keys().map(move |n| (*c, *n)))
+                    .find(|(c, n)| dag.get(c).and_then(|records| records.get(n)).is_none())
+            });
+        bail!(
+            "destination EventDag records differ from expected (first mismatch: {:?})",
+            first.map(|(c, n)| (hex::encode(c), hex::encode(n)))
+        );
+    }
+    for (collection, expected_records) in &expected_state_map {
+        let actual_records = state.get(collection);
+        for (node, value) in expected_records {
+            let Some(actual) = actual_records.and_then(|records| records.get(node)) else {
+                bail!(
+                    "destination State record {} in {} is missing",
+                    hex::encode(node),
+                    hex::encode(collection)
+                );
+            };
+            if actual != value {
+                bail!(
+                    "destination State record {} in {} differs from expected",
+                    hex::encode(node),
+                    hex::encode(collection)
+                );
+            }
+        }
+    }
+    let marker_record = state
+        .get(&flat)
+        .and_then(|records| records.get(&marker_node))
+        .ok_or_else(|| anyhow!("destination format marker is missing"))?;
+    if marker_record.as_slice() != FORMAT_MARKER_VALUE {
+        bail!("destination format marker has the wrong value");
+    }
+
+    let mut found_index = BTreeMap::new();
+    let dir = dest.join("room_index");
+    if !expected_index.is_empty() && !dir.is_dir() {
+        bail!("destination room_index directory is missing");
+    }
+    if dir.is_dir() {
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        for path in files {
+            let bytes = fs::read(&path)?;
+            if bytes.len() % NEW_INDEX_RECORD_LEN != 0 {
+                bail!(
+                    "destination room index {} has a partial record",
+                    path.display()
+                );
+            }
+            for chunk in bytes.chunks_exact(NEW_INDEX_RECORD_LEN) {
+                if &chunk[..4] != INDEX_MAGIC {
+                    bail!("destination room index {} has bad magic", path.display());
+                }
+                let state_group = i64::from_be_bytes(chunk[4..12].try_into().unwrap());
+                found_index.insert(state_group, chunk[12..20].to_vec());
+            }
+        }
+    }
+    if found_index != *expected_index {
+        bail!("destination room_index differs from expected");
+    }
+    Ok(())
+}
+
+/// Run the full offline conversion from `source` to a fresh `dest`.
+pub(crate) fn migrate(
+    source: &Path,
+    dest: &Path,
+    server_name: &str,
+    namespace: &str,
+    rejected_path: &Path,
+    outliers_path: &Path,
+) -> anyhow::Result<()> {
+    if source == dest {
+        bail!("--from and --to must be different directories");
+    }
+    if dest.exists() {
+        bail!(
+            "destination {} already exists; pass a fresh path",
+            dest.display()
+        );
+    }
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".{}.partial-{}",
+        dest.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("mtxdb-migrate"),
+        std::process::id()
+    ));
+    if temp.exists() {
+        bail!("partial destination {} already exists", temp.display());
+    }
+
+    let _ = server_name;
+    let result = (|| -> anyhow::Result<()> {
+        let (source_dag, source_state, _source_server, index, events, dag_writes, state_writes) =
+            build_migration(source, namespace, rejected_path, outliers_path)?;
+        let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())])?;
+        let _ = source_dag;
+        let _ = source_state;
+
+        let db = Database::open(temp.clone())
+            .map_err(|error| anyhow!("creating destination {}: {error}", temp.display()))?;
+        write_writes(&db, ShardType::EventDag, &dag_writes)?;
+        write_writes(&db, ShardType::State, &state_writes)?;
+        rebuild_csr(&db, &events)?;
+
+        // Marker goes in last, after every body/locator/state/adjacency write.
+        let marker_node = blake_node(&[FORMAT_MARKER_KEY]);
+        let flat = flat_kv_collection();
+        db.pool(ShardType::State)
+            .put_many(
+                &flat,
+                &[(marker_node, NodeData::from_slice(FORMAT_MARKER_VALUE))],
+            )
+            .map_err(|error| anyhow!("writing destination format marker: {error}"))?;
+        write_room_index(&temp, &index)?;
+        for pool in ShardType::ALL {
+            db.pool(pool)
+                .sync_all()
+                .map_err(|error| anyhow!("syncing destination {:?} pool: {error}", pool))?;
+        }
+        mtxdb::csr_adjacency::sync_all_tails(&db)
+            .map_err(|error| anyhow!("syncing destination adjacency: {error}"))?;
+        drop(db);
+
+        verify_destination(&temp, &dag_writes, &state_writes, &index, marker_node)?;
+        let verify_db = Database::open(temp.clone())
+            .map_err(|error| anyhow!("reopening destination for CSR verification: {error}"))?;
+        let room_collections: BTreeSet<[u8; 16]> = events
+            .iter()
+            .filter(|event| !event.rejected)
+            .map(|event| event.room_collection)
+            .collect();
+        for collection in room_collections {
+            let report = CsrAdjacency::for_collection(&collection)
+                .verify(&verify_db)
+                .map_err(|error| {
+                    anyhow!(
+                        "verifying CSR adjacency for {}: {error}",
+                        hex::encode(collection)
+                    )
+                })?;
+            if !report.is_consistent() {
+                bail!(
+                    "CSR adjacency verification failed for {}: {:?}",
+                    hex::encode(collection),
+                    report.problems
+                );
+            }
+        }
+        drop(verify_db);
+        let dest_dag = scan_pool(&temp, ShardType::EventDag)?;
+        let dest_state = scan_pool(&temp, ShardType::State)?;
+        let dest_digest = digest_records(&[(0, dest_dag), (1, dest_state)])?;
+
+        println!(
+            "{{\"events\":{},\"rooms\":{},\"state_groups\":{},\"source_digest\":\"{}\",\"destination_digest\":\"{}\"}}",
+            events.len(),
+            events
+                .iter()
+                .map(|event| event.room_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            index.len(),
+            hex::encode(source_digest),
+            hex::encode(dest_digest),
+        );
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            fs::rename(&temp, dest).with_context(|| {
+                format!(
+                    "publishing destination {} -> {}",
+                    temp.display(),
+                    dest.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&temp);
+            Err(error)
+        }
+    }
+}

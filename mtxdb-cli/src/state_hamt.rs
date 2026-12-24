@@ -118,7 +118,7 @@ mod tests {
         let built = build_state_hamt(room, &room_hamt_prefix(room), &big).unwrap();
         assert!(built.nodes.len() > 1, "fixture must nest");
 
-        let root_id = state_hamt_root_node_id("ns", &built.state_group_id);
+        let root_id = state_hamt_root_node_id(&built.state_group_id);
         let derivation =
             StateGroupDerivation::new(StateGroupResolver::V2, StateGroupTrust::TrustedImport);
         let parent_group = StateGroupInstance {
@@ -698,7 +698,7 @@ mod tests {
             &base_id,
             StateGroupDerivation::new(StateGroupResolver::V2, StateGroupTrust::TrustedImport),
         );
-        let base_root_id = state_hamt_root_node_id(ROOM, &base_id);
+        let base_root_id = state_hamt_root_node_id(&base_id);
         stat_records.push((
             base_root_id,
             mtxdb::NodeData::from_slice(&encode_state_hamt_root(
@@ -742,7 +742,7 @@ mod tests {
             let lthash = rezzy::hamt::state_group_id_from_lthash(&lattice);
             let root_hash = step_at(steps, applied).root_hash;
             root_hashes.push(root_hash);
-            let root_id = state_hamt_root_node_id(ROOM, &lthash);
+            let root_id = state_hamt_root_node_id(&lthash);
             stat_records.push((
                 root_id,
                 mtxdb::NodeData::from_slice(&encode_state_hamt_root(

@@ -5711,10 +5711,13 @@ fn matrix_room_extension_round_trips_through_its_blob() {
     );
 }
 
-/// Build a Synapse `event_json` mirror record: big-endian `i32`
-/// `format_version`, big-endian `u32` `internal_metadata` length, then
-/// the two JSON documents back to back with no delimiter.
-fn encode_event_json_record(format_version: i32, internal_metadata: &str, json: &str) -> Vec<u8> {
+/// Build the historical Synapse `event_json` mirror record for the
+/// pretty-printer compatibility test.
+fn encode_legacy_event_json_record(
+    format_version: i32,
+    internal_metadata: &str,
+    json: &str,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&format_version.to_be_bytes());
     buf.extend_from_slice(
@@ -5727,6 +5730,19 @@ fn encode_event_json_record(format_version: i32, internal_metadata: &str, json: 
     buf
 }
 
+/// Build the current homeserver event record shape: metadata TLV carrying
+/// application metadata, then the body JSON.
+fn encode_event_json_record(format_version: i32, internal_metadata: &str, json: &str) -> Vec<u8> {
+    let record = mtxdb::event_record::EventRecord {
+        format_version: Some(format_version),
+        event_id: b"$test".to_vec(),
+        application: internal_metadata.as_bytes().to_vec(),
+        body: json.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    mtxdb::event_record::encode_event_record(&record).unwrap()
+}
+
 #[test]
 fn decode_event_json_record_splits_metadata_from_pdu() {
     // The exact shape reported against a real event_json mirror record:
@@ -5734,7 +5750,7 @@ fn decode_event_json_record_splits_metadata_from_pdu() {
     // PDU JSON with no delimiter between the two documents.
     let metadata = r#"{"device_id":"KIVSBMDOUC"}"#;
     let pdu = r#"{"signatures":{"test":{"ed25519:a_lPym":"sig"}},"unsigned":{"age_ts":4},"room_id":"!DZJveaTFXeqOdyrdeh:test","auth_events":[],"prev_events":[],"content":{"room_version":"11"},"depth":1,"hashes":{"sha256":"3sk9WqGW2B6W7tRNY5xwZ6qpHMiZX/hJWHBYx42uVyY"},"origin_server_ts":4,"sender":"@u1:test","state_key":"","type":"m.room.create"}"#;
-    let record = encode_event_json_record(3, metadata, pdu);
+    let record = encode_legacy_event_json_record(3, metadata, pdu);
 
     let (format_version, decoded_metadata, decoded_json) =
         decode_event_json_record(&record).expect("recognized event_json record shape");
@@ -12362,7 +12378,7 @@ fn state_member_lookup_reports_missing_and_malformed_auth_forward_records() {
             )
             .unwrap();
     }
-    let root_id = crate::state_hamt::state_hamt_root_node_id(room, &built.state_group_id);
+    let root_id = crate::state_hamt::state_hamt_root_node_id(&built.state_group_id);
     store
         .put(
             &stat_collection,
@@ -13227,5 +13243,7 @@ fn cli_snapshot_publication_uses_record_version_cas() {
     let _ = std::fs::remove_dir_all(scratch);
 }
 
+#[path = "migrations/test_blake3_format.rs"]
+mod blake3_format;
 #[path = "migrations/test_legacy_auth.rs"]
 mod legacy_auth;

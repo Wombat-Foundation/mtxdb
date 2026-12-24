@@ -1,0 +1,677 @@
+//! `migrate-format --check` against a small store in the old key format.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::migrations::blake3_format::{check, cmd_check, old_event_node_id, recover_event_id};
+use crate::migrations::blake3_migrate::migrate;
+use sha2::{Digest as _, Sha256};
+
+const SERVER: &str = "old.example";
+
+fn event_collection(canonical_id: &str) -> [u8; 16] {
+    derive_collection_id(Some(mtxdb::MEMBER_NAMESPACE_EVNT), canonical_id.as_bytes())
+}
+
+fn old_record(metadata: &str, body: &str) -> Vec<u8> {
+    let mut record = 3i32.to_be_bytes().to_vec();
+    record.extend_from_slice(&u32::try_from(metadata.len()).unwrap().to_be_bytes());
+    record.extend_from_slice(metadata.as_bytes());
+    record.extend_from_slice(body.as_bytes());
+    record
+}
+
+/// Store one event the way the old server did: body, then a bare room locator.
+fn put_old_event(db: &Database, room: &str, event_id: &str, metadata: &str, body: &str) {
+    let node = old_event_node_id(SERVER, event_id);
+    let room = event_collection(room);
+    let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
+    let pool = db.pool(ShardType::EventDag);
+    pool.put(
+        &room,
+        &node,
+        &NodeData::from_slice(&old_record(metadata, body)),
+    )
+    .unwrap();
+    pool.put(
+        &event_collection(&format!("sys:event-locator:{bucket}")),
+        &node,
+        &NodeData::from_slice(&room),
+    )
+    .unwrap();
+}
+
+fn hashed_id(body: &str, version: &str) -> String {
+    format!(
+        "${}",
+        rezzy::reference_hash(&owned_value(body), version).unwrap()
+    )
+}
+
+/// One room each of version 1, 11 and 12; five events in all.
+fn write_old_store(dir: &Path) {
+    let db = Database::open(dir.to_path_buf()).unwrap();
+
+    let v1 = r#"{"type":"m.room.message","event_id":"$one:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{"body":"hi"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
+    put_old_event(&db, "!v1:old.example", "$one:old.example", "{}", v1);
+
+    let create = r#"{"type":"m.room.create","state_key":"","room_id":"!v11:old.example","sender":"@a:old.example","content":{"room_version":"11"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
+    let member = r#"{"type":"m.room.member","state_key":"@b:old.example","room_id":"!v11:old.example","sender":"@b:old.example","content":{"membership":"join","displayname":"b"},"depth":2,"origin_server_ts":2,"auth_events":[],"prev_events":[]}"#;
+    let message = r#"{"type":"m.room.message","room_id":"!v11:old.example","sender":"@a:old.example","content":{"body":"hi"},"depth":3,"origin_server_ts":3,"auth_events":[],"prev_events":[],"unsigned":{"age":5}}"#;
+    for (body, metadata) in [
+        (create, "{}"),
+        (member, r#"{"outlier":true}"#),
+        (message, r#"{"soft_failed":true}"#),
+    ] {
+        put_old_event(
+            &db,
+            "!v11:old.example",
+            &hashed_id(body, "11"),
+            metadata,
+            body,
+        );
+    }
+
+    // A v12 create event names no room: the room is named after the event.
+    let v12 = r#"{"type":"m.room.create","state_key":"","sender":"@a:old.example","content":{"room_version":"12"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
+    let id = hashed_id(v12, "12");
+    put_old_event(&db, &id.replacen('$', "!", 1), &id, "{}", v12);
+
+    db.pool(ShardType::EventDag).sync().unwrap();
+}
+
+/// Every file under `dir` with its contents.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn check_recovers_every_event_id_and_leaves_the_store_alone() {
+    let dir = unique_temp_dir();
+    write_old_store(&dir);
+    let before = snapshot(&dir);
+
+    let report = check(&dir, SERVER).unwrap();
+    assert_eq!(report.examples, Vec::<String>::new());
+    assert!(report.passed());
+    assert_eq!(report.recovered, 5);
+    assert_eq!(report.rooms, 3);
+    assert_eq!(report.outliers, 1);
+    assert_eq!(report.soft_failed, 1);
+    assert_eq!(report.locators, 5);
+    assert_eq!(report.locators_without_event, 0);
+    assert_eq!(report.events_without_locator, 0);
+
+    assert!(snapshot(&dir) == before, "the check changed the store");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_fails_for_the_wrong_server_name() {
+    let dir = unique_temp_dir();
+    write_old_store(&dir);
+    let report = check(&dir, "other.example").unwrap();
+    assert_eq!((report.recovered, report.unrecovered), (0, 5));
+    assert!(cmd_check(&dir, "other.example").is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_fails_on_a_changed_or_damaged_or_misplaced_event() {
+    let dir = unique_temp_dir();
+    write_old_store(&dir);
+    let db = Database::open(dir.clone()).unwrap();
+    let pool = db.pool(ShardType::EventDag);
+    let body = r#"{"type":"m.room.topic","state_key":"","room_id":"!v11:old.example","sender":"@a:old.example","content":{},"depth":9,"origin_server_ts":9,"auth_events":[],"prev_events":[]}"#;
+    let id = hashed_id(body, "11");
+    let room = event_collection("!v11:old.example");
+    // The body no longer hashes to the id it is stored under.
+    let changed = body.replace("\"depth\":9", "\"depth\":8");
+    pool.put(
+        &room,
+        &old_event_node_id(SERVER, &id),
+        &NodeData::from_slice(&old_record("{}", &changed)),
+    )
+    .unwrap();
+    // Not an event record at all.
+    pool.put(&room, &[7; 16], &NodeData::from_slice(b"junk"))
+        .unwrap();
+    // A sound event in another room's collection.
+    pool.put(
+        &event_collection("!v1:old.example"),
+        &old_event_node_id(SERVER, &id),
+        &NodeData::from_slice(&old_record("{}", body)),
+    )
+    .unwrap();
+    db.pool(ShardType::EventDag).sync().unwrap();
+    drop(db);
+
+    let report = check(&dir, SERVER).unwrap();
+    assert_eq!((report.recovered, report.unrecovered), (5, 3));
+    assert!(!report.passed());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_redacted_event_keeps_its_id() {
+    let body = r#"{"type":"m.room.message","room_id":"!v11:old.example","sender":"@a:old.example","content":{"body":"secret"},"depth":3,"origin_server_ts":3,"auth_events":[],"prev_events":[]}"#;
+    let id = hashed_id(body, "11");
+    let redacted = body.replace(r#""body":"secret""#, "");
+    let node = old_event_node_id(SERVER, &id);
+    assert_eq!(
+        recover_event_id(SERVER, &node, &owned_value(&redacted)),
+        Some(id)
+    );
+}
+
+fn blake3_node(parts: &[&[u8]]) -> [u8; 16] {
+    let mut hasher = mtxdb::DigestAlgorithm::Blake3.hasher();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut node = [0u8; 16];
+    node.copy_from_slice(&digest[..16]);
+    node
+}
+
+fn old_flat_node(key: &[u8]) -> [u8; 16] {
+    let digest = Sha256::digest(key);
+    let mut node = [0u8; 16];
+    node.copy_from_slice(&digest[..16]);
+    node
+}
+
+fn namespace_hex(namespace: &str) -> String {
+    let digest = Sha256::digest(namespace.as_bytes());
+    hex::encode(&digest[..16])
+}
+
+fn put_old_flat(db: &Database, key: &[u8], value: &[u8]) {
+    let collection = derive_collection_id(Some(mtxdb::MEMBER_NAMESPACE_INTL), b"sys:flat-kv");
+    db.pool(ShardType::State)
+        .put(
+            &collection,
+            &old_flat_node(key),
+            &NodeData::from_slice(value),
+        )
+        .unwrap();
+}
+
+#[test]
+fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    write_old_store(&source);
+    let v1_id = "$one:old.example".to_owned();
+    let create_id = hashed_id(
+        r#"{"type":"m.room.create","state_key":"","room_id":"!v11:old.example","sender":"@a:old.example","content":{"room_version":"11"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#,
+        "11",
+    );
+    let message_id = hashed_id(
+        r#"{"type":"m.room.message","room_id":"!v11:old.example","sender":"@a:old.example","content":{"body":"hi"},"depth":3,"origin_server_ts":3,"auth_events":[],"prev_events":[],"unsigned":{"age":5}}"#,
+        "11",
+    );
+    let v12_body = r#"{"type":"m.room.create","state_key":"","sender":"@a:old.example","content":{"room_version":"12"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
+    let v12_id = hashed_id(v12_body, "12");
+    let member_id = hashed_id(
+        r#"{"type":"m.room.member","state_key":"@b:old.example","room_id":"!v11:old.example","sender":"@b:old.example","content":{"membership":"join","displayname":"b"},"depth":2,"origin_server_ts":2,"auth_events":[],"prev_events":[]}"#,
+        "11",
+    );
+
+    let db = Database::open(source.clone()).unwrap();
+    let ns_hex = namespace_hex(SERVER);
+    for (index, event_id) in [&v1_id, &create_id, &message_id, &v12_id]
+        .into_iter()
+        .enumerate()
+    {
+        let state_group = 10 + index as i64;
+        let key = format!("event_to_state_group:{ns_hex}:{event_id}").into_bytes();
+        put_old_flat(&db, &key, &state_group.to_be_bytes());
+        let mut refcount_key = format!("state_group_refcount:{ns_hex}:").into_bytes();
+        refcount_key.extend_from_slice(&state_group.to_be_bytes());
+        put_old_flat(&db, &refcount_key, &1_i64.to_be_bytes());
+    }
+    let mut v11_refcount = format!("state_group_refcount:{ns_hex}:").into_bytes();
+    v11_refcount.extend_from_slice(&12_i64.to_be_bytes());
+    put_old_flat(&db, &v11_refcount, &1_i64.to_be_bytes());
+    db.pool(ShardType::State).sync().unwrap();
+    drop(db);
+
+    let rejected = root.join("rejected.txt");
+    std::fs::write(&rejected, format!("{message_id} auth_error\n")).unwrap();
+    let outliers = root.join("outliers.txt");
+    std::fs::write(&outliers, format!("{member_id}\n")).unwrap();
+    let before = snapshot(&source);
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    assert!(snapshot(&source) == before, "migration modified the source");
+
+    let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
+    let dag = PackfileStorage::open_read_committed_shared(
+        layout.pool_path(ShardType::EventDag),
+        layout.shared_wal_path(),
+        ShardType::EventDag,
+    )
+    .unwrap();
+    let state = PackfileStorage::open_read_committed_shared(
+        layout.pool_path(ShardType::State),
+        layout.shared_wal_path(),
+        ShardType::State,
+    )
+    .unwrap();
+
+    let message_node = mtxdb::event_record_id(message_id.as_bytes());
+    let message_room = event_collection("!v11:old.example");
+    let record_bytes = dag
+        .get_read_committed(&message_room, &[message_node])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .bytes
+        .to_vec();
+    let record =
+        mtxdb::event_record::decode_event_record_for(message_id.as_bytes(), &record_bytes).unwrap();
+    assert_eq!(record.format_version, Some(3));
+    assert_eq!(record.status.rejection, Some(1));
+    assert_eq!(record.status.soft_fail, Some(0));
+    assert!(!record.status.outlier);
+    assert!(std::str::from_utf8(&record.application)
+        .unwrap()
+        .contains("soft_failed"));
+
+    let bucket = u32::from_le_bytes([
+        message_node[0],
+        message_node[1],
+        message_node[2],
+        message_node[3],
+    ]) % 256;
+    let locator_collection = event_collection(&format!("sys:event-locator:{bucket}"));
+    let locator = state
+        .get_read_committed(&locator_collection, &[message_node])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(locator.bytes.as_ref(), message_room.as_slice());
+
+    let flat_collection = derive_collection_id(Some(mtxdb::MEMBER_NAMESPACE_INTL), b"sys:flat-kv");
+    let mapping_key = format!("event_to_state_group:{message_id}").into_bytes();
+    let mapping_node = blake3_node(&[&mapping_key]);
+    let mapping = state
+        .get_read_committed(&flat_collection, &[mapping_node])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        i64::from_be_bytes(mapping.bytes.as_ref().try_into().unwrap()),
+        12
+    );
+
+    let marker_node = blake3_node(&[b"mtxdb:format"]);
+    let marker = state
+        .get_read_committed(&flat_collection, &[marker_node])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.bytes.as_ref(), b"blake3-event-record-v1");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn old_state_root_node(namespace: &str, state_group_id: &[u8; 32]) -> [u8; 16] {
+    let len = u32::try_from(namespace.len()).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"hamt:root-id:v1:");
+    hasher.update(len.to_be_bytes());
+    hasher.update(namespace.as_bytes());
+    hasher.update(state_group_id);
+    let digest = hasher.finalize();
+    let mut node = [0u8; 16];
+    node.copy_from_slice(&digest[..16]);
+    node
+}
+
+fn old_state_refcount_node(namespace: &str, state_group_id: &[u8; 32]) -> [u8; 16] {
+    let len = u32::try_from(namespace.len()).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"hamt:root-refcount:v1:");
+    hasher.update(len.to_be_bytes());
+    hasher.update(namespace.as_bytes());
+    hasher.update(state_group_id);
+    let digest = hasher.finalize();
+    let mut node = [0u8; 16];
+    node.copy_from_slice(&digest[..16]);
+    node
+}
+
+fn old_pointer_node(namespace: &str, state_group: i64) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"hamt:root:");
+    hasher.update(namespace.as_bytes());
+    hasher.update(state_group.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut node = [0u8; 16];
+    node.copy_from_slice(&digest[..16]);
+    node
+}
+
+fn old_auth_node(parts: &[&[u8]]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut node = [0u8; 16];
+    node.copy_from_slice(&digest[..16]);
+    node
+}
+
+#[test]
+fn migrate_converts_state_roots_auth_and_room_index() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let db = Database::open(source.clone()).unwrap();
+    let room = "!state-room:old.example";
+    let prefix = mtxdb::state_hamt::room_hamt_prefix(room);
+    let built = mtxdb::state_hamt::build_state_hamt(
+        room,
+        &prefix,
+        &[(
+            "m.room.create".to_owned(),
+            String::new(),
+            "$create:old.example".to_owned(),
+        )],
+    )
+    .unwrap();
+    let stat = mtxdb::derive_member_collection_id_from_group(
+        mtxdb::MEMBER_NAMESPACE_STAT,
+        mtxdb::derive_group_full_id(room.as_bytes()),
+    )
+    .unwrap();
+    let state_pool = db.pool(ShardType::State);
+    let root_node = old_state_root_node(SERVER, &built.state_group_id);
+    state_pool
+        .put(&stat, &root_node, &NodeData::from_slice(&built.root_record))
+        .unwrap();
+    let refcount_node = old_state_refcount_node(SERVER, &built.state_group_id);
+    state_pool
+        .put(
+            &stat,
+            &refcount_node,
+            &NodeData::from_slice(&2_u64.to_be_bytes()),
+        )
+        .unwrap();
+    let pointer_node = old_pointer_node(SERVER, 42);
+    state_pool
+        .put(
+            &stat,
+            &pointer_node,
+            &NodeData::from_slice(&built.state_group_id),
+        )
+        .unwrap();
+    for (hash, bytes) in &built.nodes {
+        let mut node = [0u8; 16];
+        node.copy_from_slice(&hash[..16]);
+        state_pool
+            .put(&stat, &node, &NodeData::from_slice(bytes))
+            .unwrap();
+    }
+
+    let auth = mtxdb::derive_member_collection_id_from_group(
+        mtxdb::MEMBER_NAMESPACE_AUTH,
+        mtxdb::derive_group_full_id(room.as_bytes()),
+    )
+    .unwrap();
+    let counter = old_auth_node(&[b"authchain:counter"]);
+    state_pool
+        .put(&auth, &counter, &NodeData::from_slice(&1_u64.to_be_bytes()))
+        .unwrap();
+    let fwd = old_auth_node(&[b"authchain:fwd:", b"$auth"]);
+    state_pool
+        .put(&auth, &fwd, &NodeData::from_slice(&1_u32.to_be_bytes()))
+        .unwrap();
+    let rev = old_auth_node(&[b"authchain:rev:", &1_u32.to_be_bytes()]);
+    state_pool
+        .put(&auth, &rev, &NodeData::from_slice(b"$auth"))
+        .unwrap();
+    let edge = old_auth_node(&[b"authchain:edges:", &1_u32.to_be_bytes()]);
+    state_pool
+        .put(&auth, &edge, &NodeData::from_slice(&[1, 0, 0, 0, 0]))
+        .unwrap();
+    let child = old_auth_node(&[b"authchain:children:", &1_u32.to_be_bytes()]);
+    state_pool
+        .put(&auth, &child, &NodeData::from_slice(&[1, 0, 0, 0, 0]))
+        .unwrap();
+
+    let prev = mtxdb::derive_member_collection_id_from_group(
+        mtxdb::MEMBER_NAMESPACE_PREV,
+        mtxdb::derive_group_full_id(room.as_bytes()),
+    )
+    .unwrap();
+    state_pool
+        .put(&prev, &[9; 16], &NodeData::from_slice(b"legacy-prev"))
+        .unwrap();
+    state_pool.sync().unwrap();
+    drop(db);
+
+    let index_dir = source.join("room_index");
+    std::fs::create_dir_all(&index_dir).unwrap();
+    let ns_digest = Sha256::digest(SERVER.as_bytes());
+    let mut record = Vec::new();
+    record.extend_from_slice(b"MTRI");
+    record.extend_from_slice(&ns_digest[..16]);
+    record.extend_from_slice(&42_i64.to_be_bytes());
+    record.extend_from_slice(&prefix);
+    let shard = ns_digest[0] % 64;
+    std::fs::write(index_dir.join(format!("index-{shard:02x}.bin")), &record).unwrap();
+
+    let rejected = root.join("rejected.txt");
+    std::fs::write(&rejected, "").unwrap();
+    let outliers = root.join("outliers.txt");
+    std::fs::write(&outliers, "").unwrap();
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+
+    let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
+    let state = PackfileStorage::open_read_committed_shared(
+        layout.pool_path(ShardType::State),
+        layout.shared_wal_path(),
+        ShardType::State,
+    )
+    .unwrap();
+    assert_eq!(
+        state
+            .get_read_committed(
+                &stat,
+                &[mtxdb::interop::hamt_root_id(&built.state_group_id)],
+            )
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        built.root_record.as_slice()
+    );
+    assert_eq!(
+        state
+            .get_read_committed(
+                &stat,
+                &[mtxdb::interop::hamt_root_refcount_id(&built.state_group_id)],
+            )
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        2_u64.to_be_bytes()
+    );
+    assert_eq!(
+        state
+            .get_read_committed(&stat, &[mtxdb::interop::hamt_root_pointer_id(42)])
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        &built.state_group_id
+    );
+    for (hash, bytes) in &built.nodes {
+        let mut node = [0u8; 16];
+        node.copy_from_slice(&hash[..16]);
+        assert_eq!(
+            state.get_read_committed(&stat, &[node]).unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .bytes
+                .as_ref(),
+            bytes.as_slice()
+        );
+    }
+    assert_eq!(
+        state
+            .get_read_committed(&auth, &[mtxdb::interop::auth_chain_counter_id()])
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        1_u64.to_be_bytes()
+    );
+    assert_eq!(
+        state
+            .get_read_committed(&auth, &[mtxdb::interop::auth_chain_forward_id(b"$auth")],)
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        1_u32.to_be_bytes()
+    );
+    assert_eq!(
+        state
+            .get_read_committed(&auth, &[mtxdb::interop::auth_chain_reverse_id(1)])
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"$auth"
+    );
+    assert_eq!(
+        state
+            .get_read_committed(&auth, &[mtxdb::interop::auth_chain_edges_id(1)])
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        &[1, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        state
+            .get_read_committed(&auth, &[mtxdb::interop::auth_chain_children_id(1)])
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        &[1, 0, 0, 0, 0]
+    );
+    assert!(state
+        .collection_ids()
+        .iter()
+        .all(|collection| *collection != prev));
+
+    let index_bytes = std::fs::read(
+        dest.join("room_index")
+            .join(format!("index-{:02x}.bin", 42 % 64)),
+    )
+    .unwrap();
+    assert_eq!(index_bytes.len(), 20);
+    assert_eq!(&index_bytes[..4], b"MTRI");
+    assert_eq!(
+        i64::from_be_bytes(index_bytes[4..12].try_into().unwrap()),
+        42
+    );
+    assert_eq!(&index_bytes[12..20], prefix.as_slice());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The converted adjacency holds each event's full auth list. In a v12 room that
+/// includes the create event, which the room id implies and the body leaves out.
+#[test]
+fn converted_events_keep_their_auth_edges() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let v1 = r#"{"type":"m.room.message","event_id":"$out:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{"body":"hi"},"depth":2,"origin_server_ts":2,"auth_events":[["$create:old.example",{"sha256":"x"}]],"prev_events":[["$one:old.example",{"sha256":"x"}]]}"#;
+    let v12 = r#"{"type":"m.room.message","room_id":"!createhash","sender":"@a:old.example","content":{"body":"hi"},"depth":2,"origin_server_ts":2,"auth_events":["$member"],"prev_events":["$member"]}"#;
+    let v12_id = hashed_id(v12, "12");
+    let outlier = r#"{"outlier":true}"#;
+    let db = Database::open(source.clone()).unwrap();
+    put_old_event(&db, "!v1:old.example", "$out:old.example", outlier, v1);
+    put_old_event(&db, "!createhash", &v12_id, outlier, v12);
+    db.pool(ShardType::EventDag).sync().unwrap();
+    drop(db);
+
+    let rejected = root.join("rejected.txt");
+    std::fs::write(&rejected, "").unwrap();
+    let outliers = root.join("outliers.txt");
+    std::fs::write(&outliers, "").unwrap();
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+
+    let db = Database::open(dest).unwrap();
+    let record = |room: &str, event_id: &str, prev: &[&str], auth: &[&str]| {
+        mtxdb::csr_adjacency::CsrAdjacency::for_collection(&event_collection(room)).record_events(
+            &db,
+            &[mtxdb::csr_adjacency::EventRecord {
+                event_id,
+                prev,
+                auth,
+                relation: None,
+            }],
+        )
+    };
+    // Recording an event again succeeds only if every edge matches.
+    for (room, event_id, prev, auth) in [
+        (
+            "!v1:old.example",
+            "$out:old.example",
+            "$one:old.example",
+            &["$create:old.example"][..],
+        ),
+        (
+            "!createhash",
+            v12_id.as_str(),
+            "$member",
+            &["$member", "$createhash"][..],
+        ),
+    ] {
+        record(room, event_id, &[prev], auth).unwrap();
+        assert!(record(room, event_id, &[prev], &[]).is_err());
+        assert!(record(room, event_id, &["$other"], auth).is_err());
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}

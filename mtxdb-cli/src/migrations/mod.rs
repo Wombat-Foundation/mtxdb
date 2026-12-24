@@ -2,4 +2,6 @@
 //! homeserver store. Nothing here runs in normal operation; keeping it apart
 //! keeps migration concerns out of the main command code.
 
+pub(crate) mod blake3_format;
+pub(crate) mod blake3_migrate;
 pub(crate) mod legacy_auth;

@@ -710,6 +710,38 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
             cli.require_single_dir("reclaim-wal")?;
             cmd_reclaim_wal(cli)
         }
+        Commands::MigrateFormat {
+            from,
+            to,
+            server_name,
+            namespace,
+            rejected,
+            outliers,
+            check,
+        } => {
+            if *check {
+                crate::migrations::blake3_format::cmd_check(from, server_name)
+            } else {
+                let to = to.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("migrate-format needs --to <dir> unless --check is passed")
+                })?;
+                let rejected = rejected.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("migrate-format needs --rejected <file> for a full conversion")
+                })?;
+                let outliers = outliers.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("migrate-format needs --outliers <file> for a full conversion")
+                })?;
+                let namespace = namespace.as_deref().unwrap_or(server_name);
+                crate::migrations::blake3_migrate::migrate(
+                    from,
+                    to,
+                    server_name,
+                    namespace,
+                    rejected,
+                    outliers,
+                )
+            }
+        }
         Commands::Init => {
             cli.require_single_dir("init")?;
             cmd_init(cli)
@@ -7238,8 +7270,7 @@ fn materialize_state_hamts(
                     Some((base_root_id, base_state)),
                 )
             } else {
-                let hamt_root =
-                    crate::state_hamt::state_hamt_root_node_id(room_id, &instance.lthash);
+                let hamt_root = crate::state_hamt::state_hamt_root_node_id(&instance.lthash);
                 if state_store.get(&stat_collection, &hamt_root)?.is_none() {
                     let mut entries: Vec<(String, String, String)> = instance
                         .set

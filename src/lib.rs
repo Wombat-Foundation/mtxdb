@@ -96,6 +96,8 @@ pub mod domain_tag;
 #[path = "matrix/edge_log.rs"]
 pub mod edge_log;
 /// Matrix event timeline key layouts over the generic ordered sidecar tree.
+#[path = "matrix/event_record.rs"]
+pub mod event_record;
 #[path = "matrix/event_timeline.rs"]
 pub mod event_timeline;
 #[path = "matrix/export_schema.rs"]

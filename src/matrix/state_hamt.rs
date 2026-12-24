@@ -207,19 +207,13 @@ pub fn state_hamt_collection_id(room_id: &str) -> Option<[u8; 16]> {
     derive_group_member_collection_id(MEMBER_NAMESPACE_STAT, room_id.as_bytes())
 }
 
-/// Derive a root record's node id from the (namespace, state-group id), keeping
+/// Derive a root record's node id from the semantic state-group id, keeping
 /// roots in a distinct id space from `structural_hash[..16]` nodes. Mirrors
 /// sithnapse's `state_group_root_node_id`.
-///
-/// # Panics
-/// Panics if `namespace` is longer than `u32::MAX` bytes.
 #[must_use]
-pub fn state_hamt_root_node_id(namespace: &str, state_group_id: &[u8; 32]) -> [u8; 16] {
-    let namespace_len = u32::try_from(namespace.len()).expect("namespace length fits u32");
-    let mut hasher = DigestAlgorithm::Sha256.hasher();
+pub fn state_hamt_root_node_id(state_group_id: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = DigestAlgorithm::Blake3.hasher();
     hasher.update(b"hamt:root-id:v1:");
-    hasher.update(&namespace_len.to_be_bytes());
-    hasher.update(namespace.as_bytes());
     hasher.update(state_group_id);
     let digest = hasher.finalize();
     let mut id = [0u8; 16];

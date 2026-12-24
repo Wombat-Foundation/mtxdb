@@ -290,6 +290,78 @@ pub fn event_record_id(event_id: &[u8]) -> [u8; 16] {
     id
 }
 
+/// First 16 bytes of BLAKE3 over a homeserver storage input.
+fn homeserver_node_id(parts: &[&[u8]]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut id = [0_u8; 16];
+    id.copy_from_slice(&digest.as_bytes()[..16]);
+    id
+}
+
+/// Node id of the flat-KV mapping an event to its state group.
+#[must_use]
+pub fn event_to_state_group_id(event_id: &[u8]) -> [u8; 16] {
+    homeserver_node_id(&[b"event_to_state_group:", event_id])
+}
+
+/// Node id of a numbered state group's event reference count.
+#[must_use]
+pub fn state_group_refcount_id(state_group: i64) -> [u8; 16] {
+    homeserver_node_id(&[b"state_group_refcount:", &state_group.to_be_bytes()])
+}
+
+/// Node id of the pointer from a numbered state group to its HAMT root.
+#[must_use]
+pub fn hamt_root_pointer_id(state_group: i64) -> [u8; 16] {
+    homeserver_node_id(&[b"hamt:root:", &state_group.to_be_bytes()])
+}
+
+/// Node id of the encoded HAMT root shared by every group with this state.
+#[must_use]
+pub fn hamt_root_id(state_group_id: &[u8; 32]) -> [u8; 16] {
+    homeserver_node_id(&[b"hamt:root-id:v1:", state_group_id])
+}
+
+/// Node id of the number of pointers to a shared HAMT root.
+#[must_use]
+pub fn hamt_root_refcount_id(state_group_id: &[u8; 32]) -> [u8; 16] {
+    homeserver_node_id(&[b"hamt:root-refcount:v1:", state_group_id])
+}
+
+/// Node id of a room's auth-chain short id counter.
+#[must_use]
+pub fn auth_chain_counter_id() -> [u8; 16] {
+    homeserver_node_id(&[b"authchain:counter"])
+}
+
+/// Node id mapping an event id to its auth-chain short id.
+#[must_use]
+pub fn auth_chain_forward_id(event_id: &[u8]) -> [u8; 16] {
+    homeserver_node_id(&[b"authchain:fwd:", event_id])
+}
+
+/// Node id mapping an auth-chain short id back to its event id.
+#[must_use]
+pub fn auth_chain_reverse_id(short_id: u32) -> [u8; 16] {
+    homeserver_node_id(&[b"authchain:rev:", &short_id.to_be_bytes()])
+}
+
+/// Node id of the auth events a short id cites.
+#[must_use]
+pub fn auth_chain_edges_id(short_id: u32) -> [u8; 16] {
+    homeserver_node_id(&[b"authchain:edges:", &short_id.to_be_bytes()])
+}
+
+/// Node id of the events that cite a short id as an auth event.
+#[must_use]
+pub fn auth_chain_children_id(short_id: u32) -> [u8; 16] {
+    homeserver_node_id(&[b"authchain:children:", &short_id.to_be_bytes()])
+}
+
 /// Derive the ordered-index scope for a Matrix room identifier.
 #[must_use]
 pub fn room_scope_id(room_id: &[u8]) -> [u8; 16] {
