@@ -874,3 +874,48 @@ fn converted_state_events_carry_their_auth_closure() {
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Backfill looks up the events after a gap through the missing event's locator.
+#[test]
+fn a_missing_previous_event_gets_a_locator() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let room_id = "!v1:old.example";
+    let db = Database::open(source.clone()).unwrap();
+    for (id, prev) in [("$after-gap:x", "$purged:x"), ("$refused:x", "$unknown:x")] {
+        let body = format!(
+            r#"{{"type":"x","event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[],"prev_events":[["{prev}",{{"sha256":"x"}}]]}}"#
+        );
+        put_old_event(&db, room_id, id, r#"{"outlier":true}"#, &body);
+    }
+    db.pool(ShardType::EventDag).sync().unwrap();
+    drop(db);
+    let rejected = root.join("rejected.txt");
+    std::fs::write(&rejected, "$refused:x auth_error\n").unwrap();
+    let outliers = root.join("outliers.txt");
+    std::fs::write(&outliers, "").unwrap();
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+
+    let db =
+        Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
+    let locator = |id: &str| {
+        let node = mtxdb::event_record_id(id.as_bytes());
+        let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
+        db.pool(ShardType::State)
+            .get(
+                &event_collection(&format!("sys:event-locator:{bucket}")),
+                &node,
+            )
+            .unwrap()
+            .map(|record| record.bytes.to_vec())
+    };
+    let collection = event_collection(room_id);
+    assert_eq!(locator("$after-gap:x"), Some(collection.to_vec()));
+    assert_eq!(locator("$purged:x"), Some(collection.to_vec()));
+    // A rejected event's previous events are not recorded.
+    assert_eq!(locator("$unknown:x"), None);
+    drop(db);
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -545,6 +545,12 @@ fn build_migration(
             .or_default()
             .push((event.new_node, NodeData::from_slice(&event.room_collection)));
     }
+    for (node, room) in missing_prev_locators(&events) {
+        state_writes
+            .entry(target_locator_collection(&node))
+            .or_default()
+            .push((node, NodeData::from_slice(&room)));
+    }
 
     // Old flat KV: event_to_state_group, state_group_refcount, redaction. The
     // mapping moves to its own sorted-run collection.
@@ -1111,6 +1117,25 @@ fn write_room_index(root: &Path, index: &BTreeMap<i64, Vec<u8>>) -> anyhow::Resu
 }
 
 /// The events that have CSR rows, by room.
+/// The room of each previous event that is named but not stored, as when history
+/// was purged or never fetched. Synapse finds the events after such a gap through
+/// this locator, and backfills from there. If two rooms name one, the lower
+/// collection id wins.
+fn missing_prev_locators(events: &[SourceEvent]) -> BTreeMap<NodeId, [u8; 16]> {
+    let stored: HashSet<NodeId> = events.iter().map(|event| event.new_node).collect();
+    let mut missing: BTreeMap<NodeId, [u8; 16]> = BTreeMap::new();
+    for event in events.iter().filter(|event| !event.rejected) {
+        for prev in &event.prev {
+            let node = mtxdb::event_record_id(prev.as_bytes());
+            if !stored.contains(&node) {
+                let room = missing.entry(node).or_insert(event.room_collection);
+                *room = event.room_collection.min(*room);
+            }
+        }
+    }
+    missing
+}
+
 fn events_by_room(events: &[SourceEvent]) -> BTreeMap<[u8; 16], Vec<&SourceEvent>> {
     let mut rooms: BTreeMap<[u8; 16], Vec<&SourceEvent>> = BTreeMap::new();
     for event in events.iter().filter(|event| event.auth.is_some()) {
