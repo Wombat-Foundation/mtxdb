@@ -394,7 +394,7 @@ pub(super) fn scan_bytes(
     if bytes.len() < FILE_HEADER_LEN {
         return Err(invalid_data("truncated journal file header"));
     }
-    scan_groups_from(
+    let mut scan = scan_groups_from(
         &bytes[FILE_HEADER_LEN..],
         u64::try_from(FILE_HEADER_LEN).unwrap_or(u64::MAX),
         base_sequence,
@@ -402,7 +402,9 @@ pub(super) fn scan_bytes(
         base_lsn,
         base_sequence,
         durable_len,
-    )
+    )?;
+    scan.reclaimed = read_file_header(bytes)?.reclaimed;
+    Ok(scan)
 }
 
 /// What validating one group at a cursor found.
@@ -574,6 +576,7 @@ pub(super) fn scan_groups_from(
         base_sequence: segment_base_sequence,
         consumed_tail,
         group_ends,
+        reclaimed: [0; POOL_SLOTS],
         created: false,
     })
 }

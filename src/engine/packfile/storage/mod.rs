@@ -4538,9 +4538,9 @@ impl PackfileStorage {
     /// # Errors
     /// Returns `StorageError` if reading or parsing the underlying shards fails.
     pub fn refresh_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        // Runs have no pack index to rebuild. Refreshing a read-only handle's
-        // run view is deliberately not wired up yet: it needs to pair the
-        // reloaded runs with a matching read boundary first.
+        // Runs have no pack index to rebuild. A read-only handle's runs are
+        // reloaded only with its read overlay (`reload_index_from_checkpoint`),
+        // which keeps the two at a matching boundary.
         if self.run_binding(collection_id).is_some() {
             return Ok(());
         }

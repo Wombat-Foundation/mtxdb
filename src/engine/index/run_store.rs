@@ -241,7 +241,7 @@ impl RunRow {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Manifest {
     collection_id: [u8; 16],
     value_len: u16,
@@ -929,9 +929,23 @@ impl RunStore {
         Ok(Self::assemble(dir, manifest, runs, true))
     }
 
-    /// Adopt a newer manifest, reusing every run whose file is unchanged.
-    /// Returns `false` when the directory still shows the manifest this view
-    /// already holds.
+    /// Whether the directory's newest manifest is not the one this view holds.
+    /// Reads only the directory listing.
+    ///
+    /// # Errors
+    /// Returns [`RunStoreError::NoManifest`] or an I/O error.
+    pub(crate) fn manifest_changed(&self) -> Result<bool, RunStoreError> {
+        let generation =
+            newest_manifest(&file_names(&self.dir)?).ok_or(RunStoreError::NoManifest)?;
+        Ok(generation != self.manifest.generation)
+    }
+
+    /// Adopt the directory's newest manifest, reusing every run whose file is
+    /// unchanged. Returns `false` when it is the one this view already holds,
+    /// or when it covers less, so a view never goes back in time.
+    ///
+    /// Generations are not compared: a store rebuilt after its directory was
+    /// lost numbers them from the start again.
     ///
     /// Only a [read-only](Self::open_read_only) view may reload: a writer's
     /// memtable and pending clears are not represented in a manifest, so
@@ -942,13 +956,6 @@ impl RunStore {
     pub fn reload(&mut self) -> Result<bool, RunStoreError> {
         if !self.read_only {
             return Err(RunStoreError::NotReadOnly);
-        }
-        let names = file_names(&self.dir)?;
-        let Some(generation) = newest_manifest(&names) else {
-            return Err(RunStoreError::NoManifest);
-        };
-        if generation <= self.manifest.generation {
-            return Ok(false);
         }
         let reuse: Vec<(u64, Arc<SortedRun>)> = self
             .manifest
@@ -963,7 +970,7 @@ impl RunStore {
             self.manifest.value_len,
             &reuse,
         )?;
-        if manifest.generation <= self.manifest.generation {
+        if manifest == self.manifest || manifest.covered_lsn < self.manifest.covered_lsn {
             return Ok(false);
         }
         self.manifest = manifest;

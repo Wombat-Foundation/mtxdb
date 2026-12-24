@@ -7279,3 +7279,158 @@ fn an_unpublished_retry_reports_that_nothing_was_written() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Once a writer's runs have failed, the log is reclaimed without them. A
+/// worker must refuse that collection rather than report its keys missing,
+/// keep serving the pool's others, and recover when the writer rebuilds.
+#[cfg(feature = "multi-reader")]
+#[test]
+fn a_worker_refuses_runs_the_log_has_outlived_until_they_are_rebuilt() {
+    use crate::storage::StorageError;
+
+    let root = test_root("worker_degraded_runs");
+    let collection = [0xD4; 16];
+    let packed = [0xD5; 16];
+    let policies = run_collection_policies(collection);
+    let open = || {
+        let config = RuntimeConfig {
+            reclaim_trigger_bytes: Some(1),
+            ..RuntimeConfig::default()
+        };
+        Database::open_with_policies_and_config(root.clone(), policies, config).unwrap()
+    };
+    let db = open();
+    commit_run_puts(&db, collection, &[(1, b"11111111")]);
+    let pool = db.pool(ShardType::State);
+    pool.sync_all().unwrap();
+    let worker = PackfileStorage::open_read_committed_shared_with_run_collection(
+        db.layout().pool_path(ShardType::State),
+        db.layout().shared_wal_path(),
+        ShardType::State,
+        &RuntimeConfig::default(),
+        crate::packfile::storage::RunCollectionConfig {
+            collection_id: collection,
+            value_len: 8,
+        },
+    )
+    .unwrap();
+    let read = |collection: &[u8; 16], id: u8| {
+        worker
+            .get_read_committed(collection, &[node(id)])
+            .map(|got| got[0].as_ref().map(|record| record.bytes.to_vec()))
+    };
+    assert_eq!(read(&collection, 1).unwrap().unwrap(), b"11111111");
+
+    pool.run_binding(&collection)
+        .unwrap()
+        .mark_degraded(&StorageError::Internal("injected failure".into()));
+    commit_run_puts(&db, collection, &[(2, b"22222222")]);
+    commit_run_puts(&db, packed, &[(3, b"packed")]);
+    assert_eq!(
+        read(&collection, 2).unwrap().unwrap(),
+        b"22222222",
+        "the log still holds it"
+    );
+    pool.sync_all().unwrap();
+    assert!(db.coordinator().reclaimed_history_through(ShardType::State) > 1);
+
+    assert!(matches!(
+        read(&collection, 2),
+        Err(StorageError::WouldBlock(_))
+    ));
+    assert!(worker.scan_collection(&collection).is_err());
+    let reloads = worker.stats().read_reloads;
+    for _ in 0..5 {
+        assert_eq!(read(&packed, 3).unwrap().unwrap(), b"packed");
+        assert!(read(&collection, 1).is_err());
+    }
+    assert_eq!(
+        worker.stats().read_reloads,
+        reloads,
+        "waiting for the writer must not reload the index on every read"
+    );
+
+    drop(db);
+    let db = open();
+    assert_eq!(read(&collection, 1).unwrap().unwrap(), b"11111111");
+    assert_eq!(read(&collection, 2).unwrap().unwrap(), b"22222222");
+    assert_eq!(read(&packed, 3).unwrap().unwrap(), b"packed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// With the log gone, runs behind the packs cannot be completed. A worker must
+/// say so until a writer has rebuilt them, both with no log and with a new one.
+#[cfg(feature = "multi-reader")]
+#[test]
+fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
+    use crate::storage::StorageError;
+
+    let root = test_root("worker_lost_log");
+    let collection = [0xD6; 16];
+    let packed = [0xD7; 16];
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    commit_run_puts(&db, collection, &[(1, b"11111111")]);
+    let pool = db.pool(ShardType::State);
+    pool.sync_all().unwrap();
+    commit_run_puts(&db, collection, &[(2, b"22222222")]);
+    commit_run_puts(&db, packed, &[(3, b"packed")]);
+    pool.force_index_checkpoint().unwrap();
+    let pool_dir = db.layout().pool_path(ShardType::State);
+    let wal = db.layout().shared_wal_path();
+    drop(db);
+
+    let config = crate::packfile::storage::RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let covered = crate::index::run_store::RunStore::open_read_only(
+        &run_dir_for(&root, collection),
+        collection,
+        8,
+    )
+    .unwrap()
+    .coverage_lsn();
+    let packs = PackfileStorage::read_journal_lsn(&pool_dir);
+    assert!(covered < packs, "runs {covered} must lag packs {packs}");
+
+    let open_worker = || {
+        PackfileStorage::open_read_committed_shared_with_run_collection(
+            pool_dir.clone(),
+            &wal,
+            ShardType::State,
+            &RuntimeConfig::default(),
+            config,
+        )
+        .unwrap()
+    };
+    let read = |worker: &PackfileStorage, collection: &[u8; 16], id: u8| {
+        worker
+            .get_read_committed(collection, &[node(id)])
+            .map(|got| got[0].as_ref().map(|record| record.bytes.to_vec()))
+    };
+    std::fs::remove_file(&wal).unwrap();
+    let worker = open_worker();
+    assert!(matches!(
+        read(&worker, &collection, 2),
+        Err(StorageError::WouldBlock(_))
+    ));
+    assert_eq!(read(&worker, &packed, 3).unwrap().unwrap(), b"packed");
+
+    // A new log starts above the lost one and records nothing about it.
+    drop(crate::journal::Journal::open_shared_with_base(&wal, packs + 1).unwrap());
+    for worker in [&worker, &open_worker()] {
+        assert!(matches!(
+            read(worker, &collection, 2),
+            Err(StorageError::WouldBlock(_))
+        ));
+        assert_eq!(read(worker, &packed, 3).unwrap().unwrap(), b"packed");
+    }
+
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    assert_eq!(read(&worker, &collection, 1).unwrap().unwrap(), b"11111111");
+    assert_eq!(read(&worker, &collection, 2).unwrap().unwrap(), b"22222222");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}

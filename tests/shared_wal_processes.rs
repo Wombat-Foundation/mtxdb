@@ -20,7 +20,11 @@ mod test_scratch;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mtxdb::{Database, NodeData, PackfileStorage, ShardType, StorageEngine};
+use mtxdb::packfile::storage::RunCollectionConfig;
+use mtxdb::{
+    Database, NodeData, PackfileStorage, PoolPolicies, PoolPolicy, RuntimeConfig, ShardType,
+    StorageEngine,
+};
 
 const COLLECTION: [u8; 16] = [0x5a; 16];
 const NODE: [u8; 16] = [0x33; 16];
@@ -345,4 +349,413 @@ fn a_reader_process_sees_a_transaction_only_after_commit() {
         std::fs::read(root.path().join("transaction-committed.result")).unwrap(),
         b"visible"
     );
+}
+
+const RUN_COLLECTION: [u8; 16] = [0x42; 16];
+const PACKED_COLLECTION: [u8; 16] = [0x43; 16];
+const RUN_READER_ENV: &str = "MTXDB_SHARED_RUN_READER_ROOT";
+/// The run-backed collection as both the writer and the worker configure it.
+const RUN_CONFIG: RunCollectionConfig = RunCollectionConfig {
+    collection_id: RUN_COLLECTION,
+    value_len: 8,
+};
+
+fn run_node(id: u8) -> [u8; 16] {
+    [id; 16]
+}
+
+fn open_run_database(root: &Path) -> Database {
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(RUN_CONFIG),
+            ..PoolPolicy::default()
+        },
+    );
+    Database::open_with_policies(root.to_path_buf(), policies).expect("open the writer")
+}
+
+fn commit_run(db: &Database, id: u8, value: u64) {
+    let txn = db.begin_transaction();
+    txn.put(
+        ShardType::State,
+        RUN_COLLECTION,
+        run_node(id),
+        &NodeData::new(value.to_be_bytes().to_vec().into()),
+    )
+    .expect("stage a run write");
+    txn.commit().expect("commit a run write");
+}
+
+fn commit_other_pool(db: &Database, id: u8) {
+    let txn = db.begin_transaction();
+    txn.put(
+        ShardType::EventDag,
+        PACKED_COLLECTION,
+        run_node(id),
+        &NodeData::new(vec![id; 32].into()),
+    )
+    .expect("stage another pool's write");
+    txn.commit().expect("commit another pool's write");
+}
+
+/// The last value [`a_worker_process_reads_while_the_writer_runs`] commits.
+const CLIMB_TO: u64 = 600;
+
+/// Read a counter the writer keeps raising, and a record it never changes,
+/// until the counter arrives. Neither may ever go back in time; a retryable
+/// refusal is allowed.
+fn climb(reader: &PackfileStorage) -> String {
+    let started = Instant::now();
+    let (mut last, mut steps, mut reads, mut refused) = (0, 0_u64, 0_u64, 0_u64);
+    while last < CLIMB_TO {
+        if started.elapsed() > READER_TIMEOUT {
+            return format!("stuck at {last} after {reads} reads, {refused} refused");
+        }
+        match reader.get_read_committed(&RUN_COLLECTION, &[run_node(1), run_node(2)]) {
+            Ok(got) => {
+                let value = |index: usize| {
+                    got[index].as_ref().map(|data: &NodeData| {
+                        u64::from_be_bytes(data.bytes.as_ref().try_into().expect("8-byte value"))
+                    })
+                };
+                let (Some(counter), Some(20)) = (value(0), value(1)) else {
+                    return format!("lost a record at {last}: {:?} {:?}", value(0), value(1));
+                };
+                if counter < last {
+                    return format!("went back from {last} to {counter}");
+                }
+                steps = steps.saturating_add(u64::from(counter > last));
+                last = counter;
+                reads = reads.saturating_add(1);
+            }
+            Err(mtxdb::storage::StorageError::WouldBlock(_)) => {
+                refused = refused.saturating_add(1);
+            }
+            Err(error) => return format!("failed at {last}: {error}"),
+        }
+    }
+    format!("arrived after {steps} different values, {reads} reads, {refused} refused")
+}
+
+/// A long-lived worker process: answers one command per input line until its
+/// input closes. Runs only when re-executed with [`RUN_READER_ENV`] set.
+#[test]
+fn run_reader_process_serves_commands() {
+    let Ok(root) = std::env::var(RUN_READER_ENV) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let reader = std::sync::Arc::new(
+        PackfileStorage::open_read_committed_shared_with_run_collection(
+            root.join(ShardType::State.as_str()),
+            root.join("wal.bin"),
+            ShardType::State,
+            &RuntimeConfig::default(),
+            RUN_CONFIG,
+        )
+        .expect("the worker must open the run-backed pool"),
+    );
+    let number = |data: &NodeData| {
+        u64::from_be_bytes(data.bytes.as_ref().try_into().expect("8-byte value")).to_string()
+    };
+    println!("\nREPLY ready");
+    for line in std::io::stdin().lines() {
+        let line = line.expect("read a command");
+        let mut words = line.split(' ');
+        let command = words.next().expect("a command");
+        let id = words
+            .next()
+            .map(|id| run_node(id.parse().expect("a key number")));
+        let reply = match command {
+            "get" => reader
+                .get_read_committed(&RUN_COLLECTION, &[id.expect("a key")])
+                .map(|got| got[0].as_ref().map_or("none".to_owned(), number)),
+            "token" => reader
+                .read_snapshot()
+                .and_then(|snapshot| {
+                    snapshot.get_with_record_versions(&RUN_COLLECTION, &[id.expect("a key")])
+                })
+                .map(|(_, versions)| versions[0].to_string()),
+            "scan" => reader
+                .scan_collection(&RUN_COLLECTION)
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .map(|mut rows| {
+                    rows.sort_unstable_by_key(|(id, _)| *id);
+                    rows.iter()
+                        .map(|(id, data)| format!("{}={}", id[0], number(data)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }),
+            "climb" => Ok(climb(&reader)),
+            "reloads" => Ok(reader.stats().read_reloads.to_string()),
+            other => panic!("unknown command {other}"),
+        };
+        match reply {
+            Ok(reply) => println!("\nREPLY {reply}"),
+            Err(error) => println!("\nREPLY error: {error}"),
+        }
+    }
+}
+
+struct RunReader {
+    child: ChildGuard,
+    input: Option<std::process::ChildStdin>,
+    replies: std::sync::mpsc::Receiver<String>,
+}
+
+impl RunReader {
+    fn spawn(root: &Path) -> Self {
+        use std::io::BufRead as _;
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "run_reader_process_serves_commands",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RUN_READER_ENV, root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the run reader");
+        let input = child.stdin.take();
+        let output = child.stdout.take().expect("piped output");
+        let (sender, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(output).lines() {
+                let Ok(line) = line else { return };
+                if let Some(reply) = line.strip_prefix("REPLY ") {
+                    if sender.send(reply.to_owned()).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let reader = Self {
+            child: ChildGuard(child),
+            input,
+            replies,
+        };
+        assert_eq!(reader.reply(), "ready", "the worker must open");
+        reader
+    }
+
+    fn reply(&self) -> String {
+        self.replies
+            .recv_timeout(READER_TIMEOUT)
+            .expect("the worker process must answer")
+    }
+
+    fn send(&mut self, command: &str) {
+        use std::io::Write as _;
+        writeln!(self.input.as_mut().expect("open input"), "{command}").expect("send a command");
+    }
+
+    fn ask(&mut self, command: &str) -> String {
+        self.send(command);
+        self.reply()
+    }
+
+    fn finish(mut self) {
+        self.input = None;
+        let status = self.child.wait_bounded("the run reader", READER_TIMEOUT);
+        assert!(status.success(), "the run reader failed");
+    }
+}
+
+/// Every read the worker makes, across commit, flush, overwrite, delete,
+/// compaction and reclaim, must match what the writer has committed.
+#[test]
+fn a_worker_process_follows_a_run_collection() {
+    let root = TempRoot::new("run-follow");
+    let db = open_run_database(root.path());
+    let state = db.pool(ShardType::State);
+    commit_run(&db, 1, 10);
+    state.sync_all().expect("sync");
+    let mut worker = RunReader::spawn(root.path());
+    assert_eq!(worker.ask("get 1"), "10", "a flushed record");
+
+    commit_run(&db, 2, 20);
+    assert_eq!(worker.ask("get 2"), "20", "committed, not flushed");
+    commit_run(&db, 1, 11);
+    assert_eq!(worker.ask("get 1"), "11", "overwritten in the log");
+    let overwrite = worker.ask("token 1");
+    state.sync_all().expect("sync");
+    assert_eq!(worker.ask("get 1"), "11", "overwritten in the runs");
+    assert_eq!(worker.ask("token 1"), overwrite, "same write, same version");
+    assert_eq!(worker.ask("scan"), "1=11,2=20");
+
+    let txn = db.begin_transaction();
+    txn.remove(ShardType::State, RUN_COLLECTION, run_node(1))
+        .expect("stage a removal");
+    txn.commit().expect("commit a removal");
+    assert_eq!(worker.ask("get 1"), "none", "removed in the log");
+    state.sync_all().expect("sync");
+    assert_eq!(worker.ask("get 1"), "none", "removed in the runs");
+
+    // Enough flushes to merge runs, which unlinks files this worker has open.
+    for round in 0..24_u8 {
+        commit_run(&db, 3 + round, u64::from(round));
+        state.sync_all().expect("sync");
+        state.compact_runs().expect("compact");
+        if round % 5 == 0 {
+            assert_eq!(worker.ask("get 2"), "20", "round {round}");
+            assert_eq!(worker.ask("get 1"), "none", "round {round}: no old value");
+        }
+    }
+    for round in 0..24_u8 {
+        assert_eq!(
+            worker.ask(&format!("get {}", 3 + round)),
+            round.to_string(),
+            "written while the worker was idle"
+        );
+    }
+    let mut fresh = RunReader::spawn(root.path());
+    assert_eq!(fresh.ask("scan"), worker.ask("scan"));
+    fresh.finish();
+    worker.finish();
+}
+
+/// The packs can cover a write the runs do not hold yet. The worker must keep
+/// serving it from the log, and another pool's reclaim must cost one reload,
+/// not one per read.
+#[test]
+fn a_worker_process_keeps_writes_its_lagging_runs_lack() {
+    let root = TempRoot::new("run-lag");
+    let db = open_run_database(root.path());
+    let state = db.pool(ShardType::State);
+    commit_run(&db, 1, 10);
+    state.sync_all().expect("sync");
+    let mut worker = RunReader::spawn(root.path());
+    assert_eq!(worker.ask("get 1"), "10");
+
+    commit_other_pool(&db, 1);
+    commit_run(&db, 1, 11);
+    commit_run(&db, 2, 20);
+    // Checkpoints the packs without flushing the runs.
+    state.force_index_checkpoint().expect("checkpoint");
+    assert!(
+        state.durable_coverage() < state.pack_durable_coverage(),
+        "the runs must lag the packs"
+    );
+    db.pool(ShardType::EventDag).sync_all().expect("sync");
+
+    let before: u64 = worker.ask("reloads").parse().expect("a count");
+    assert_eq!(worker.ask("get 1"), "11");
+    assert_eq!(worker.ask("get 2"), "20");
+    assert_eq!(worker.ask("scan"), "1=11,2=20");
+    let after: u64 = worker.ask("reloads").parse().expect("a count");
+    assert_eq!(
+        after,
+        before + 1,
+        "the reclaim must force exactly one reload"
+    );
+    // A worker that starts in this state must see the same.
+    let mut fresh = RunReader::spawn(root.path());
+    assert_eq!(fresh.ask("scan"), "1=11,2=20");
+    fresh.finish();
+    worker.finish();
+}
+
+/// The same guarantees while the writer commits, flushes, merges and reclaims
+/// under the worker, including the window where packs are ahead of runs.
+#[test]
+fn a_worker_process_reads_while_the_writer_runs() {
+    let root = TempRoot::new("run-race");
+    let db = open_run_database(root.path());
+    let state = db.pool(ShardType::State);
+    commit_run(&db, 1, 0);
+    commit_run(&db, 2, 20);
+    state.sync_all().expect("sync");
+    let mut worker = RunReader::spawn(root.path());
+    worker.send("climb");
+    for value in 1..=CLIMB_TO {
+        commit_run(&db, 1, value);
+        if value % 3 == 0 {
+            commit_other_pool(&db, 1);
+        }
+        match value % 12 {
+            4 => state.force_index_checkpoint().expect("checkpoint"),
+            7 => db.pool(ShardType::EventDag).sync_all().expect("sync"),
+            11 => {
+                state.sync_all().expect("sync");
+                state.compact_runs().expect("compact");
+            }
+            _ => {}
+        }
+    }
+    let outcome = worker.reply();
+    println!("{outcome}");
+    assert!(outcome.starts_with("arrived"), "{outcome}");
+    worker.finish();
+}
+
+/// Merging runs unlinks files a worker has open. Its view must keep working
+/// until it has a reason to reload.
+#[test]
+fn a_worker_process_outlives_the_run_files_it_opened() {
+    let root = TempRoot::new("run-unlink");
+    let db = open_run_database(root.path());
+    let state = db.pool(ShardType::State);
+    for id in 1..=6 {
+        commit_run(&db, id, u64::from(id) * 10);
+        state.sync_all().expect("sync");
+    }
+    let run_files = || {
+        let runs = root.path().join(ShardType::State.as_str()).join("runs");
+        std::fs::read_dir(runs)
+            .expect("list the run stores")
+            .flat_map(|store| std::fs::read_dir(store.expect("a store").path()).expect("list runs"))
+            .map(|file| file.expect("a file").file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".run"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut worker = RunReader::spawn(root.path());
+    assert_eq!(worker.ask("get 1"), "10", "before the merge");
+    let (files, reloads) = (run_files(), worker.ask("reloads"));
+    state.compact_runs().expect("compact");
+    assert!(
+        files.is_disjoint(&run_files()),
+        "the merge must unlink every run the worker opened"
+    );
+    for id in 1..=6_u64 {
+        assert_eq!(worker.ask(&format!("get {id}")), (id * 10).to_string());
+    }
+    assert_eq!(worker.ask("reloads"), reloads, "it read its old view");
+    worker.finish();
+}
+
+/// A worker that does not name the run collection must not open the pool: it
+/// would read the collection as empty.
+#[test]
+fn a_worker_without_the_run_collection_is_refused() {
+    let root = TempRoot::new("run-unconfigured");
+    let db = open_run_database(root.path());
+    commit_run(&db, 1, 10);
+    db.pool(ShardType::State).sync_all().expect("sync");
+    let open = |run: Option<RunCollectionConfig>| {
+        let (pool_dir, wal) = (
+            root.path().join(ShardType::State.as_str()),
+            root.path().join("wal.bin"),
+        );
+        match run {
+            None => PackfileStorage::open_read_committed_shared(pool_dir, wal, ShardType::State),
+            Some(run) => PackfileStorage::open_read_committed_shared_with_run_collection(
+                pool_dir,
+                wal,
+                ShardType::State,
+                &RuntimeConfig::default(),
+                run,
+            ),
+        }
+    };
+    assert!(open(None).is_err());
+    assert!(open(Some(RunCollectionConfig {
+        value_len: 16,
+        ..RUN_CONFIG
+    }))
+    .is_err());
+    assert!(open(Some(RUN_CONFIG)).is_ok());
 }

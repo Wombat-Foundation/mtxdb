@@ -3,10 +3,12 @@
 //! reclaimed on its behalf.
 //!
 //! A pool's own durable coverage keeps meaning *pack* coverage. What the pool
-//! reports to the log is that value passed through [`RunBinding::clamp`], so
-//! reclaim passes only what both the packs and the runs hold.
+//! reports to the log is the smaller of that and [`RunBinding::covered_lsn`],
+//! so reclaim passes only what both the packs and the runs hold.
 //!
-//! The pool does not use this yet.
+//! A read-only worker binds the same files through
+//! [`RunBinding::open_read_only`] and pairs them with its log overlay; see
+//! `read_journal`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -203,6 +205,43 @@ impl RunBinding {
             degraded: AtomicBool::new(false),
             degraded_reason: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Open a read-only worker's view of a run store another process writes.
+    /// Never creates, repairs or removes a file.
+    ///
+    /// # Errors
+    /// Returns an error if the manifest or a run is missing, damaged, or does
+    /// not match `config`.
+    #[cfg(feature = "multi-reader")]
+    pub(crate) fn open_read_only(
+        pool_dir: &Path,
+        config: RunCollectionConfig,
+    ) -> Result<Self, StorageError> {
+        let dir = run_collection_dir(pool_dir, config.collection_id);
+        let store = RunStore::open_read_only(&dir, config.collection_id, config.value_len)
+            .map_err(store_error)?;
+        Ok(Self::from_store(config.collection_id, store))
+    }
+
+    /// Adopt the writer's newest manifest in a read-only view.
+    ///
+    /// The caller holds the read overlay's lock and rebuilds the overlay from
+    /// the log before releasing it, so no reader pairs these runs with an
+    /// overlay older than they are.
+    ///
+    /// # Errors
+    /// Returns a run or I/O error; the previous view stays in place.
+    pub(crate) fn reload(&self) -> Result<(), StorageError> {
+        let mut store = self.store.write();
+        store.reload().map_err(store_error)?;
+        self.covered.store(store.coverage_lsn(), Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether the writer has published a manifest this view has not adopted.
+    pub(crate) fn manifest_changed(&self) -> Result<bool, StorageError> {
+        self.store.read().manifest_changed().map_err(store_error)
     }
 
     pub(crate) fn is_degraded(&self) -> bool {

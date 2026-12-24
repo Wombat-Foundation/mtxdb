@@ -3,6 +3,7 @@
 //! These are the multi-shard read paths used by point lookups, collection
 //! iteration, and the shard-compaction preflight.
 
+use super::read_journal::ReadJournal;
 use super::runs::RunBinding;
 #[cfg(test)]
 use super::TestScannedRecord;
@@ -67,17 +68,22 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         binding: &RunBinding,
     ) -> Result<CollectionScan<'_>, StorageError> {
-        // Runs first. Only overlay entries newer than the runs' coverage may
+        // Only overlay entries newer than the runs' coverage may
         // override them: a reader's overlay starts at its pack checkpoint,
         // which can lag the runs, so older entries there already live in the
         // runs and may precede a newer run record for the same id.
         //
-        // Only writable handles bind runs today, and they have no read journal.
-        // Before a read-only handle binds them: `scan_overlay` refreshes that
-        // journal and may reload newer runs after the snapshot below, losing
-        // changes. Refresh first and hold its guard across both steps.
+        // A refresh can reload the runs, so it comes first and its guard is
+        // held until both have been read. On a writer the put mutex already
+        // keeps a group from reaching the runs in between.
+        let guard = self.refresh_read_journal()?;
+        if let Some(overlay) = guard.as_ref() {
+            overlay.check_runs_complete()?;
+        }
         let (durable, covered_lsn) = binding.live_entries()?;
-        let (puts, removes, deleted) = self.scan_overlay(collection_id, covered_lsn)?;
+        let (puts, removes, deleted) =
+            Self::overlay_entries(guard.as_ref(), collection_id, covered_lsn);
+        drop(guard);
         let mut work: Vec<ScanWork> = if deleted {
             Vec::new()
         } else {
@@ -385,7 +391,21 @@ impl PackfileStorage {
         above_lsn: u64,
     ) -> Result<ScanOverlay, StorageError> {
         let guard = self.refresh_read_journal()?;
-        Ok(match guard.as_ref() {
+        Ok(Self::overlay_entries(
+            guard.as_ref(),
+            collection_id,
+            above_lsn,
+        ))
+    }
+
+    /// One collection's entries above `above_lsn` in an already refreshed
+    /// overlay.
+    fn overlay_entries(
+        overlay: Option<&ReadJournal>,
+        collection_id: &[u8; 16],
+        above_lsn: u64,
+    ) -> ScanOverlay {
+        match overlay {
             Some(journal) => {
                 let deleted = journal
                     .delete_lsn
@@ -416,7 +436,7 @@ impl PackfileStorage {
                 (puts, removes, deleted)
             }
             None => (HashMap::new(), HashSet::new(), false),
-        })
+        }
     }
 
     /// Build the pinned scan while the caller's collection put mutex remains

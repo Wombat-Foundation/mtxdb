@@ -152,7 +152,19 @@ pub(super) struct ReadJournal {
     /// record from both places. It is deliberately not advanced by a live
     /// packfile rescan: only loading the corresponding checkpoint may advance
     /// the index/coverage pair.
+    ///
+    /// When the pool also reads a run store, this is the smaller of
+    /// [`Self::index_covered`] and [`Self::run_covered`]: an entry between the
+    /// two is missing from one of them, so the overlay must keep it.
     pub(super) covered: u64,
+    /// The LSN covered by the loaded pack index alone.
+    index_covered: u64,
+    /// The LSN covered by the loaded run view, for a worker that has one.
+    run_covered: Option<u64>,
+    /// The LSN through which the log dropped history the loaded runs do not
+    /// hold, so a missing run key proves nothing. Reads of the run collection
+    /// fail while this is set; the pool's other collections are unaffected.
+    runs_missing: Option<u64>,
     /// Cross-process `(epoch, visible_lsn)` signal beside the segment. `None`
     /// for a writer's transaction overlay, for a store that never enabled one,
     /// or when the signal file is absent; every refresh then pays the stat.
@@ -294,6 +306,9 @@ impl ReadJournal {
             pool,
             path,
             covered,
+            index_covered: covered,
+            run_covered: None,
+            runs_missing: None,
             publish_signal: None,
             last_epoch: None,
             last_revision: None,
@@ -324,6 +339,43 @@ impl ReadJournal {
         }
     }
 
+    /// Bind the overlay to the index and run view the caller just loaded.
+    fn bind_coverage(&mut self, index_covered: u64, run_covered: Option<u64>) {
+        self.index_covered = index_covered;
+        self.run_covered = run_covered;
+        self.covered = run_covered.map_or(index_covered, |run| run.min(index_covered));
+    }
+
+    /// The LSN the loaded runs would have to cover to hold every run write the
+    /// log dropped, or `None` when they already do.
+    ///
+    /// The segment header records what each pool lost to reclaim, and is read
+    /// with the groups that survived it. A log recreated after the old one was
+    /// lost starts above LSN 1 with no such record; then only runs level with
+    /// the pack index are known to be complete.
+    fn runs_missing_reclaimed(&self, scan: &crate::journal::Scan) -> Option<u64> {
+        let (pool, run_covered) = (self.pool?, self.run_covered?);
+        let recreated = scan.base_lsn > 1 && scan.reclaimed.iter().all(|mark| *mark == 0);
+        let needed = if recreated {
+            self.index_covered
+        } else {
+            scan.reclaimed[pool.index()]
+        };
+        (run_covered < needed).then_some(needed)
+    }
+
+    /// Fail a read of the run collection while its runs are known incomplete.
+    pub(super) fn check_runs_complete(&self) -> Result<(), StorageError> {
+        let Some(needed) = self.runs_missing else {
+            return Ok(());
+        };
+        Err(StorageError::WouldBlock(format!(
+            "the run store covers LSN {} but the log was reclaimed through {needed}; \
+             the writer must republish the runs before this collection can be read",
+            self.run_covered.unwrap_or(0)
+        )))
+    }
+
     /// Drop all applied state so the next refresh rebuilds from the segment.
     pub(super) fn reset_overlay(&mut self) {
         self.puts.clear();
@@ -343,6 +395,7 @@ impl ReadJournal {
         self.last_epoch = None;
         self.last_revision = None;
         self.accepted_base_lsn = None;
+        self.runs_missing = None;
     }
 
     /// Discard overlay state the durable index this reader loaded now covers.
@@ -679,11 +732,15 @@ impl ReadJournal {
             // must be gap-checked too — not only an explicit shrink. Without
             // this, a reload that rebinds `covered` below the segment base
             // would silently serve a hole.
+            if reset || full_scan {
+                self.runs_missing = None;
+            }
             if (reset || full_scan) && self.reset_has_coverage_gap(&scan) {
                 if !accept_reclaimed_prefix || !still_covered() {
                     return Ok(ReadRefresh::NeedsReload);
                 }
                 self.accepted_base_lsn = Some(scan.base_lsn);
+                self.runs_missing = self.runs_missing_reclaimed(&scan);
             }
             for group in &scan.groups {
                 for entry in &group.entries {
@@ -709,6 +766,13 @@ impl ReadJournal {
             self.observed_len = len;
             self.record_observed_tail(stamp, &scan.consumed_tail);
         }
+        // With no log at all, nothing supplies what runs behind the packs lack.
+        if len < u64::try_from(crate::journal::FILE_HEADER_LEN).unwrap_or(u64::MAX) {
+            self.runs_missing = self
+                .run_covered
+                .filter(|run_covered| *run_covered < self.index_covered)
+                .map(|_| self.index_covered);
+        }
         // The checkpoint can advance without the segment changing (reclaim is
         // best-effort), so prune overlay state it now covers.
         self.prune_covered(covered);
@@ -723,6 +787,10 @@ impl PackfileStorage {
         &self,
         overlay: &mut ReadJournal,
     ) -> Result<ReadRefresh, StorageError> {
+        // The writer republishes its runs without necessarily moving the log.
+        if self.stale_runs_republished(overlay) {
+            return Ok(ReadRefresh::NeedsReload);
+        }
         // Sample the writer's publish revision before scanning. If it equals
         // the pair recorded by the refresh that made this overlay current, no
         // group was published, no reclaim replaced the segment, and no writer
@@ -776,6 +844,17 @@ impl PackfileStorage {
             }
         }
         result
+    }
+
+    /// Whether an overlay with incomplete runs can now load newer ones. Costs
+    /// one directory listing, and only while the runs are incomplete.
+    fn stale_runs_republished(&self, overlay: &ReadJournal) -> bool {
+        overlay.runs_missing.is_some()
+            && self
+                .run_bindings
+                .read()
+                .values()
+                .any(|binding| binding.manifest_changed().unwrap_or(false))
     }
 
     /// Reload the durable index from the current on-disk checkpoint and rebind
@@ -832,6 +911,14 @@ impl PackfileStorage {
             self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        // The caller holds the overlay lock and rebuilds the overlay from the
+        // log next, which puts it at or past these runs.
+        for binding in self.run_bindings.read().values() {
+            if binding.reload().is_err() {
+                self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
         {
             let mut tables = self.index_tables.write();
             tables.collections = scan_out.collections;
@@ -926,7 +1013,8 @@ impl PackfileStorage {
                 self.note_refresh_sleep(delay_ms);
                 continue;
             }
-            overlay.covered = self.read_covered_lsn.load(Ordering::Acquire);
+            let index_covered = self.read_covered_lsn.load(Ordering::Acquire);
+            overlay.bind_coverage(index_covered, self.run_coverage_limit());
             overlay.reset_overlay();
             // The reload bound this overlay to the newest checkpoint it could
             // load. On a shared segment a base jump beyond that checkpoint is
@@ -935,22 +1023,23 @@ impl PackfileStorage {
             // pool's latest durable coverage. A per-pool segment holds only
             // this store's frames, so it stays fail-closed.
             let accept_reclaimed_prefix =
-                overlay.pool.is_some() && overlay.covered >= Self::read_journal_lsn(&self.base_dir);
+                overlay.pool.is_some() && index_covered >= Self::read_journal_lsn(&self.base_dir);
             // Rebuild immediately while still holding the guard: returning the
             // guard only once the overlay is applied keeps another reader from
             // observing the just-cleared state.
-            let covered = overlay.covered;
             // Count the full rescan this reload triggers; it is usually the
             // most expensive one, and it bypasses `refresh_worker_overlay`.
             let scanned_before = overlay.scanned_bytes;
             let result = overlay.refresh_checked(accept_reclaimed_prefix, || {
-                Self::read_journal_lsn(&self.base_dir) <= covered
+                Self::read_journal_lsn(&self.base_dir) <= index_covered
             });
             self.read_refresh_bytes.fetch_add(
                 overlay.scanned_bytes.saturating_sub(scanned_before),
                 Ordering::Relaxed,
             );
-            if result? == ReadRefresh::Applied {
+            // The writer may have published runs and reclaimed between the run
+            // reload above and the scan; those runs are on disk, so go again.
+            if result? == ReadRefresh::Applied && !self.stale_runs_republished(overlay) {
                 return Ok(guard);
             }
             drop(guard);
@@ -1143,6 +1232,7 @@ impl PackfileStorage {
         let publish_signal = PublishSignal::reader(&segment).ok().flatten().map(Arc::new);
         let mut overlay = ReadJournal::empty(segment, covered, pool);
         overlay.publish_signal = publish_signal;
+        overlay.bind_coverage(covered, self.run_coverage_limit());
         *self.read_journal.lock() = Some(overlay);
         if let Err(error) = self.refresh_read_journal() {
             *self.read_journal.lock() = None;
@@ -1225,6 +1315,11 @@ impl PackfileStorage {
             0
         };
 
+        let run_binding = self.run_binding(collection_id);
+        if let (Some(_), Some(overlay)) = (&run_binding, guard.as_ref()) {
+            overlay.check_runs_complete()?;
+        }
+
         // No overlay is installed (a writer with no transaction in flight):
         // the live index is the whole answer, so skip the per-id bookkeeping
         // below.
@@ -1239,9 +1334,7 @@ impl PackfileStorage {
         // may still hold pre-delete records, so falling back for missing keys
         // would resurrect them. Return the overlay's view (post-delete puts
         // only) until the delete is covered.
-        let above_lsn = self
-            .run_binding(collection_id)
-            .map_or(0, |binding| binding.covered_lsn());
+        let above_lsn = run_binding.map_or(0, |binding| binding.covered_lsn());
         let Some(unresolved) =
             Self::overlay_lookup(overlay, collection_id, ids, &mut results, above_lsn)
         else {
@@ -1325,9 +1418,13 @@ impl PackfileStorage {
             return self.get_many_with_refresh(collection_id, ids);
         };
         let mut results: Vec<Option<NodeData>> = vec![None; ids.len()];
-        let above_lsn = self
-            .run_binding(collection_id)
-            .map_or(0, |binding| binding.covered_lsn());
+        let above_lsn = match self.run_binding(collection_id) {
+            Some(binding) => {
+                overlay.check_runs_complete()?;
+                binding.covered_lsn()
+            }
+            None => 0,
+        };
         let Some(unresolved) =
             Self::overlay_lookup(overlay, collection_id, ids, &mut results, above_lsn)
         else {
@@ -1585,22 +1682,31 @@ impl PackfileStorage {
         data: &[Option<NodeData>],
     ) -> Result<Vec<u64>, StorageError> {
         let mut versions = vec![0u64; ids.len()];
+        // As in `overlay_lookup`: the runs own everything they cover, so an
+        // older overlay entry must not name the version of a newer run record.
+        let above_lsn = self
+            .run_binding(collection_id)
+            .map_or(0, |binding| binding.covered_lsn());
         if let Some(overlay) = overlay {
             if let Some(committed) = overlay.puts.get(collection_id) {
                 for (index, id) in ids.iter().enumerate() {
-                    if let Some((_, lsn)) = committed.get(id) {
+                    if let Some((_, lsn)) = committed.get(id).filter(|(_, lsn)| *lsn > above_lsn) {
                         versions[index] = *lsn;
                     }
                 }
             }
             if let Some(removed) = overlay.removes.get(collection_id) {
                 for (index, id) in ids.iter().enumerate() {
-                    if let Some(lsn) = removed.get(id) {
+                    if let Some(lsn) = removed.get(id).filter(|lsn| **lsn > above_lsn) {
                         versions[index] = *lsn;
                     }
                 }
             }
-            if let Some(delete_lsn) = overlay.delete_lsn.get(collection_id) {
+            if let Some(delete_lsn) = overlay
+                .delete_lsn
+                .get(collection_id)
+                .filter(|lsn| **lsn > above_lsn)
+            {
                 for (index, _) in ids.iter().enumerate() {
                     if data[index].is_none() && versions[index] == 0 {
                         versions[index] = *delete_lsn;

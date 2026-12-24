@@ -81,6 +81,16 @@ impl PackfileStorage {
         base_dir: PathBuf,
         config: &RuntimeConfig,
     ) -> Result<Self, std::io::Error> {
+        Self::open_read_only_omitting(base_dir, config, HashSet::new())
+    }
+
+    /// [`Self::open_read_only_with_config`] for a pool whose writer keeps
+    /// `omitted_index_collections` out of its index.
+    fn open_read_only_omitting(
+        base_dir: PathBuf,
+        config: &RuntimeConfig,
+        omitted_index_collections: HashSet<[u8; 16]>,
+    ) -> Result<Self, std::io::Error> {
         config.validate()?;
         let store = Self::open_with_options_locked(
             base_dir,
@@ -94,7 +104,7 @@ impl PackfileStorage {
             true,
             packfile::ChecksumPolicy::Full,
             true,
-            HashSet::new(),
+            omitted_index_collections,
         )?;
         store.set_stats_enabled(config.stats_enabled);
         store.set_point_random_mmap(config.point_random_mmap);
@@ -335,6 +345,36 @@ impl PackfileStorage {
         config: &RuntimeConfig,
     ) -> Result<Self, StorageError> {
         let store = Self::open_read_only_with_config(base_dir, config)?;
+        store.enable_read_journal_shared(wal_path, pool)?;
+        Ok(store)
+    }
+
+    /// Open a read-only worker on one pool of a shared WAL whose policy names a
+    /// run-backed collection ([`crate::PoolPolicy::run_collection`]).
+    ///
+    /// `run` must match the writer's policy. A worker that opens such a pool
+    /// without it is refused, because it would see the collection as empty.
+    ///
+    /// # Errors
+    /// As [`Self::open_read_committed_shared_with_config`], and if the run
+    /// store is missing, damaged, or does not match `run`.
+    #[cfg(feature = "multi-reader")]
+    pub fn open_read_committed_shared_with_run_collection(
+        base_dir: PathBuf,
+        wal_path: impl AsRef<Path>,
+        pool: crate::layout::ShardType,
+        config: &RuntimeConfig,
+        run: super::RunCollectionConfig,
+    ) -> Result<Self, StorageError> {
+        let store =
+            Self::open_read_only_omitting(base_dir, config, HashSet::from([run.collection_id]))?;
+        store.configure_run_collection(run);
+        // Attach before the overlay is built, so the overlay keeps every log
+        // entry these runs do not cover.
+        store.attach_run_binding(super::runs::RunBinding::open_read_only(
+            &store.base_dir,
+            run,
+        )?);
         store.enable_read_journal_shared(wal_path, pool)?;
         Ok(store)
     }

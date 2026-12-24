@@ -120,7 +120,8 @@ impl Journal {
         file.seek(SeekFrom::Start(0))?;
         let mut header = vec![0; FILE_HEADER_LEN];
         file.read_exact(&mut header)?;
-        let (base_sequence, base_lsn) = validate_file_header(&header)?;
+        let decoded = read_file_header(&header)?;
+        let (base_sequence, base_lsn) = (decoded.base_sequence, decoded.base_lsn);
         let scan_end = end.min(len);
         if start >= scan_end {
             return Ok(Scan {
@@ -131,6 +132,7 @@ impl Journal {
                 base_sequence,
                 consumed_tail: Vec::new(),
                 group_ends: Vec::new(),
+                reclaimed: decoded.reclaimed,
                 created: false,
             });
         }
@@ -138,7 +140,7 @@ impl Journal {
         let mut tail = Vec::new();
         file.take(scan_end.saturating_sub(start))
             .read_to_end(&mut tail)?;
-        scan_groups_from(
+        let mut scan = scan_groups_from(
             &tail,
             start,
             0,
@@ -146,7 +148,9 @@ impl Journal {
             base_lsn,
             base_sequence,
             || read_durable_len_from_header(&header, len),
-        )
+        )?;
+        scan.reclaimed = decoded.reclaimed;
+        Ok(scan)
     }
 
     /// Read up to `max_len` bytes of the segment ending at `end_offset` from an

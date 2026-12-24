@@ -1456,6 +1456,7 @@ fn reset_has_coverage_gap_is_a_pure_base_jump() {
         base_sequence: 1,
         consumed_tail: Vec::new(),
         group_ends: Vec::new(),
+        reclaimed: [0; crate::ShardType::ALL.len()],
         created: false,
     };
     let per_pool = |covered: u64| ReadJournal::empty(std::path::PathBuf::new(), covered, None);

@@ -81,7 +81,7 @@ const MARK_SLOT_OFFSETS: [usize; 2] = [MARK_SECTOR_LEN, 2 * MARK_SECTOR_LEN];
 const MARK_SLOT_LEN: usize = 20;
 /// Where journal groups begin: after the base header region and both mark
 /// regions. Everything that needs "the end of the header" uses this.
-const FILE_HEADER_LEN: usize = 3 * MARK_SECTOR_LEN;
+pub(crate) const FILE_HEADER_LEN: usize = 3 * MARK_SECTOR_LEN;
 
 // Group header field byte ranges (`GROUP_HEADER_LEN` is the sum of the fields).
 const GH_MAGIC: std::ops::Range<usize> = 0..4;
@@ -898,6 +898,10 @@ pub struct Scan {
     pub(crate) consumed_tail: Vec<u8>,
     /// Absolute offset just after each group in `groups`, in the same order.
     pub(crate) group_ends: Vec<u64>,
+    /// Per pool, the newest LSN a reclaim removed, from the same header bytes
+    /// as `base_lsn`. A reader compares it with what its own durable state
+    /// covers to tell whether the missing prefix held anything it lacks.
+    pub(crate) reclaimed: ReclaimedHistory,
     /// True when this scan saw no usable file header and created a fresh
     /// segment. A recreated log says nothing about what an older one reclaimed.
     pub created: bool,
@@ -930,6 +934,7 @@ impl Scan {
             base_sequence: 0,
             consumed_tail: Vec::new(),
             group_ends: Vec::new(),
+            reclaimed: [0; ShardType::ALL.len()],
             created: false,
         }
     }
