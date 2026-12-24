@@ -56,7 +56,7 @@ mtxdb packs extract --pack <PACK_ID> --collection <COLLECTION> --out <FILE>
 mtxdb scan <COLLECTION>
 mtxdb info [<SELECTOR>] [--stats] [--tombstones [--detail] [--keys]]
 mtxdb room timeline <ROOM_ID>
-mtxdb room flags <ROOM_ID>
+mtxdb flags [<ROOM_ID>] [--flag <FLAG> [--not]] [--count]
 mtxdb room members <ROOM_ID>
 mtxdb room check <ROOM_ID> [--auth] [--prevs] [--status <STATUS>]
 mtxdb room gaps <ROOM_ID> {ingest|waive|anchor}

@@ -1216,3 +1216,54 @@ fn state_side_records_are_all_accounted_for() {
     expect("flat", "flat record not understood");
     std::fs::remove_dir_all(&work_dir).unwrap();
 }
+
+/// A converted store has no flag index: its events' own records answer.
+#[test]
+fn flags_are_listed_for_every_room_of_a_converted_store() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let db = Database::open(source.clone()).unwrap();
+    for (room, id, metadata) in [
+        ("!a:x", "$1:x", r#"{"outlier":true,"soft_failed":true}"#),
+        ("!a:x", "$2:x", r#"{"outlier":true}"#),
+        ("!b:x", "$3:x", r#"{"outlier":true,"soft_failed":true}"#),
+    ] {
+        let body = format!(
+            r#"{{"type":"x","event_id":"{id}","room_id":"{room}","sender":"@a:x","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}}"#
+        );
+        put_old_event(&db, room, id, metadata, &body);
+    }
+    db.pool(ShardType::EventDag).sync().unwrap();
+    drop(db);
+    let none = root.join("none.txt");
+    std::fs::write(&none, "").unwrap();
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER, &none, &none).unwrap();
+
+    let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
+    let store = PackfileStorage::open_read_committed_shared(
+        layout.pool_path(ShardType::EventDag),
+        layout.shared_wal_path(),
+        ShardType::EventDag,
+    )
+    .unwrap();
+    let soft_failed: Vec<_> = crate::event_flags::read_statuses(&store, None)
+        .unwrap()
+        .into_iter()
+        .map(|room| {
+            assert_eq!(room.unreadable, 0);
+            let ids: Vec<_> = room
+                .events
+                .into_iter()
+                .filter(|(_, status)| status.soft_fail.is_some())
+                .map(|(id, _)| id)
+                .collect();
+            (room.room_id, ids)
+        })
+        .collect();
+    let expected = [("!a:x", "$1:x"), ("!b:x", "$3:x")]
+        .map(|(room, id)| (room.to_owned(), vec![id.to_owned()]));
+    assert_eq!(soft_failed, expected);
+    drop(store);
+}

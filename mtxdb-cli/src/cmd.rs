@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context};
 
+use crate::event_flags::{read_statuses, RoomStatuses};
 use mtxdb::auxiliary::AuxiliaryIndex;
 use mtxdb::csr_adjacency::{CsrAdjacency, EventRecord, AUTH, PREV};
 use mtxdb::export_schema::{RejectionCode, SoftFailCode};
@@ -503,7 +504,15 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
             count,
             limit,
             rebuild,
-        } => cmd_flags(cli, room, flag.as_deref(), *not, *count, *limit, *rebuild),
+        } => cmd_flags(
+            cli,
+            room.as_deref(),
+            flag.as_deref(),
+            *not,
+            *count,
+            *limit,
+            *rebuild,
+        ),
         Commands::Meta {
             target,
             json,
@@ -3867,15 +3876,19 @@ fn cmd_timeline_single(cli: &Cli, room: &str, limit: i64, reverse: bool) -> anyh
 /// while another live process holds it; there is no read-only flag path yet.
 fn cmd_flags(
     cli: &Cli,
-    room: &str,
+    room: Option<&str>,
     flag_name: Option<&str>,
     not: bool,
     count_only: bool,
     limit: usize,
     rebuild: bool,
 ) -> anyhow::Result<()> {
+    if let Some(room) = room.filter(|room| !room.starts_with('!')) {
+        bail!("flags takes a Matrix room ID (starting with `!`), got `{room}`");
+    }
+    let flag = flag_name.map(parse_flag).transpose()?;
     run_multi_dir(cli, |sub_cli| {
-        cmd_flags_single(sub_cli, room, flag_name, not, count_only, limit, rebuild)
+        cmd_flags_single(sub_cli, room, flag, not, count_only, limit, rebuild)
     })
 }
 
@@ -3901,87 +3914,201 @@ fn parse_flag(name: &str) -> anyhow::Result<mtxdb::room_flag::Flag> {
 
 fn cmd_flags_single(
     cli: &Cli,
-    room: &str,
-    flag_name: Option<&str>,
+    room: Option<&str>,
+    flag: Option<Flag>,
     not: bool,
     count_only: bool,
     limit: usize,
     rebuild: bool,
 ) -> anyhow::Result<()> {
-    if !room.starts_with('!') {
-        bail!("flags takes a Matrix room ID (starting with `!`), got `{room}`");
-    }
     let layout = open_layout(cli)?;
     let db = open_database(layout.root().to_path_buf())
         .with_context(|| format!("opening database at {}", layout.root().display()))?;
-    let index = mtxdb::room_flag::RoomFlagIndex::new(room.as_bytes());
-
-    if rebuild {
-        println!("Rebuilding flag index for room {room}...");
-        let start = std::time::Instant::now();
-        let count = index.rebuild(&db)?;
-        let elapsed = start.elapsed();
-        println!("Rebuilt flag index for room {room}: {count} events indexed in {elapsed:?}");
-        return Ok(());
+    let store = db.pool(ShardType::EventDag);
+    let rooms = read_statuses(store, room)?;
+    if rooms.is_empty() {
+        match room {
+            Some(room) => bail!("no events are stored for room {room}"),
+            None => bail!("no Matrix rooms found in the event pool"),
+        }
+    }
+    let mut indexed = Vec::new();
+    for room in &rooms {
+        let index = RoomFlagIndex::new(room.room_id.as_bytes());
+        if store
+            .get(index.collection(), &mtxdb::FLAG_META_ID)?
+            .is_some()
+        {
+            indexed.push((room.room_id.as_str(), index));
+        }
     }
 
-    if let Some(name) = flag_name {
-        let flag = parse_flag(name)?;
-        let query = if not {
-            mtxdb::room_flag::FlagQuery::not(flag)
-        } else {
-            mtxdb::room_flag::FlagQuery::has(flag)
-        };
-
-        let label = if not {
-            format!("not({})", flag.as_str())
-        } else {
-            flag.as_str().to_owned()
-        };
-
-        if count_only {
-            let start = std::time::Instant::now();
-            let count = index.count(&db, &query)?;
-            let elapsed = start.elapsed();
-            println!("{room} [{label}]: {count} events ({elapsed:?})");
-        } else {
-            let start = std::time::Instant::now();
-            let events = index.select_bounded(&db, &query, limit)?;
-            let elapsed = start.elapsed();
+    if rebuild {
+        for room in &rooms {
+            let start = Instant::now();
+            let count = RoomFlagIndex::new(room.room_id.as_bytes()).rebuild(&db)?;
             println!(
-                "{room} [{label}]: found {} events (limited to {limit}) in {elapsed:?}:",
-                events.len()
+                "Rebuilt flag index for room {}: {count} events indexed in {:?}",
+                room.room_id,
+                start.elapsed()
             );
-            for (idx, eid) in events.iter().enumerate() {
-                let id_str = String::from_utf8_lossy(eid);
-                println!("  {:>4}. {id_str}", idx.saturating_add(1));
-            }
         }
         return Ok(());
     }
 
-    // Default: Summary of all standard flags
-    println!("Flag summary for room {room}:");
-    println!("{:<14} {:>10} {:>14}", "Flag", "Count", "Query Time");
-    println!("{}", "-".repeat(42));
-
-    let flags = [
-        mtxdb::room_flag::Flag::Present,
-        mtxdb::room_flag::Flag::Timeline,
-        mtxdb::room_flag::Flag::Outlier,
-        mtxdb::room_flag::Flag::SoftFailed,
-        mtxdb::room_flag::Flag::Rejected,
-        mtxdb::room_flag::Flag::Redacted,
-    ];
-
-    for flag in flags {
-        let query = mtxdb::room_flag::FlagQuery::has(flag);
-        let start = std::time::Instant::now();
-        let count = index.count(&db, &query)?;
-        let elapsed = start.elapsed();
-        println!("{:<14} {:>10} {:>14?}", flag.as_str(), count, elapsed);
+    match flag {
+        Some(flag) if stored_flag(flag, &Verdict::default()).is_some() => {
+            print_stored_flag(&rooms, flag, not, count_only, limit);
+        }
+        Some(flag) => {
+            if indexed.is_empty() {
+                bail!(
+                    "events do not store `{}` themselves, and no flag index lists it",
+                    flag.as_str()
+                );
+            }
+            for (room, index) in &indexed {
+                print_indexed_flag(&db, room, index, flag, not, count_only, limit)?;
+            }
+        }
+        None => {
+            print_flag_summary(&rooms);
+            for (room, index) in &indexed {
+                for flag in [Flag::Timeline, Flag::Redacted] {
+                    print_indexed_flag(&db, room, index, flag, false, true, 0)?;
+                }
+            }
+        }
     }
 
+    let unreadable: Vec<String> = rooms
+        .iter()
+        .filter(|room| room.unreadable > 0)
+        .map(|room| format!("{} in {}", room.unreadable, room.room_id))
+        .collect();
+    if !unreadable.is_empty() {
+        bail!(
+            "some event records could not be read and are not counted: {}",
+            unreadable.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Whether an event with this status has `flag`, or `None` if events do not
+/// store that flag.
+fn stored_flag(flag: Flag, status: &Verdict) -> Option<bool> {
+    match flag {
+        Flag::Present => Some(true),
+        Flag::Outlier => Some(status.outlier),
+        Flag::Rejected => Some(status.rejection.is_some()),
+        Flag::SoftFailed => Some(status.soft_fail.is_some()),
+        Flag::Timeline | Flag::Redacted | Flag::Custom(_) => None,
+    }
+}
+
+fn flag_label(flag: Flag, not: bool) -> String {
+    if not {
+        format!("not({})", flag.as_str())
+    } else {
+        flag.as_str().to_owned()
+    }
+}
+
+fn print_stored_flag(
+    rooms: &[RoomStatuses],
+    flag: Flag,
+    not: bool,
+    count_only: bool,
+    limit: usize,
+) {
+    let label = flag_label(flag, not);
+    let (mut total, mut matching_rooms) = (0_usize, 0_usize);
+    for room in rooms {
+        let ids: Vec<&str> = room
+            .events
+            .iter()
+            .filter(|(_, status)| stored_flag(flag, status) == Some(!not))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(ids.len());
+        matching_rooms = matching_rooms.saturating_add(1);
+        println!("{} [{label}]: {} events", room.room_id, ids.len());
+        if count_only {
+            continue;
+        }
+        for id in ids.iter().take(limit) {
+            println!("  {id}");
+        }
+        if ids.len() > limit {
+            println!(
+                "  ... {} more (raise --limit)",
+                ids.len().saturating_sub(limit)
+            );
+        }
+    }
+    println!(
+        "Total [{label}]: {total} events in {matching_rooms} of {} rooms",
+        rooms.len()
+    );
+}
+
+fn print_flag_summary(rooms: &[RoomStatuses]) {
+    const FLAGS: [Flag; 4] = [
+        Flag::Present,
+        Flag::Outlier,
+        Flag::SoftFailed,
+        Flag::Rejected,
+    ];
+    let row = |[present, outlier, soft_failed, rejected]: [usize; 4], name: &str| {
+        println!("{present:>10} {outlier:>10} {soft_failed:>12} {rejected:>10}  {name}");
+    };
+    println!(
+        "{:>10} {:>10} {:>12} {:>10}  Room",
+        "Present", "Outlier", "Soft-failed", "Rejected"
+    );
+    let mut totals = [0_usize; 4];
+    for room in rooms {
+        let counts = FLAGS.map(|flag| {
+            room.events
+                .iter()
+                .filter(|(_, status)| stored_flag(flag, status) == Some(true))
+                .count()
+        });
+        for (total, count) in totals.iter_mut().zip(counts) {
+            *total = total.saturating_add(count);
+        }
+        row(counts, &room.room_id);
+    }
+    if rooms.len() > 1 {
+        row(totals, &format!("Total ({} rooms)", rooms.len()));
+    }
+}
+
+fn print_indexed_flag(
+    db: &Database,
+    room: &str,
+    index: &RoomFlagIndex,
+    flag: Flag,
+    not: bool,
+    count_only: bool,
+    limit: usize,
+) -> anyhow::Result<()> {
+    let query = if not {
+        FlagQuery::not(flag)
+    } else {
+        FlagQuery::has(flag)
+    };
+    let count = index.count(db, &query)?;
+    println!("{room} [{}]: {count} events", flag_label(flag, not));
+    if !count_only {
+        for id in index.select_bounded(db, &query, limit)? {
+            println!("  {}", String::from_utf8_lossy(&id));
+        }
+    }
     Ok(())
 }
 

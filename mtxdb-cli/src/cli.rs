@@ -2,6 +2,7 @@
 
 mod auth_check;
 mod cmd;
+mod event_flags;
 mod export_import;
 mod gap_manifest;
 mod interchange;
@@ -206,7 +207,7 @@ pub(crate) enum Commands {
         reverse: bool,
     },
     Flags {
-        room: String,
+        room: Option<String>,
         flag: Option<String>,
         not: bool,
         count: bool,
@@ -415,6 +416,7 @@ fn build_cli() -> Command {
         .subcommand(sub_put())
         .subcommand(sub_get())
         .subcommand(sub_init())
+        .subcommand(sub_flags())
         .subcommand(sub_room());
     scope_flags(cmd)
 }
@@ -609,11 +611,10 @@ fn sub_timeline() -> Command {
 
 fn sub_flags() -> Command {
     Command::new("flags")
-        .about("Query or count room events by disposition or property flags")
+        .about("List or count events by flag, in one room or in every room")
         .arg(
             Arg::new("room")
-                .help("The room id (e.g. !room:example.org)")
-                .required(true)
+                .help("The room id (e.g. !room:example.org); omit to query every room")
                 .value_parser(clap::builder::NonEmptyStringValueParser::new()),
         )
         .arg(
@@ -641,7 +642,7 @@ fn sub_flags() -> Command {
                 .long("limit")
                 .short('l')
                 .value_name("N")
-                .help("Maximum number of events to select")
+                .help("Maximum number of events to list in each room")
                 .default_value("50")
                 .value_parser(clap::value_parser!(usize)),
         )
@@ -1624,6 +1625,20 @@ fn expand_dir_args(
     out
 }
 
+/// Map `mtxdb flags` / `mtxdb room flags` to its flat `Commands` value.
+fn parse_flags_command(m: &clap::ArgMatches) -> Commands {
+    Commands::Flags {
+        room: m.get_one::<String>("room").cloned(),
+        flag: m.get_one::<String>("flag").cloned(),
+        not: m.get_flag("not"),
+        count: m.get_flag("count"),
+        limit: *m
+            .get_one::<usize>("limit")
+            .expect("clap supplies a default limit"),
+        rebuild: m.get_flag("rebuild"),
+    }
+}
+
 /// Map `mtxdb room <subcommand>` to its flat `Commands` value.
 fn parse_room_command(m: &clap::ArgMatches) -> Commands {
     let Some((name, sub)) = m.subcommand() else {
@@ -1637,16 +1652,7 @@ fn parse_room_command(m: &clap::ArgMatches) -> Commands {
                 .expect("clap supplies a default limit"),
             reverse: sub.get_flag("reverse"),
         },
-        "flags" => Commands::Flags {
-            room: sub.get_one::<String>("room").unwrap().clone(),
-            flag: sub.get_one::<String>("flag").cloned(),
-            not: sub.get_flag("not"),
-            count: sub.get_flag("count"),
-            limit: *sub
-                .get_one::<usize>("limit")
-                .expect("clap supplies a default limit"),
-            rebuild: sub.get_flag("rebuild"),
-        },
+        "flags" => parse_flags_command(sub),
         "members" => Commands::Members {
             room: sub.get_one::<String>("room").unwrap().clone(),
             json: sub.get_flag("json"),
@@ -1900,6 +1906,7 @@ fn parse_cli() -> Cli {
             yes: m.get_flag("yes"),
         },
         Some(("room", m)) => parse_room_command(m),
+        Some(("flags", m)) => parse_flags_command(m),
         Some(("remove", m)) => Commands::Remove {
             collection: m.get_one::<String>("collection").unwrap().clone(),
             ids: m.get_many::<String>("id").unwrap().cloned().collect(),

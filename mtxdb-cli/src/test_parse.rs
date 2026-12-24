@@ -91,6 +91,55 @@ fn test_dir_parsing() {
 }
 
 #[test]
+fn flags_room_is_optional_and_top_level_flags_exists() {
+    for argv in [
+        vec![
+            "mtxdb",
+            "room",
+            "flags",
+            "--flag",
+            "soft-failed",
+            "--limit",
+            "10000",
+        ],
+        vec![
+            "mtxdb",
+            "flags",
+            "--flag",
+            "soft-failed",
+            "--limit",
+            "10000",
+        ],
+    ] {
+        let matches = build_cli().try_get_matches_from(argv).unwrap();
+        let (sub, room) = if matches.subcommand_name() == Some("room") {
+            let room = matches.subcommand_matches("room").unwrap();
+            (room.subcommand_matches("flags").unwrap(), None)
+        } else {
+            (matches.subcommand_matches("flags").unwrap(), None::<&str>)
+        };
+        let _ = room;
+        assert!(sub.get_one::<String>("room").is_none());
+        assert_eq!(
+            sub.get_one::<String>("flag").map(String::as_str),
+            Some("soft-failed")
+        );
+    }
+    let matches = build_cli()
+        .try_get_matches_from(["mtxdb", "room", "flags", "!r:x", "--flag", "outlier"])
+        .unwrap();
+    let flags = matches
+        .subcommand_matches("room")
+        .unwrap()
+        .subcommand_matches("flags")
+        .unwrap();
+    assert_eq!(
+        flags.get_one::<String>("room").map(String::as_str),
+        Some("!r:x")
+    );
+}
+
+#[test]
 fn info_is_collection_scoped_and_tombstones_need_a_selector() {
     assert!(build_cli()
         .try_get_matches_from(["mtxdb", "info", "0x1f"])

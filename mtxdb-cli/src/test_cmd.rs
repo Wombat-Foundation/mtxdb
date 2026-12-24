@@ -9283,6 +9283,7 @@ fn a_room_import_populates_flag_index() {
 #[test]
 fn flags_cli_command_works() {
     use crate::interchange::parse_room;
+    use mtxdb::room_flag::{Flag, FlagQuery, RoomFlagIndex};
 
     let root = unique_temp_dir();
     let db = Database::open(root.clone()).unwrap();
@@ -9296,7 +9297,7 @@ fn flags_cli_command_works() {
         coalesce: false,
         read_plan: mtxdb::ReadPlanPolicy::disabled(),
         command: Commands::Flags {
-            room: FIXTURE_ROOM.to_owned(),
+            room: Some(FIXTURE_ROOM.to_owned()),
             flag: Some("timeline".to_owned()),
             not: false,
             count: true,
@@ -9305,10 +9306,19 @@ fn flags_cli_command_works() {
         },
     };
 
-    cmd_flags(&cli, FIXTURE_ROOM, Some("timeline"), false, true, 10, false).unwrap();
     cmd_flags(
         &cli,
-        FIXTURE_ROOM,
+        Some(FIXTURE_ROOM),
+        Some("timeline"),
+        false,
+        true,
+        10,
+        false,
+    )
+    .unwrap();
+    cmd_flags(
+        &cli,
+        Some(FIXTURE_ROOM),
         Some("timeline"),
         false,
         false,
@@ -9316,8 +9326,38 @@ fn flags_cli_command_works() {
         false,
     )
     .unwrap();
-    cmd_flags(&cli, FIXTURE_ROOM, None, false, false, 10, false).unwrap();
-    cmd_flags(&cli, FIXTURE_ROOM, None, false, false, 10, true).unwrap();
+    cmd_flags(&cli, Some(FIXTURE_ROOM), None, false, false, 10, false).unwrap();
+    cmd_flags(&cli, Some(FIXTURE_ROOM), None, false, false, 10, true).unwrap();
+    // Omitting the room queries every room found from the stored event bodies.
+    cmd_flags(&cli, None, Some("timeline"), false, true, 10, false).unwrap();
+    cmd_flags(&cli, None, Some("timeline"), false, false, 10, false).unwrap();
+    cmd_flags(&cli, None, None, false, false, 10, false).unwrap();
+    cmd_flags(&cli, None, None, false, false, 10, true).unwrap();
+
+    // The events answer as the index does, and only this room is found.
+    let db = Database::open(root).unwrap();
+    let rooms = crate::event_flags::read_statuses(db.pool(ShardType::EventDag), None).unwrap();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].room_id, FIXTURE_ROOM);
+    assert_eq!(rooms[0].unreadable, 0);
+    let index = RoomFlagIndex::new(FIXTURE_ROOM.as_bytes());
+    for flag in [
+        Flag::Present,
+        Flag::Outlier,
+        Flag::Rejected,
+        Flag::SoftFailed,
+    ] {
+        let mut stored: Vec<_> = rooms[0]
+            .events
+            .iter()
+            .filter(|(_, status)| super::stored_flag(flag, status) == Some(true))
+            .map(|(id, _)| id.clone().into_bytes())
+            .collect();
+        let mut listed = index.select(&db, &FlagQuery::has(flag)).unwrap();
+        stored.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(stored, listed, "{}", flag.as_str());
+    }
 }
 
 #[test]
