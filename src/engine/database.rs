@@ -87,7 +87,9 @@ impl Default for PoolPolicy {
 }
 
 const POOL_COUNT: usize = ShardType::ALL.len();
-type VersionedStagedRecords = (Vec<Option<crate::storage::NodeData>>, Vec<u64>, Vec<bool>);
+/// Values, their versions, and whether each came from the reading transaction's
+/// own staged writes, in request order.
+pub type VersionedStagedRecords = (Vec<Option<crate::storage::NodeData>>, Vec<u64>, Vec<bool>);
 
 /// Policies for every named pool in a database.
 ///
@@ -742,7 +744,14 @@ impl DatabaseTransaction<'_> {
 
     /// As [`Self::get_with_record_versions`], also reporting which values came
     /// from this transaction's staged mutations rather than the live store.
-    pub(crate) fn get_with_record_versions_and_staged(
+    ///
+    /// A staged value has no version to pass to
+    /// [`Self::expect_record_version`]: its token is `0`, which would never
+    /// match a record that is already published.
+    ///
+    /// # Errors
+    /// Returns an error if the live pool cannot be read.
+    pub fn get_with_record_versions_and_staged(
         &self,
         pool: ShardType,
         collection_id: &[u8; 16],
