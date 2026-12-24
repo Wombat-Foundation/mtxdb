@@ -364,6 +364,26 @@ impl ReadJournal {
         (run_covered < needed).then_some(needed)
     }
 
+    /// Whether a full scan whose base did not jump hides writes the runs lack.
+    ///
+    /// With no coverage gap, the log still holds every group from its base
+    /// onward. If the runs stop before the pack index, the log must at least
+    /// reach the index: its last group LSN, or `base_lsn - 1` when it has no
+    /// groups yet. This catches a fresh or header-only segment at base 1 or at
+    /// `run_covered + 1`, which moves no base past `covered + 1` and so never
+    /// enters [`Self::runs_missing_reclaimed`].
+    fn runs_missing_without_gap(&self, scan: &crate::journal::Scan) -> Option<u64> {
+        let run_covered = self.run_covered?;
+        if run_covered >= self.index_covered {
+            return None;
+        }
+        let log_covered = scan
+            .groups
+            .last()
+            .map_or(scan.base_lsn.saturating_sub(1), |group| group.last_lsn);
+        (log_covered < self.index_covered).then_some(self.index_covered)
+    }
+
     /// Fail a read of the run collection while its runs are known incomplete.
     pub(super) fn check_runs_complete(&self) -> Result<(), StorageError> {
         let Some(needed) = self.runs_missing else {
@@ -735,12 +755,15 @@ impl ReadJournal {
             if reset || full_scan {
                 self.runs_missing = None;
             }
-            if (reset || full_scan) && self.reset_has_coverage_gap(&scan) {
+            let coverage_gap = (reset || full_scan) && self.reset_has_coverage_gap(&scan);
+            if coverage_gap {
                 if !accept_reclaimed_prefix || !still_covered() {
                     return Ok(ReadRefresh::NeedsReload);
                 }
                 self.accepted_base_lsn = Some(scan.base_lsn);
                 self.runs_missing = self.runs_missing_reclaimed(&scan);
+            } else if reset || full_scan {
+                self.runs_missing = self.runs_missing_without_gap(&scan);
             }
             for group in &scan.groups {
                 for entry in &group.entries {
@@ -847,14 +870,23 @@ impl PackfileStorage {
     }
 
     /// Whether an overlay with incomplete runs can now load newer ones. Costs
-    /// one directory listing, and only while the runs are incomplete.
+    /// one manifest check per binding, and only while the runs are incomplete.
+    ///
+    /// A missing or damaged manifest is not "unchanged": it forces a reload
+    /// attempt, whose failure stays retryable (`WouldBlock`) while the writer
+    /// is rebuilding the directory. Returning `false` here would leave the
+    /// worker pinned to its old runs forever.
     fn stale_runs_republished(&self, overlay: &ReadJournal) -> bool {
-        overlay.runs_missing.is_some()
-            && self
-                .run_bindings
-                .read()
-                .values()
-                .any(|binding| binding.manifest_changed().unwrap_or(false))
+        if overlay.runs_missing.is_none() {
+            return false;
+        }
+        for binding in self.run_bindings.read().values() {
+            match binding.manifest_changed() {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return true,
+            }
+        }
+        false
     }
 
     /// Reload the durable index from the current on-disk checkpoint and rebind

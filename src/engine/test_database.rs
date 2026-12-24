@@ -7410,17 +7410,36 @@ fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
             .get_read_committed(collection, &[node(id)])
             .map(|got| got[0].as_ref().map(|record| record.bytes.to_vec()))
     };
+    // While the unreclaimed log still holds the group above the lagging runs,
+    // a worker reads it from the overlay.
+    let live_worker = open_worker();
+    assert_eq!(
+        read(&live_worker, &collection, 2).unwrap().unwrap(),
+        b"22222222"
+    );
+    assert_eq!(read(&live_worker, &packed, 3).unwrap().unwrap(), b"packed");
+
     std::fs::remove_file(&wal).unwrap();
     let worker = open_worker();
-    assert!(matches!(
-        read(&worker, &collection, 2),
-        Err(StorageError::WouldBlock(_))
-    ));
+    let got = read(&worker, &collection, 2);
+    assert!(
+        matches!(got, Err(StorageError::WouldBlock(_))),
+        "unexpected read: {got:?}"
+    );
     assert_eq!(read(&worker, &packed, 3).unwrap().unwrap(), b"packed");
 
+    let restart_log = |base: u64| {
+        let _ = std::fs::remove_file(&wal);
+        drop(crate::journal::Journal::open_shared_with_base(&wal, base).unwrap());
+        // A real writer restart installs a fresh publish epoch. Without it an
+        // already-running worker keeps its mapped fast-path pair and skips the
+        // stat, so it would never see an externally replaced segment.
+        drop(crate::packfile::publish_signal::PublishSignal::writer(&wal).unwrap());
+    };
+
     // A new log starts above the lost one and records nothing about it.
-    drop(crate::journal::Journal::open_shared_with_base(&wal, packs + 1).unwrap());
-    for worker in [&worker, &open_worker()] {
+    restart_log(packs + 1);
+    for worker in [&live_worker, &worker, &open_worker()] {
         assert!(matches!(
             read(worker, &collection, 2),
             Err(StorageError::WouldBlock(_))
@@ -7428,9 +7447,81 @@ fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
         assert_eq!(read(worker, &packed, 3).unwrap().unwrap(), b"packed");
     }
 
+    // A header-only log at `covered + 1` and at base 1 moves no base past
+    // `covered + 1`, so it must still be recognised as not covering the packs.
+    for base in [covered + 1, 1] {
+        restart_log(base);
+        for worker in [&live_worker, &worker, &open_worker()] {
+            assert!(matches!(
+                read(worker, &collection, 2),
+                Err(StorageError::WouldBlock(_))
+            ));
+            assert_eq!(read(worker, &packed, 3).unwrap().unwrap(), b"packed");
+        }
+    }
+
+    restart_log(packs + 1);
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
     assert_eq!(read(&worker, &collection, 1).unwrap().unwrap(), b"11111111");
     assert_eq!(read(&worker, &collection, 2).unwrap().unwrap(), b"22222222");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A rebuilt run directory restarts at manifest generation 1. A worker holding
+/// the old generation-1 manifest must notice the different manifest and reload.
+#[cfg(feature = "multi-reader")]
+#[test]
+fn a_worker_recovers_when_a_rebuilt_run_dir_restarts_at_generation_one() {
+    use crate::storage::StorageError;
+
+    let root = test_root("worker_rebuilt_gen1");
+    let collection = [0xDA; 16];
+    let policies = run_collection_policies(collection);
+    let config = crate::packfile::storage::RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let pool_dir = db.layout().pool_path(ShardType::State);
+    let wal = db.layout().shared_wal_path();
+    let open_worker = || {
+        PackfileStorage::open_read_committed_shared_with_run_collection(
+            pool_dir.clone(),
+            &wal,
+            ShardType::State,
+            &RuntimeConfig::default(),
+            config,
+        )
+        .unwrap()
+    };
+    // The fresh store is at generation 1. Open the worker before any run flush.
+    let worker = open_worker();
+    let pool = db.pool(ShardType::State);
+    pool.run_binding(&collection)
+        .unwrap()
+        .mark_degraded(&StorageError::Internal("injected failure".into()));
+    commit_run_puts(&db, collection, &[(1, b"11111111")]);
+    pool.sync_all().unwrap();
+    drop(db);
+
+    let read = |worker: &PackfileStorage| {
+        worker
+            .get_read_committed(&collection, &[node(1)])
+            .map(|got| got[0].as_ref().map(|record| record.bytes.to_vec()))
+    };
+    // Reclaim with the degraded runs has outlived them: the worker's
+    // generation-1 manifest is incomplete.
+    assert!(matches!(read(&worker), Err(StorageError::WouldBlock(_))));
+
+    // While the writer has no manifest at all, the worker stays retryable.
+    std::fs::remove_dir_all(run_dir_for(&root, collection)).unwrap();
+    assert!(matches!(read(&worker), Err(StorageError::WouldBlock(_))));
+
+    // The writer rebuilds it at generation 1; the worker must notice that the
+    // manifest with the same generation now has different contents.
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    assert_eq!(read(&worker).unwrap().unwrap(), b"11111111");
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }

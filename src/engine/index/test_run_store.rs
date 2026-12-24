@@ -1441,6 +1441,45 @@ fn open_read_only_rejects_a_different_collection_or_width() {
 }
 
 #[test]
+fn manifest_changed_compares_contents_when_a_generation_is_reused() {
+    let dir = TempDir::new();
+    // The fresh store has manifest generation 1 with no runs.
+    drop(create(&dir));
+    let view = RunStore::open_read_only(&dir.store(), COLLECTION, 8).expect("read-only open");
+    assert_eq!(view.manifest.generation, 1);
+    assert!(!view.manifest_changed().expect("unchanged"));
+
+    // Replace the directory with a different generation-1 manifest.
+    for name in dir.files() {
+        fs::remove_file(dir.store().join(name)).expect("remove old file");
+    }
+    let proof = PackDerivedProof {
+        collection_id: COLLECTION,
+        converted_through_lsn: 5,
+    };
+    RunStore::replace_with_stream(
+        &dir.store(),
+        COLLECTION,
+        8,
+        5,
+        RunSource::pack_derived(proof),
+        1,
+        |run| {
+            run.push(&RunEntry {
+                id: id(1),
+                record: put_record(2, 20),
+            })
+            .map_err(RunStoreError::from)
+        },
+    )
+    .expect("replace with generation-1 store");
+    assert!(
+        view.manifest_changed().expect("manifest check"),
+        "same generation, different manifest must count as changed"
+    );
+}
+
+#[test]
 fn reload_adopts_a_new_manifest_and_reuses_unchanged_runs() {
     let dir = TempDir::new();
     let mut store = create(&dir);

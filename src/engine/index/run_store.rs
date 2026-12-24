@@ -929,15 +929,22 @@ impl RunStore {
         Ok(Self::assemble(dir, manifest, runs, true))
     }
 
-    /// Whether the directory's newest manifest is not the one this view holds.
-    /// Reads only the directory listing.
+    /// Whether the directory's newest manifest differs from the one this view
+    /// holds. Compares the manifest itself when the generation matches: a
+    /// rebuilt directory numbers its runs and manifests from 1 again, so a
+    /// reused generation can name a different manifest.
     ///
     /// # Errors
-    /// Returns [`RunStoreError::NoManifest`] or an I/O error.
+    /// Returns [`RunStoreError::NoManifest`], a decode/I/O error, or a
+    /// comparison failure.
     pub(crate) fn manifest_changed(&self) -> Result<bool, RunStoreError> {
-        let generation =
-            newest_manifest(&file_names(&self.dir)?).ok_or(RunStoreError::NoManifest)?;
-        Ok(generation != self.manifest.generation)
+        let names = file_names(&self.dir)?;
+        let generation = newest_manifest(&names).ok_or(RunStoreError::NoManifest)?;
+        if generation != self.manifest.generation {
+            return Ok(true);
+        }
+        let current = Manifest::decode(&fs::read(manifest_path(&self.dir, generation))?)?;
+        Ok(current != self.manifest)
     }
 
     /// Adopt the directory's newest manifest, reusing every run whose file is

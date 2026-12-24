@@ -5086,6 +5086,13 @@ impl PackfileStorage {
     /// skipping the refresh path's miss scan/allocation and lock rather than
     /// the underlying index lookups.
     ///
+    /// For a run-backed collection this returns the loaded runs directly and
+    /// does not consult the read-journal overlay or `runs_missing`. Workers
+    /// that read such a collection must use the read-committed paths
+    /// (`get_read_committed`, `scan_collection`, `read_snapshot`), which check
+    /// run completeness and refresh the binding; a direct call can return
+    /// false misses after WAL reclaim.
+    ///
     /// # Errors
     /// Returns [`StorageError`] if reading the collection or refreshing its
     /// on-disk index fails.
