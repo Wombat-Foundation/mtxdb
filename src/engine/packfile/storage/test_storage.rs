@@ -11596,6 +11596,56 @@ fn scan_collection_skips_superseded_versions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The one-pass scan must return what scanning each collection returns.
+#[test]
+fn scan_collections_equals_separate_scans() {
+    let dir = test_dir("scan_collections_batch");
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    let ids: Vec<[u8; 16]> = (1..=5u8).map(|byte| [byte; 16]).collect();
+    let put = |collection: &[u8; 16], node: u8, value: &[u8]| {
+        let data = NodeData::new(bytes::Bytes::copy_from_slice(value));
+        store.put(collection, &distinct_id(node), &data).unwrap();
+    };
+    for collection in &ids[..4] {
+        for node in 0..20u8 {
+            put(collection, node, &[collection[0], node]);
+        }
+    }
+    store.sync().unwrap();
+    // Rewritten, emptied, and dropped records, and a collection left empty.
+    put(&ids[0], 3, b"new");
+    put(&ids[1], 4, b"");
+    store.delete_collection(&ids[2]).unwrap();
+    store.sync().unwrap();
+    put(&ids[3], 21, b"unsynced");
+
+    let collect = |scan: CollectionScan<'_>| -> std::collections::BTreeMap<NodeId, Vec<u8>> {
+        scan.map(|entry| {
+            let (id, data) = entry.unwrap();
+            (id, data.bytes.to_vec())
+        })
+        .collect()
+    };
+    let mut asked = ids.clone();
+    asked.reverse();
+    asked.push(ids[0]);
+    let batch: Vec<_> = store
+        .scan_collections(&asked)
+        .unwrap()
+        .into_iter()
+        .map(|(id, scan)| (id, collect(scan)))
+        .collect();
+    let separate: Vec<_> = ids
+        .iter()
+        .map(|id| (*id, collect(store.scan_collection(id).unwrap())))
+        .collect();
+    assert_eq!(batch, separate);
+    assert_eq!(batch[0].1[&distinct_id(3)], b"new");
+    assert!(batch[2].1.is_empty() && batch[4].1.is_empty());
+    assert_eq!(batch[3].1.len(), 21);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn scan_collection_isolates_the_requested_collection() {
     let dir = test_dir("scan_collection_isolated");

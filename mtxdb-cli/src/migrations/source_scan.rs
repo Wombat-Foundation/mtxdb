@@ -17,11 +17,14 @@ use mtxdb::layout::{DatabaseLayout, ShardType};
 use mtxdb::packfile::storage::PackfileStorage;
 use mtxdb::NodeId;
 
+use super::steps::Steps;
+
 type CollectionMap = BTreeMap<[u8; 16], BTreeMap<NodeId, Vec<u8>>>;
 
 /// Every live record of one pool, including committed WAL frames not yet in a
 /// checkpoint.
 pub(crate) fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
+    let mut steps = Steps::start();
     let layout = DatabaseLayout::open_read_only(root.to_path_buf())
         .with_context(|| format!("opening source root {}", root.display()))?;
     let pool_path = layout.pool_path(pool);
@@ -39,17 +42,29 @@ pub(crate) fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<Collecti
         None => PackfileStorage::open_read_only(pool_path.clone())
             .with_context(|| format!("opening {pool:?} pool of {} read-only", root.display()))?,
     };
+    steps.done(&format!(
+        "{pool:?} pool: open, rebuilding its index if needed"
+    ));
     let covered = checkpoint_covered_lsn(&pool_path);
     let mut collections: CollectionMap = BTreeMap::new();
     let mut ids = store.collection_ids();
     ids.extend(runs.map(|runs| runs.collection_id));
-    for collection in ids {
+    // One walk over the packs for all collections: a walk each is far too slow.
+    let scans = store.scan_collections(&ids)?;
+    steps.done(&format!(
+        "{pool:?} pool: find the records of {} collections",
+        scans.len()
+    ));
+    let (mut count, mut size) = (0_usize, 0_usize);
+    for (collection, scan) in scans {
         let mut records = BTreeMap::new();
-        for entry in store.scan_collection(&collection)? {
+        for entry in scan {
             let (node, data) = entry?;
             if node == mtxdb::COLLECTION_METADATA_RECORD_ID || data.bytes.is_empty() {
                 continue;
             }
+            count = count.saturating_add(1);
+            size = size.saturating_add(data.bytes.len());
             records.insert(node, data.bytes.to_vec());
         }
         if !records.is_empty() {
@@ -57,6 +72,10 @@ pub(crate) fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<Collecti
         }
     }
     drop(store);
+    steps.done(&format!(
+        "{pool:?} pool: read {count} records, {} MB",
+        size / 1_000_000
+    ));
 
     let scan = Journal::scan_read_only(layout.shared_wal_path())
         .with_context(|| format!("scanning shared WAL of {}", root.display()))?;
@@ -94,6 +113,7 @@ pub(crate) fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<Collecti
         }
     }
     collections.retain(|_, records| !records.is_empty());
+    steps.done(&format!("{pool:?} pool: apply the write-ahead log"));
     Ok(collections)
 }
 

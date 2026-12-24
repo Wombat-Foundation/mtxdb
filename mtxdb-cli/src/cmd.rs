@@ -720,7 +720,15 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
             check,
         } => {
             if *check {
-                crate::migrations::blake3_format::cmd_check(from, server_name)
+                if to.is_some() {
+                    anyhow::bail!(
+                        "--check saves nothing, so it cannot take --to; drop --check to convert"
+                    );
+                }
+                let namespace = namespace.as_deref().unwrap_or(server_name);
+                let events = crate::migrations::blake3_format::cmd_check(from, server_name);
+                let state = crate::migrations::state_check::cmd_check(from, namespace);
+                events.and(state)
             } else {
                 let to = to.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("migrate-format needs --to <dir> unless --check is passed")

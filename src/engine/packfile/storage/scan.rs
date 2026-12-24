@@ -3,6 +3,8 @@
 //! These are the multi-shard read paths used by point lookups, collection
 //! iteration, and the shard-compaction preflight.
 
+use std::collections::BTreeSet;
+
 use super::read_journal::ReadJournal;
 use super::runs::RunBinding;
 #[cfg(test)]
@@ -59,6 +61,119 @@ impl PackfileStorage {
             return self.scan_run_locked(collection_id, &binding);
         }
         self.scan_collection_locked(collection_id, &mut put_guard)
+    }
+
+    /// Scan several collections, walking each packfile's frames once.
+    ///
+    /// [`Self::scan_collection`] walks every frame of the pool, so calling it for
+    /// each of a pool's collections repeats that walk once per collection. The
+    /// scans are returned sorted by collection id, one per distinct id, and see
+    /// one common pack boundary.
+    ///
+    /// # Errors
+    /// As [`Self::scan_collection`].
+    pub fn scan_collections(
+        &self,
+        collection_ids: &[[u8; 16]],
+    ) -> Result<Vec<([u8; 16], CollectionScan<'_>)>, StorageError> {
+        let ids: BTreeSet<[u8; 16]> = collection_ids.iter().copied().collect();
+        // Run-backed, unindexed and deleted collections do not read frames
+        // through an index, so they take the single-collection path.
+        let mut separate = Vec::new();
+        let mut captured = Vec::new();
+        // Lock in sorted order, as every multi-collection operation does.
+        let put_locks: Vec<_> = ids.iter().map(|id| (*id, self.put_mutex(id))).collect();
+        let mut put_guards = Vec::with_capacity(put_locks.len());
+        for (id, lock) in &put_locks {
+            let guard = lock.lock();
+            if self.run_binding(id).is_some() {
+                separate.push(*id);
+                continue;
+            }
+            let overlay = self.scan_overlay(id, 0)?;
+            match self.captured_generation(id) {
+                Some(generation) if !overlay.2 => {
+                    captured.push((*id, generation, overlay));
+                    put_guards.push(guard);
+                }
+                _ => separate.push(*id),
+            }
+        }
+        let shards = self.shards.all_shards();
+        let scanners = if captured.is_empty() {
+            Vec::new()
+        } else {
+            Self::open_collection_scan_shards(&shards)?
+        };
+        drop(put_guards);
+
+        let mut keys: HashMap<[u8; 16], (Vec<NodeId>, HashSet<NodeId>)> = captured
+            .iter()
+            .map(|(id, _, _)| (*id, <(Vec<NodeId>, HashSet<NodeId>)>::default()))
+            .collect();
+        for (end, scanner) in scanners {
+            for entry in scanner {
+                let (collection, node, offset) = entry?;
+                if offset >= end {
+                    break;
+                }
+                if let Some((order, seen)) = keys.get_mut(&collection) {
+                    if seen.insert(node) {
+                        order.push(node);
+                    }
+                }
+            }
+        }
+
+        let mut scans = Vec::with_capacity(ids.len());
+        for (id, generation, (puts, removes, _)) in captured {
+            let (order, _) = keys.remove(&id).unwrap_or_default();
+            let mut pinned = HashMap::new();
+            let mut work = Vec::new();
+            Self::append_collection_locator_work(
+                order,
+                &generation,
+                &puts,
+                &removes,
+                &shards,
+                &mut pinned,
+                &mut work,
+            );
+            work.extend(
+                puts.into_iter()
+                    .map(|(node, data)| ScanWork::Data(node, data)),
+            );
+            scans.push((
+                id,
+                CollectionScan {
+                    store: self,
+                    pinned,
+                    pending: work.into_iter(),
+                },
+            ));
+        }
+        for id in separate {
+            scans.push((id, self.scan_collection(&id)?));
+        }
+        scans.sort_unstable_by_key(|(id, _)| *id);
+        Ok(scans)
+    }
+
+    /// The collection's index as it is now. A non-mmap index is updated in place
+    /// by puts, so it is copied; the caller holds the collection's put mutex.
+    fn captured_generation(&self, collection_id: &[u8; 16]) -> Option<Arc<CollectionGeneration>> {
+        self.generation(collection_id).map(|guard| {
+            let generation = Arc::clone(&*guard);
+            if generation.index.is_mmap_backed() {
+                generation
+            } else {
+                Arc::new(CollectionGeneration {
+                    index: generation.index.clone(),
+                    cache: Arc::clone(&generation.cache),
+                    generation: generation.generation,
+                })
+            }
+        })
     }
 
     /// Scan a run-backed collection. It has no pack frames, so the runs and
@@ -494,21 +609,10 @@ impl PackfileStorage {
         overlay_deletes: bool,
         put_guard: &mut Option<MutexGuard<'_, ()>>,
     ) -> Result<CollectionScan<'_>, StorageError> {
-        // ArcSwap keeps the generation itself stable, but a non-mmap index is
-        // updated in place by puts. Copy that index while the put lock is held
-        // so locator resolution after the unlock still uses this boundary.
-        let generation = self.generation(collection_id).map(|guard| {
-            let generation = Arc::clone(&*guard);
-            if generation.index.is_mmap_backed() {
-                generation
-            } else {
-                Arc::new(CollectionGeneration {
-                    index: generation.index.clone(),
-                    cache: Arc::clone(&generation.cache),
-                    generation: generation.generation,
-                })
-            }
-        });
+        // ArcSwap keeps the generation itself stable, but its index may not be.
+        // Capture it while the put lock is held so locator resolution after the
+        // unlock still uses this boundary.
+        let generation = self.captured_generation(collection_id);
         let shards = self.shards.all_shards();
 
         // A delete visible only in the overlay means the reader's durable

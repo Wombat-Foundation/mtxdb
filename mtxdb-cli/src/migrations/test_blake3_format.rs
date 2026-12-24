@@ -419,11 +419,8 @@ fn migrate_converts_state_roots_auth_and_room_index() {
         )],
     )
     .unwrap();
-    let stat = mtxdb::derive_member_collection_id_from_group(
-        mtxdb::MEMBER_NAMESPACE_STAT,
-        mtxdb::derive_group_full_id(state_room.as_bytes()),
-    )
-    .unwrap();
+    // As production's `room_id_from_prefix` derives it.
+    let stat = blake3_node(&[b"mtxdb/member/v1", b"STAT", &prefix]);
     let state_pool = db.pool(ShardType::State);
     let root_node = old_state_root_node(SERVER, &built.state_group_id);
     state_pool
@@ -479,14 +476,6 @@ fn migrate_converts_state_roots_auth_and_room_index() {
         .put(&auth, &child, &NodeData::from_slice(&[1, 0, 0, 0, 0]))
         .unwrap();
 
-    let prev = mtxdb::derive_member_collection_id_from_group(
-        mtxdb::MEMBER_NAMESPACE_PREV,
-        mtxdb::derive_group_full_id(state_room.as_bytes()),
-    )
-    .unwrap();
-    state_pool
-        .put(&prev, &[9; 16], &NodeData::from_slice(b"legacy-prev"))
-        .unwrap();
     state_pool.sync().unwrap();
     drop(db);
 
@@ -506,6 +495,12 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     let outliers = root.join("outliers.txt");
     std::fs::write(&outliers, "").unwrap();
     let dest = root.join("dest");
+    let report = crate::migrations::state_check::check_state_side(&source, SERVER).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.counts["state roots"], 1);
+    assert_eq!(report.counts["state root counts"], 1);
+    assert_eq!(report.counts["state group pointers"], 1);
+    assert_eq!(report.counts["state tree nodes"], built.nodes.len());
     migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
@@ -569,7 +564,7 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     assert!(state
         .collection_ids()
         .iter()
-        .all(|collection| *collection != prev && *collection != auth));
+        .all(|collection| *collection != auth));
 
     let index_bytes = std::fs::read(
         dest.join("room_index")
@@ -749,12 +744,7 @@ fn rejected_events_convert_and_old_auth_is_checked() {
         (root, dest, result)
     };
 
-    // `$gone:x` has no body, so its edges cannot be checked and are dropped.
-    let (root, dest, result) = run(&[
-        ("$create:x", &[]),
-        ("$bad:x", &["$create:x"]),
-        ("$gone:x", &["$create:x"]),
-    ]);
+    let (root, dest, result) = run(&[("$create:x", &[]), ("$bad:x", &["$create:x"])]);
     result.unwrap();
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -766,6 +756,13 @@ fn rejected_events_convert_and_old_auth_is_checked() {
     );
     assert_eq!(adjacency.prev_of(&db, "$bad:x").unwrap(), None);
     drop(db);
+    let _ = std::fs::remove_dir_all(root);
+
+    // `$gone:x` has edges but no body to check them against.
+    let (root, dest, result) = run(&[("$bad:x", &["$create:x"]), ("$gone:x", &["$create:x"])]);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("$gone:x"), "{error}");
+    assert!(!dest.exists());
     let _ = std::fs::remove_dir_all(root);
 
     let (root, dest, result) = run(&[("$create:x", &[]), ("$bad:x", &["$create:x", "$extra:x"])]);
@@ -1030,4 +1027,192 @@ fn migrate_merges_separate_metadata_into_the_event() {
     let error = format!("{:#}", run("unknown").unwrap_err());
     assert!(error.contains("any stored event"), "{error}");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// One event id as production's edge records hold it.
+fn old_identity(event_id: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(event_id.trim_start_matches('$'))
+        .ok()
+        .filter(|hash| hash.len() == 32);
+    if let Some(hash) = hash {
+        return [&[1_u8][..], &hash].concat();
+    }
+    let len = u16::try_from(event_id.len()).unwrap().to_be_bytes();
+    [&[2_u8][..], &len, event_id.as_bytes()].concat()
+}
+
+fn put_old_prev(db: &Database, room: &str, node: [u8; 16], value: &[u8]) {
+    let collection = mtxdb::derive_member_collection_id_from_group(
+        mtxdb::MEMBER_NAMESPACE_PREV,
+        mtxdb::derive_group_full_id(room.as_bytes()),
+    )
+    .unwrap();
+    db.pool(ShardType::State)
+        .put(&collection, &node, &NodeData::from_slice(value))
+        .unwrap();
+}
+
+fn old_backward(event_id: &str, previous: &[&str]) -> Vec<u8> {
+    let mut value = vec![1_u8];
+    value.extend(old_identity(event_id));
+    value.extend(u16::try_from(previous.len()).unwrap().to_be_bytes());
+    for id in previous {
+        value.push(0);
+        value.extend(old_identity(id));
+    }
+    value
+}
+
+fn old_forward(children: &[&str]) -> Vec<u8> {
+    let mut value = vec![1_u8];
+    value.extend(u32::try_from(children.len()).unwrap().to_be_bytes());
+    for id in children {
+        value.extend(old_identity(id));
+    }
+    value
+}
+
+/// A locator as production's edge writes put it in the State pool.
+fn put_old_edge_locator(db: &Database, room: &str, event_id: &str, live: bool) {
+    let node = old_event_node_id(SERVER, event_id);
+    let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
+    let prev = mtxdb::derive_member_collection_id_from_group(
+        mtxdb::MEMBER_NAMESPACE_PREV,
+        mtxdb::derive_group_full_id(room.as_bytes()),
+    )
+    .unwrap();
+    let value = if live { &prev[..] } else { b"" };
+    db.pool(ShardType::State)
+        .put(
+            &event_collection(&format!("sys:event-locator:{bucket}")),
+            &node,
+            &NodeData::from_slice(value),
+        )
+        .unwrap();
+}
+
+/// Every record of the state side must have a mapping, and the edges must say
+/// what the event bodies say.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn state_side_records_are_all_accounted_for() {
+    use crate::migrations::old_edges::{backward_node_id, forward_node_id};
+    use crate::migrations::state_check::check_state_side;
+
+    let work_dir = unique_temp_dir();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let store = work_dir.join("store");
+    let room_id = "!v1:old.example";
+    let (one, two) = ("$one:old.example", "$two:old.example");
+    let by_hash = format!("${}", "A".repeat(43));
+    let body = |id: &str, prev: &str| {
+        format!(
+            r#"{{"type":"x","event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[{prev}]}}"#
+        )
+    };
+    let db = Database::open(store.clone()).unwrap();
+    put_old_event(&db, room_id, one, "{}", &body(one, ""));
+    let previous_ids = format!(r#"["{one}",{{}}],["{by_hash}",{{}}]"#);
+    put_old_event(&db, room_id, two, "{}", &body(two, &previous_ids));
+    for (id, group) in [(one, 7_i64), (two, 7)] {
+        let key = format!("event_to_state_group:{}:{id}", namespace_hex(SERVER));
+        put_old_flat(&db, key.as_bytes(), &group.to_be_bytes());
+    }
+    put_old_auth(&db, room_id, &[(one, &[]), (two, &[])]);
+    for id in [one, two, by_hash.as_str()] {
+        put_old_edge_locator(&db, room_id, id, true);
+    }
+    let edges_node = backward_node_id(SERVER, two);
+    put_old_prev(
+        &db,
+        room_id,
+        edges_node,
+        &old_backward(two, &[one, &by_hash]),
+    );
+    for id in [one, by_hash.as_str()] {
+        put_old_prev(
+            &db,
+            room_id,
+            forward_node_id(SERVER, id),
+            &old_forward(&[two]),
+        );
+    }
+    db.pool(ShardType::EventDag).sync().unwrap();
+    db.pool(ShardType::State).sync().unwrap();
+    drop(db);
+
+    let empty = work_dir.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let convert =
+        |name: &str| migrate(&store, &work_dir.join(name), SERVER, SERVER, &empty, &empty);
+    let before = snapshot(&store);
+    let report = check_state_side(&store, SERVER).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.counts["previous-event records matching"], 1);
+    assert_eq!(report.counts["events with no previous-event record"], 0);
+    assert_eq!(report.counts["previous-event child lists"], 2);
+    assert_eq!(report.counts["events with a state group"], 2);
+    assert_eq!(report.counts["edge locators"], 3);
+    assert_eq!(snapshot(&store), before);
+    // An empty destination directory is fine; one with anything in it is not.
+    std::fs::create_dir(work_dir.join("good")).unwrap();
+    convert("good").unwrap();
+    let error = convert("good").unwrap_err().to_string();
+    assert!(error.contains("not empty"), "{error}");
+
+    // Each change below must be reported by the check and stop the migration.
+    let put = |write: &dyn Fn(&Database)| {
+        let db = Database::open(store.clone()).unwrap();
+        write(&db);
+        db.pool(ShardType::EventDag).sync().unwrap();
+        db.pool(ShardType::State).sync().unwrap();
+    };
+    let expect = |name: &str, kind: &str| {
+        let report = check_state_side(&store, SERVER).unwrap();
+        let kinds: Vec<_> = report.problems.keys().collect();
+        assert_eq!(kinds, [&kind], "{:?}", report.problems);
+        convert(name).unwrap_err();
+    };
+    let locator_kind = "edge locators cannot be verified";
+    put(&|db| put_old_edge_locator(db, "!other:old.example", one, true));
+    expect("wrong-room", locator_kind);
+    put(&|db| {
+        put_old_edge_locator(db, room_id, one, true);
+        put_old_edge_locator(db, room_id, "$unknown:old.example", true);
+    });
+    expect("unknown-event", locator_kind);
+    put(&|db| put_old_edge_locator(db, room_id, "$unknown:old.example", false));
+    let prev_kind = "previous events cannot be verified";
+    put(&|db| put_old_prev(db, room_id, edges_node, &old_backward(two, &[one])));
+    expect("differs", prev_kind);
+    put(&|db| {
+        put_old_prev(
+            db,
+            room_id,
+            edges_node,
+            &old_backward(two, &[one, &by_hash]),
+        );
+        put_old_prev(db, room_id, [9; 16], b"legacy-prev");
+    });
+    expect("garbage", prev_kind);
+    put(&|db| {
+        let gone = "$gone:old.example";
+        let node = backward_node_id(SERVER, gone);
+        put_old_prev(db, room_id, [9; 16], b"");
+        put_old_prev(db, room_id, node, &old_backward(gone, &[]));
+    });
+    expect("gone", prev_kind);
+    put(&|db| {
+        put_old_prev(
+            db,
+            room_id,
+            backward_node_id(SERVER, "$gone:old.example"),
+            b"",
+        );
+        put_old_flat(db, b"something else", b"value");
+    });
+    expect("flat", "flat record not understood");
+    std::fs::remove_dir_all(&work_dir).unwrap();
 }

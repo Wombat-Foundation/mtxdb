@@ -11,6 +11,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::source_scan;
+use super::steps::Steps;
 use anyhow::{anyhow, bail, Context as _};
 use mtxdb::auth_closure::AuthClosure;
 use mtxdb::csr_adjacency::{AppendDurability, CsrAdjacency, EventEdges};
@@ -30,9 +31,10 @@ use rezzy::json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::blake3_format::{
-    differing_fields, event_collection_id, event_room_id, old_event_node_id, recover_event_id,
-    split_metadata_node_id,
+    differing_fields, event_collection_id, event_room_id, locator_collections, old_event_node_id,
+    recover_event_id, split_metadata_node_id,
 };
+use super::old_edges::{check_edge_locators, check_prev_collection};
 
 const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
 const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v1";
@@ -51,7 +53,7 @@ type MigrationOutput = (
     Writes,
 );
 
-fn sha_node(parts: &[&[u8]]) -> NodeId {
+pub(crate) fn sha_node(parts: &[&[u8]]) -> NodeId {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part);
@@ -73,14 +75,14 @@ fn blake_node(parts: &[&[u8]]) -> NodeId {
     id
 }
 
-fn namespace_digest(namespace: &str) -> [u8; 16] {
+pub(crate) fn namespace_digest(namespace: &str) -> [u8; 16] {
     let digest = Sha256::digest(namespace.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
 }
 
-fn member_collection(namespace: [u8; 4], room_id: &str) -> [u8; 16] {
+pub(crate) fn member_collection(namespace: [u8; 4], room_id: &str) -> [u8; 16] {
     mtxdb::derive_member_collection_id_from_group(
         namespace,
         mtxdb::derive_group_full_id(room_id.as_bytes()),
@@ -88,17 +90,30 @@ fn member_collection(namespace: [u8; 4], room_id: &str) -> [u8; 16] {
     .expect("registered Matrix member namespace")
 }
 
-fn flat_kv_collection() -> [u8; 16] {
+/// The collection a room's HAMT records live in: production derives it from the
+/// room's 8-byte prefix, not from the room id. The live server reads the converted
+/// records from the same collection.
+pub(crate) fn state_collection(prefix: &[u8]) -> [u8; 16] {
+    // The server takes a prefix that reads as a room id for one.
+    if prefix.first() == Some(&b'!') {
+        if let Ok(room_id) = std::str::from_utf8(prefix) {
+            return member_collection(MEMBER_NAMESPACE_STAT, room_id);
+        }
+    }
+    blake_node(&[b"mtxdb/member/v1", &MEMBER_NAMESPACE_STAT, prefix])
+}
+
+pub(crate) fn flat_kv_collection() -> [u8; 16] {
     mtxdb::derive_collection_id(Some(MEMBER_NAMESPACE_INTL), b"sys:flat-kv")
 }
 
-fn target_locator_collection(node: &NodeId) -> [u8; 16] {
+pub(crate) fn target_locator_collection(node: &NodeId) -> [u8; 16] {
     let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
     event_collection_id(format!("sys:event-locator:{bucket}").as_bytes())
         .expect("EVNT member namespace is registered")
 }
 
-fn old_root_node_id(namespace: &str, state_group: i64) -> NodeId {
+pub(crate) fn old_root_node_id(namespace: &str, state_group: i64) -> NodeId {
     sha_node(&[
         b"hamt:root:",
         namespace.as_bytes(),
@@ -106,7 +121,7 @@ fn old_root_node_id(namespace: &str, state_group: i64) -> NodeId {
     ])
 }
 
-fn old_state_group_root_node_id(namespace: &str, state_group_id: &[u8; 32]) -> NodeId {
+pub(crate) fn old_state_group_root_node_id(namespace: &str, state_group_id: &[u8; 32]) -> NodeId {
     let len = u32::try_from(namespace.len()).expect("namespace fits u32");
     sha_node(&[
         b"hamt:root-id:v1:",
@@ -116,7 +131,10 @@ fn old_state_group_root_node_id(namespace: &str, state_group_id: &[u8; 32]) -> N
     ])
 }
 
-fn old_state_group_refcount_node_id(namespace: &str, state_group_id: &[u8; 32]) -> NodeId {
+pub(crate) fn old_state_group_refcount_node_id(
+    namespace: &str,
+    state_group_id: &[u8; 32],
+) -> NodeId {
     let len = u32::try_from(namespace.len()).expect("namespace fits u32");
     sha_node(&[
         b"hamt:root-refcount:v1:",
@@ -205,7 +223,10 @@ fn read_rejected(path: &Path) -> anyhow::Result<BTreeMap<String, u8>> {
     Ok(out)
 }
 
-fn read_old_room_index(source: &Path, namespace: &str) -> anyhow::Result<BTreeMap<i64, Vec<u8>>> {
+pub(crate) fn read_old_room_index(
+    source: &Path,
+    namespace: &str,
+) -> anyhow::Result<BTreeMap<i64, Vec<u8>>> {
     let dir = source.join("room_index");
     let mut out = BTreeMap::new();
     if !dir.is_dir() {
@@ -256,7 +277,7 @@ fn read_old_room_index(source: &Path, namespace: &str) -> anyhow::Result<BTreeMa
     Ok(out)
 }
 
-fn parse_old_root(value: &[u8]) -> anyhow::Result<(Vec<u8>, String, [u8; 32])> {
+pub(crate) fn parse_old_root(value: &[u8]) -> anyhow::Result<(Vec<u8>, String, [u8; 32])> {
     if value.len() < 7 || &value[..4] != b"MTHR" || value[4] != 1 {
         bail!("invalid or unsupported HAMT root record");
     }
@@ -312,8 +333,21 @@ struct SourceEvent {
     redacts: Vec<String>,
 }
 
-fn read_body_field(value: &Value, field: &str) -> Vec<String> {
+pub(crate) fn read_body_field(value: &Value, field: &str) -> Vec<String> {
     crate::state_resolve::reference_list(value, field)
+}
+
+/// The event ids a redaction names, at the top level or in its content.
+pub(crate) fn redacted_ids(body: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for value in [Some(body), body.get("content")].into_iter().flatten() {
+        if let Some(id) = value.get("redacts").and_then(Value::as_str) {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
 }
 
 #[allow(clippy::too_many_lines)]
@@ -336,9 +370,7 @@ fn build_migration(
     let outliers = read_id_set(outliers_path, "outliers")?;
     let old_index = read_old_room_index(source, namespace)?;
 
-    let locator_collections: HashSet<[u8; 16]> = (0..256)
-        .filter_map(|bucket| event_collection_id(format!("sys:event-locator:{bucket}").as_bytes()))
-        .collect();
+    let locator_collections = locator_collections();
 
     let mut events = Vec::new();
     let mut old_nodes: HashMap<NodeId, usize> = HashMap::new();
@@ -441,19 +473,7 @@ fn build_migration(
             if auth.is_none() && rejected_code.is_none() {
                 bail!("state DAG event {event_id} has no calculated auth events");
             }
-            let mut redacts = Vec::new();
-            if let Some(id) = body_value.get("redacts").and_then(Value::as_str) {
-                redacts.push(id.to_owned());
-            }
-            if let Some(id) = body_value
-                .get("content")
-                .and_then(|content| content.get("redacts"))
-                .and_then(Value::as_str)
-            {
-                if !redacts.iter().any(|existing| existing == id) {
-                    redacts.push(id.to_owned());
-                }
-            }
+            let redacts = redacted_ids(&body_value);
             if old_nodes.insert(*node, events.len()).is_some() {
                 bail!("duplicate old event node id {}", hex::encode(node));
             }
@@ -647,8 +667,8 @@ fn build_migration(
     for (collection, records) in &source_state_pool {
         for value in records.values() {
             if value.starts_with(b"MTHR") {
-                let (_, room_id, _) = parse_old_root(value)?;
-                if member_collection(MEMBER_NAMESPACE_STAT, &room_id) != *collection {
+                let (prefix, room_id, _) = parse_old_root(value)?;
+                if state_collection(&prefix) != *collection {
                     bail!(
                         "HAMT root in collection {} names another room {room_id}",
                         hex::encode(collection)
@@ -664,12 +684,12 @@ fn build_migration(
     let mut prev_by_collection: HashMap<[u8; 16], String> = HashMap::new();
     for room_id in &room_ids {
         let prefix = mtxdb::state_hamt::room_hamt_prefix(room_id).to_vec();
+        let stat = state_collection(&prefix);
         if let Some(existing) = prefix_to_room.insert(prefix, room_id.clone()) {
             if existing != *room_id {
                 bail!("room prefix collision between {existing} and {room_id}");
             }
         }
-        let stat = member_collection(MEMBER_NAMESPACE_STAT, room_id);
         if let Some(existing) = stat_by_collection.insert(stat, room_id.clone()) {
             if existing != *room_id {
                 bail!("STAT collection collision between {existing} and {room_id}");
@@ -691,21 +711,42 @@ fn build_migration(
     let legacy_auth_links_collection = namespace_digest(namespace);
     let mut index_by_stat: HashMap<[u8; 16], Vec<(i64, Vec<u8>)>> = HashMap::new();
     for (&state_group, prefix) in &old_index {
-        let Some(room_id) = prefix_to_room.get(prefix) else {
+        if !prefix_to_room.contains_key(prefix) {
             bail!(
                 "room_index state group {state_group} has room prefix {} with no corresponding room",
                 hex::encode(prefix)
             );
-        };
-        let stat = member_collection(MEMBER_NAMESPACE_STAT, room_id);
+        }
+        let stat = state_collection(prefix);
         index_by_stat
             .entry(stat)
             .or_default()
             .push((state_group, prefix.clone()));
     }
 
+    // Edge writes published locators of their own in the State pool. Each must
+    // name an event the converted store has a locator for.
+    let named = events
+        .iter()
+        .filter(|event| !event.rejected)
+        .flat_map(|event| {
+            std::iter::once(&event.event_id)
+                .chain(&event.prev)
+                .map(|id| (event.room_id.as_str(), id.as_str()))
+        });
+    let locators = source_state_pool
+        .iter()
+        .filter(|(collection, _)| locator_collections.contains(*collection));
+    let (_, problems) = check_edge_locators(namespace, locators, named);
+    if let Some(problem) = problems.first() {
+        bail!(
+            "{} edge locator problem(s), first: {problem}",
+            problems.len()
+        );
+    }
+
     for (collection, records) in &source_state_pool {
-        if *collection == flat_collection {
+        if *collection == flat_collection || locator_collections.contains(collection) {
             continue;
         }
         if let Some(room_id) = stat_by_collection.get(collection) {
@@ -720,12 +761,26 @@ fn build_migration(
         } else if let Some(room_id) = auth_by_collection.get(collection) {
             // Auth edges move to the CSR rows rebuilt from event bodies, so
             // the old copy is only checked against them, not carried over.
-            check_auth_collection(collection, records, room_id, &events)?;
-        } else if prev_by_collection.contains_key(collection) {
-            // Legacy PREV edge records are replaced by the CSR graph rebuilt
-            // from converted event bodies after the destination is opened.
-            if records.is_empty() {
-                bail!("empty legacy PREV collection {}", hex::encode(collection));
+            let auth_of: Vec<(&str, Option<&[String]>)> = events
+                .iter()
+                .filter(|event| event.room_id == *room_id)
+                .map(|event| (event.event_id.as_str(), event.auth.as_deref()))
+                .collect();
+            check_auth_collection(collection, records, room_id, &auth_of)?;
+        } else if let Some(room_id) = prev_by_collection.get(collection) {
+            // Previous-event edges move to the CSR rows rebuilt from event
+            // bodies, so the old records must say the same as the bodies.
+            let bodies: HashMap<&str, &[String]> = events
+                .iter()
+                .filter(|event| event.room_id == *room_id)
+                .map(|event| (event.event_id.as_str(), event.prev.as_slice()))
+                .collect();
+            let report = check_prev_collection(namespace, records, &bodies);
+            if let Some(problem) = report.problems.first() {
+                bail!(
+                    "{} previous-event problem(s) in {room_id}, first: {problem}",
+                    report.problems.len()
+                );
             }
         } else if *collection == legacy_auth_links_collection {
             // The adapter no longer reads the old auth-chain-links manifest
@@ -915,13 +970,14 @@ fn decode_old_auth_list(value: &[u8]) -> Option<Vec<u32>> {
 ///
 /// Every record must be recognised, every edge list must name the same events
 /// as the body it came from, and the children lists must be the reverse of the
-/// edge lists. Edges of an event whose body is gone (a rolled-back write or an
-/// expired event) have nothing to be compared with and are dropped with it.
-fn check_auth_collection(
+/// edge lists. Edges of an event that is not stored cannot be compared, so they
+/// are an error too.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn check_auth_collection(
     collection: &[u8; 16],
     records: &BTreeMap<NodeId, Vec<u8>>,
     room_id: &str,
-    events: &[SourceEvent],
+    auth_of: &[(&str, Option<&[String]>)],
 ) -> anyhow::Result<()> {
     let mut handled: HashSet<NodeId> = HashSet::new();
     let counter = old_auth_counter_node_id();
@@ -1010,13 +1066,27 @@ fn check_auth_collection(
             edges.symmetric_difference(&children).count()
         );
     }
+    let stored: HashSet<&str> = auth_of.iter().map(|(event_id, _)| *event_id).collect();
+    let mut gone: Vec<&str> = old_auth
+        .iter()
+        .filter(|(event_id, auth)| !auth.is_empty() && !stored.contains(*event_id))
+        .map(|(event_id, _)| *event_id)
+        .collect();
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        bail!(
+            "auth edges are stored for {} event(s) of {room_id} that are not, e.g. {:?}",
+            gone.len(),
+            &gone[..gone.len().min(5)]
+        );
+    }
     let mut wrong: Vec<&str> = Vec::new();
-    for event in events.iter().filter(|event| event.room_id == room_id) {
-        let Some(old) = old_auth.get(event.event_id.as_str()) else {
+    for (event_id, auth) in auth_of {
+        let Some(old) = old_auth.get(event_id) else {
             continue;
         };
-        if *old != event.auth.iter().flatten().map(String::as_str).collect() {
-            wrong.push(&event.event_id);
+        if *old != auth.iter().copied().flatten().map(String::as_str).collect() {
+            wrong.push(event_id);
         }
     }
     if !wrong.is_empty() {
@@ -1497,6 +1567,7 @@ fn verify_destination(
 }
 
 /// Run the full offline conversion from `source` to a fresh `dest`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn migrate(
     source: &Path,
     dest: &Path,
@@ -1508,9 +1579,10 @@ pub(crate) fn migrate(
     if source == dest {
         bail!("--from and --to must be different directories");
     }
-    if dest.exists() {
+    // An empty directory is replaced when the finished store is moved into place.
+    if dest.exists() && !fs::read_dir(dest).is_ok_and(|mut entries| entries.next().is_none()) {
         bail!(
-            "destination {} already exists; pass a fresh path",
+            "destination {} already exists and is not empty; pass a fresh path",
             dest.display()
         );
     }
@@ -1531,9 +1603,11 @@ pub(crate) fn migrate(
     }
 
     let _ = server_name;
+    let mut steps = Steps::start();
     let result = (|| -> anyhow::Result<()> {
         let (source_dag, source_state, _source_server, index, mut events, state_writes) =
             build_migration(source, namespace, rejected_path, outliers_path)?;
+        steps.done("read the source and convert its records");
         let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())]);
         let _ = source_dag;
         let _ = source_state;
@@ -1541,11 +1615,15 @@ pub(crate) fn migrate(
         let db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("creating destination {}: {error}", temp.display()))?;
         write_writes(&db, ShardType::State, &state_writes)?;
+        steps.done("write the state pool");
         rebuild_csr(&db, &events)?;
+        steps.done("build the edges");
         // Closures use the short ids the rebuild assigned, so bodies go last.
         let closures = add_auth_closures(&db, &mut events)?;
+        steps.done("build the auth closures");
         let dag_writes = event_writes(&events);
         write_writes(&db, ShardType::EventDag, &dag_writes)?;
+        steps.done("write the events");
 
         // Marker goes in last, after every body/locator/state/adjacency write.
         let marker_node = blake_node(&[FORMAT_MARKER_KEY]);
@@ -1565,13 +1643,16 @@ pub(crate) fn migrate(
         mtxdb::csr_adjacency::sync_all_tails(&db)
             .map_err(|error| anyhow!("syncing destination adjacency: {error}"))?;
         drop(db);
+        steps.done("sync everything to disk");
 
         verify_destination(&temp, &dag_writes, &state_writes, &index, marker_node)?;
+        steps.done("verify every record written");
         let verify_db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("reopening destination for CSR verification: {error}"))?;
         verify_csr(&verify_db, &events)?;
         verify_auth_closures(&verify_db, &events)?;
         drop(verify_db);
+        steps.done("verify the edges and auth closures");
         let dest_dag = scan_pool(&temp, ShardType::EventDag)?;
         let dest_state = scan_pool(&temp, ShardType::State)?;
         let dest_digest = digest_records(&[(0, dest_dag), (1, dest_state)]);
@@ -1601,6 +1682,7 @@ pub(crate) fn migrate(
                     dest.display()
                 )
             })?;
+            println!("Saved to {}", dest.display());
             Ok(())
         }
         Err(error) => {

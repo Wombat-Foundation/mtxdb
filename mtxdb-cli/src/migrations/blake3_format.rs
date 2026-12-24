@@ -53,7 +53,7 @@ pub(crate) fn split_metadata_node_id(server_name: &str, event_id: &str) -> [u8; 
     old_node_id(b"event_json:meta:", server_name, event_id)
 }
 
-fn old_node_id(prefix: &[u8], server_name: &str, event_id: &str) -> [u8; 16] {
+pub(crate) fn old_node_id(prefix: &[u8], server_name: &str, event_id: &str) -> [u8; 16] {
     let digest = Sha256::new()
         .chain_update(prefix)
         .chain_update(server_name.as_bytes())
@@ -147,6 +147,13 @@ impl CheckReport {
     }
 }
 
+/// The collections that hold event locators, in the event and state pools alike.
+pub(crate) fn locator_collections() -> HashSet<[u8; 16]> {
+    (0..EVENT_LOCATOR_BUCKETS)
+        .filter_map(|bucket| event_collection_id(format!("sys:event-locator:{bucket}").as_bytes()))
+        .collect()
+}
+
 /// Classify one record of a non-locator collection.
 fn check_record(
     server_name: &str,
@@ -226,9 +233,7 @@ fn describe_unknown(server_name: &str, node: &[u8; 16], bytes: &[u8]) -> String 
 pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckReport> {
     let pool = source_scan::scan_pool(root, ShardType::EventDag)?;
 
-    let locator_collections: HashSet<[u8; 16]> = (0..EVENT_LOCATOR_BUCKETS)
-        .filter_map(|bucket| event_collection_id(format!("sys:event-locator:{bucket}").as_bytes()))
-        .collect();
+    let locator_collections = locator_collections();
 
     let mut report = CheckReport::default();
     let mut located = HashSet::new();
