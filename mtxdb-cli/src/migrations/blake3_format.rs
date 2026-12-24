@@ -118,7 +118,7 @@ pub(crate) struct CheckReport {
 
 impl CheckReport {
     fn fail(&mut self, reason: String) {
-        self.unrecovered += 1;
+        self.unrecovered = self.unrecovered.saturating_add(1);
         if self.examples.len() < MAX_EXAMPLES {
             self.examples.push(reason);
         }
@@ -204,9 +204,11 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
                 Some(Err(reason)) => report.fail(reason),
                 Some(Ok((room_id, metadata))) => {
                     let flag = |name| matches!(metadata.get(name), Some(Value::Bool(true)));
-                    report.recovered += 1;
-                    report.outliers += usize::from(flag("outlier"));
-                    report.soft_failed += usize::from(flag("soft_failed"));
+                    report.recovered = report.recovered.saturating_add(1);
+                    report.outliers = report.outliers.saturating_add(usize::from(flag("outlier")));
+                    report.soft_failed = report
+                        .soft_failed
+                        .saturating_add(usize::from(flag("soft_failed")));
                     events.insert(node);
                     rooms.insert(room_id);
                 }

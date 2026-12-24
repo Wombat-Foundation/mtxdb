@@ -2918,9 +2918,7 @@ fn print_stale_collection_warning(layout: &DatabaseLayout, shard_type: ShardType
 
 fn print_wal_footer(layout: &DatabaseLayout) -> anyhow::Result<()> {
     let path = layout.shared_wal_path();
-    let bytes = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let bytes = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
     let scan =
         mtxdb::journal::Journal::scan_read_only(&path).context("failed to inspect shared WAL")?;
     let retained = scan.groups.len();

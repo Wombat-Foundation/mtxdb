@@ -121,19 +121,24 @@ pub(crate) fn metadata_auth_ids(metadata: &[u8]) -> Result<Vec<String>, String> 
     if metadata.first() == Some(&1) {
         let mut offset = 1usize;
         while offset < metadata.len() {
-            let Some(header) = metadata.get(offset..offset + 5) else {
+            let Some(header_end) = offset.checked_add(5) else {
+                return Err("truncated event metadata TLV".to_owned());
+            };
+            let Some(header) = metadata.get(offset..header_end) else {
                 return Err("truncated event metadata TLV".to_owned());
             };
             let tag = header[0];
             let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-            offset += 5;
-            let Some(value) = metadata.get(offset..offset + len) else {
+            let Some(value_end) = header_end.checked_add(len) else {
+                return Err("truncated event metadata TLV value".to_owned());
+            };
+            let Some(value) = metadata.get(header_end..value_end) else {
                 return Err("truncated event metadata TLV value".to_owned());
             };
             if tag == 0x10 {
                 application = Some(value);
             }
-            offset += len;
+            offset = value_end;
         }
     }
     let application =
