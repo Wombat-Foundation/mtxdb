@@ -624,7 +624,10 @@ fn build(
                 .iter()
                 .copied()
                 .reduce(|a, b| lowest_common_ancestor(workload, a, b).unwrap_or(a));
-            match lca_idx.and_then(|i| snaps.get(i)).filter(|s| s.base == base) {
+            match lca_idx
+                .and_then(|i| snaps.get(i))
+                .filter(|s| s.base == base)
+            {
                 Some(lca) => {
                     let mut merged = lca.overlay.clone();
                     for parent in &parent_refs {
@@ -903,11 +906,7 @@ fn read_overlay(
                 // First hop: window records name the sealed deltas.
                 for window in store.get_many(&PAYLOADS, &windows).expect("read windows") {
                     let bytes = window.expect("window present").bytes;
-                    ids.extend(
-                        bytes
-                            .chunks_exact(16)
-                            .map(|id| <NodeId>::try_from(id).expect("window id")),
-                    );
+                    ids.extend(bytes.as_chunks::<16>().0.iter().copied());
                 }
             }
             ids.extend(tails);
@@ -1160,8 +1159,7 @@ fn gc_sweep(
         match design {
             Design::A | Design::AFold => {
                 for (scope, up_to) in decode_a_snapshot(&record.bytes) {
-                    let end =
-                        ScopedSeqKey::new(scope, up_to, i64::MAX, [0xFF; 16], [0xFF; 32]);
+                    let end = ScopedSeqKey::new(scope, up_to, i64::MAX, [0xFF; 16], [0xFF; 32]);
                     let mut cursor = None;
                     loop {
                         let page = index.page_range(
@@ -1190,11 +1188,7 @@ fn gc_sweep(
                 if !windows.is_empty() {
                     for window in store.get_many(&PAYLOADS, &windows)? {
                         let bytes = window.expect("window present").bytes;
-                        reachable.extend(
-                            bytes
-                                .chunks_exact(16)
-                                .map(|id| <NodeId>::try_from(id).expect("window id")),
-                        );
+                        reachable.extend(bytes.as_chunks::<16>().0.iter().copied());
                     }
                 }
                 reachable.extend(windows);
@@ -1207,7 +1201,8 @@ fn gc_sweep(
 
     let expected = reachability(design, built, workload);
     assert_eq!(
-        reachable.len() as u64, expected.reachable_records,
+        reachable.len() as u64,
+        expected.reachable_records,
         "{} mark phase disagrees with reachability model",
         design.label()
     );

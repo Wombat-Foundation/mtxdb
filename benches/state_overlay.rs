@@ -250,11 +250,7 @@ fn write_ordered(
     Ok(payload)
 }
 
-fn read_ordered(
-    db: &Database,
-    branch: u16,
-    through: u64,
-) -> BenchResult<(Overlay, u64)> {
+fn read_ordered(db: &Database, branch: u16, through: u64) -> BenchResult<(Overlay, u64)> {
     let store = db.pool(ShardType::State);
     let index = OrderedIndex::<_, ScopedSeqKey>::open(store.as_ref(), INDEX_NAME);
     let prefix = branch_scope(branch);
@@ -283,7 +279,8 @@ fn read_ordered(
     let mut payload_bytes = 0_u64;
     for record in records {
         let bytes = record.ok_or("ordered-log payload disappeared")?;
-        payload_bytes = payload_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        payload_bytes =
+            payload_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         for (key, value) in decode_changes(&bytes) {
             state.insert(key, value);
         }
@@ -309,11 +306,7 @@ fn write_chain(
     Ok(id)
 }
 
-fn read_chain(
-    db: &Database,
-    tail: NodeId,
-    base: NodeId,
-) -> BenchResult<(Overlay, u64)> {
+fn read_chain(db: &Database, tail: NodeId, base: NodeId) -> BenchResult<(Overlay, u64)> {
     let store = db.pool(ShardType::State);
     let mut records = Vec::new();
     let mut payload_bytes = 0_u64;
@@ -322,8 +315,8 @@ fn read_chain(
         let record = store
             .get(&DELTAS, &current)?
             .ok_or("delta-chain record disappeared")?;
-        payload_bytes = payload_bytes
-            .saturating_add(u64::try_from(record.bytes.len()).unwrap_or(u64::MAX));
+        payload_bytes =
+            payload_bytes.saturating_add(u64::try_from(record.bytes.len()).unwrap_or(u64::MAX));
         let (previous, changes) = decode_chain_record(&record.bytes);
         records.push(changes);
         current = previous;
