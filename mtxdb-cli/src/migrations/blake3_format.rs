@@ -7,12 +7,11 @@
 //! every event's id and confirms the id hashes, the old way, to the key the
 //! record is stored under.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::Context as _;
-use mtxdb::layout::{DatabaseLayout, ShardType};
-use mtxdb::packfile::storage::PackfileStorage;
+use super::source_scan;
+use mtxdb::layout::ShardType;
 use rezzy::json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -38,12 +37,25 @@ const HASHED_ID_ROOM_VERSIONS: [&str; 11] = [
 ];
 
 /// How many unreadable records to describe before only counting them.
-const MAX_EXAMPLES: usize = 10;
+const MAX_EXAMPLES: usize = 1000;
 
 /// The key the old server stored an event under.
 pub(crate) fn old_event_node_id(server_name: &str, event_id: &str) -> [u8; 16] {
+    old_node_id(b"event_json:event:", server_name, event_id)
+}
+
+/// The key of an event's `internal_metadata` when that was a record of its own.
+///
+/// Builds before 2026-11-20 (sithnapse `3ce782b9dc`) stored it apart from the
+/// event. Later builds keep both in the event's record, and neither read nor
+/// delete the separate one.
+pub(crate) fn split_metadata_node_id(server_name: &str, event_id: &str) -> [u8; 16] {
+    old_node_id(b"event_json:meta:", server_name, event_id)
+}
+
+fn old_node_id(prefix: &[u8], server_name: &str, event_id: &str) -> [u8; 16] {
     let digest = Sha256::new()
-        .chain_update(b"event_json:event:")
+        .chain_update(prefix)
         .chain_update(server_name.as_bytes())
         .chain_update(b"\0")
         .chain_update(event_id.as_bytes())
@@ -104,6 +116,12 @@ pub(crate) struct CheckReport {
     pub(crate) soft_failed: usize,
     /// Rooms those events belong to.
     pub(crate) rooms: usize,
+    /// Separate metadata records left over for recovered events, and how many
+    /// say something else than the metadata in the event's own record.
+    pub(crate) leftover_metadata: usize,
+    pub(crate) leftover_differs: usize,
+    /// The fields that differ, and in how many events.
+    pub(crate) differing_fields: BTreeMap<String, usize>,
     /// Event records that could not be tied to an id, with a reason.
     pub(crate) unrecovered: usize,
     pub(crate) examples: Vec<String>,
@@ -135,7 +153,7 @@ fn check_record(
     collection: &[u8; 16],
     node: &[u8; 16],
     bytes: &[u8],
-) -> Option<Result<(String, Value), String>> {
+) -> Option<Result<(String, String, Value), String>> {
     let (_, metadata, body) = event_record_parts(bytes).ok()?;
     let Ok(metadata @ Value::Object(_)) = Value::parse_bytes(metadata) else {
         return None;
@@ -160,23 +178,53 @@ fn check_record(
             "{event_id}: stored outside its room {room_id}"
         )));
     }
-    Some(Ok((room_id, metadata)))
+    Some(Ok((event_id, room_id, metadata)))
+}
+
+/// The top-level fields on which two metadata objects differ.
+pub(crate) fn differing_fields(current: &Value, leftover: &Value) -> Vec<String> {
+    let mut fields = BTreeSet::new();
+    for value in [current, leftover] {
+        if let Value::Object(object) = value {
+            fields.extend(object.keys().map(ToString::to_string));
+        }
+    }
+    fields.retain(|name| current.get(name) != leftover.get(name));
+    fields.into_iter().collect()
+}
+
+/// Say what a record that is neither an event nor a leftover looks like, without
+/// showing its content.
+fn describe_unknown(server_name: &str, node: &[u8; 16], bytes: &[u8]) -> String {
+    let split_body = bytes
+        .get(4..)
+        .and_then(|body| Value::parse_bytes(body).ok())
+        .and_then(|event| recover_event_id(server_name, node, &event));
+    let kind = if let Some(event_id) = split_body {
+        format!("the body of {event_id} in the layout used before 2026-11-20")
+    } else if matches!(Value::parse_bytes(bytes), Ok(Value::Object(_))) {
+        "a JSON object, perhaps the metadata of an event that is gone".to_owned()
+    } else if let Err(error) = event_record_parts(bytes) {
+        error
+    } else {
+        "event metadata is not a JSON object".to_owned()
+    };
+    format!(
+        "record {} ({} bytes): {kind}",
+        hex::encode(node),
+        bytes.len()
+    )
 }
 
 /// Check every live record in the event pool of the store at `root`.
 ///
-/// Opens the store read-only and writes nothing.
+/// Reads the live store's packfiles and committed WAL frames without writing to
+/// it or relying on its index checkpoint layout.
 ///
 /// # Errors
-/// Fails if the store cannot be opened or a record cannot be read.
+/// Fails if the store cannot be read or a record cannot be decoded.
 pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckReport> {
-    let layout = DatabaseLayout::open_read_only(root.to_path_buf())?;
-    let pool = PackfileStorage::open_read_committed_shared(
-        layout.pool_path(ShardType::EventDag),
-        layout.shared_wal_path(),
-        ShardType::EventDag,
-    )
-    .context("opening the event pool read-only")?;
+    let pool = source_scan::scan_pool(root, ShardType::EventDag)?;
 
     let locator_collections: HashSet<[u8; 16]> = (0..EVENT_LOCATOR_BUCKETS)
         .filter_map(|bucket| event_collection_id(format!("sys:event-locator:{bucket}").as_bytes()))
@@ -186,23 +234,19 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
     let mut located = HashSet::new();
     let mut events = HashSet::new();
     let mut rooms = HashSet::new();
-    for collection in pool.collection_ids() {
+    for (collection, records) in pool {
         let recovered_before = report.recovered;
         let mut other = Vec::new();
-        for entry in pool.scan_collection(&collection)? {
-            let (node, data) = entry?;
-            // An empty value is the server's deletion marker.
-            if node == mtxdb::COLLECTION_METADATA_RECORD_ID || data.bytes.is_empty() {
-                continue;
-            }
+        let mut metadata_of = HashMap::new();
+        for (node, bytes) in records {
             if locator_collections.contains(&collection) {
                 located.insert(node);
                 continue;
             }
-            match check_record(server_name, &collection, &node, &data.bytes) {
-                None => other.push(node),
+            match check_record(server_name, &collection, &node, &bytes) {
+                None => other.push((node, bytes)),
                 Some(Err(reason)) => report.fail(reason),
-                Some(Ok((room_id, metadata))) => {
+                Some(Ok((event_id, room_id, metadata))) => {
                     let flag = |name| matches!(metadata.get(name), Some(Value::Bool(true)));
                     report.recovered = report.recovered.saturating_add(1);
                     report.outliers = report.outliers.saturating_add(usize::from(flag("outlier")));
@@ -211,14 +255,28 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
                         .saturating_add(usize::from(flag("soft_failed")));
                     events.insert(node);
                     rooms.insert(room_id);
+                    metadata_of.insert(split_metadata_node_id(server_name, &event_id), metadata);
                 }
             }
         }
-        // A room's event collection holds nothing but events, so anything else
-        // in one is a damaged event, not some other kind of record.
+        // Besides events, a room's event collection can only hold the metadata
+        // records of an earlier layout. Anything else is a damaged event.
         if report.recovered > recovered_before {
-            for node in other {
-                report.fail(format!("record {}: not an event record", hex::encode(node)));
+            for (node, bytes) in other {
+                match (metadata_of.get(&node), Value::parse_bytes(&bytes)) {
+                    (Some(current), Ok(leftover @ Value::Object(_))) => {
+                        report.leftover_metadata = report.leftover_metadata.saturating_add(1);
+                        let fields = differing_fields(current, &leftover);
+                        report.leftover_differs = report
+                            .leftover_differs
+                            .saturating_add(usize::from(!fields.is_empty()));
+                        for field in fields {
+                            let count = report.differing_fields.entry(field).or_default();
+                            *count = count.saturating_add(1);
+                        }
+                    }
+                    _ => report.fail(describe_unknown(server_name, &node, &bytes)),
+                }
             }
         } else if !other.is_empty() {
             report.other.insert(collection, other.len());
@@ -241,7 +299,12 @@ pub(crate) fn cmd_check(root: &Path, server_name: &str) -> anyhow::Result<()> {
     println!("  rooms:                 {}", report.rooms);
     println!("  outliers:              {}", report.outliers);
     println!("  soft-failed:           {}", report.soft_failed);
-    println!("Event ids NOT recovered: {}", report.unrecovered);
+    println!("Leftover metadata:       {}", report.leftover_metadata);
+    println!("  differs from event's:  {}", report.leftover_differs);
+    for (field, count) in &report.differing_fields {
+        println!("    {field}: {count}");
+    }
+    println!("Records not understood:  {}", report.unrecovered);
     for example in &report.examples {
         println!("  {example}");
     }
@@ -258,12 +321,12 @@ pub(crate) fn cmd_check(root: &Path, server_name: &str) -> anyhow::Result<()> {
     }
     if !report.passed() {
         anyhow::bail!(
-            "{} event ids could not be recovered and {} were; check --server-name is the live \
-             server's name",
+            "{} record(s) in the event pool were not understood, and {} events were recovered; \
+             if none were, check that --server-name is the live server's name",
             report.unrecovered,
             report.recovered
         );
     }
-    println!("Every event id was recovered. Nothing was written.");
+    println!("Every event id was recovered. The store was not changed.");
     Ok(())
 }

@@ -5,3 +5,4 @@
 pub(crate) mod blake3_format;
 pub(crate) mod blake3_migrate;
 pub(crate) mod legacy_auth;
+pub(crate) mod source_scan;

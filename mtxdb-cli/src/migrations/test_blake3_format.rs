@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::migrations::blake3_format::{check, cmd_check, old_event_node_id, recover_event_id};
+use crate::migrations::blake3_format::{
+    check, cmd_check, old_event_node_id, recover_event_id, split_metadata_node_id,
+};
 use crate::migrations::blake3_migrate::migrate;
 use sha2::{Digest as _, Sha256};
 
@@ -917,5 +919,115 @@ fn a_missing_previous_event_gets_a_locator() {
     // A rejected event's previous events are not recorded.
     assert_eq!(locator("$unknown:x"), None);
     drop(db);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Builds before 2026-11-20 kept an event's metadata in a record of its own.
+#[test]
+fn check_tells_leftover_metadata_from_unknown_records() {
+    let dir = unique_temp_dir();
+    write_old_store(&dir);
+    let room = event_collection("!v1:old.example");
+    let put = |node: [u8; 16], value: &[u8]| {
+        let db = Database::open(dir.clone()).unwrap();
+        let pool = db.pool(ShardType::EventDag);
+        pool.put(&room, &node, &NodeData::from_slice(value))
+            .unwrap();
+        pool.sync().unwrap();
+    };
+
+    // The event's own record holds `{}`, so the second write differs from it.
+    let leftover = split_metadata_node_id(SERVER, "$one:old.example");
+    put(leftover, b"{}");
+    let report = check(&dir, SERVER).unwrap();
+    assert!(report.passed(), "{:?}", report.examples);
+    assert_eq!((report.leftover_metadata, report.leftover_differs), (1, 0));
+    put(leftover, br#"{"soft_failed":true}"#);
+    let report = check(&dir, SERVER).unwrap();
+    assert_eq!((report.leftover_metadata, report.leftover_differs), (1, 1));
+    assert_eq!(report.differing_fields.get("soft_failed"), Some(&1));
+
+    // An event still in the split layout is a real event nobody can read.
+    let mut split = 1i32.to_be_bytes().to_vec();
+    split.extend_from_slice(
+        br#"{"type":"x","event_id":"$two:old.example","room_id":"!v1:old.example"}"#,
+    );
+    put(old_event_node_id(SERVER, "$two:old.example"), &split);
+    // Metadata of an event that is not stored.
+    put(split_metadata_node_id(SERVER, "$gone:old.example"), b"{}");
+    let report = check(&dir, SERVER).unwrap();
+    assert!(!report.passed());
+    assert_eq!((report.leftover_metadata, report.unrecovered), (1, 2));
+    let examples = report.examples.join("; ");
+    assert!(
+        examples.contains("the body of $two:old.example"),
+        "{examples}"
+    );
+    assert!(examples.contains("(2 bytes): a JSON object"), "{examples}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn migrate_merges_separate_metadata_into_the_event() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let (room_id, id) = ("!v1:old.example", "$one:old.example");
+    let metadata = r#"{"outlier":true,"send_on_behalf_of":"other"}"#;
+    let body = r#"{"type":"x","event_id":"$one:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
+    let put_metadata = |event_id: &str, value: &str| {
+        let db = Database::open(source.clone()).unwrap();
+        let pool = db.pool(ShardType::EventDag);
+        let node = split_metadata_node_id(SERVER, event_id);
+        pool.put(
+            &event_collection(room_id),
+            &node,
+            &NodeData::from_slice(value.as_bytes()),
+        )
+        .unwrap();
+        pool.sync().unwrap();
+    };
+    let db = Database::open(source.clone()).unwrap();
+    put_old_event(&db, room_id, id, metadata, body);
+    db.pool(ShardType::EventDag).sync().unwrap();
+    drop(db);
+    let empty = root.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let run = |name: &str| migrate(&source, &root.join(name), SERVER, SERVER, &empty, &empty);
+
+    // The same fields in another order are the same metadata.
+    put_metadata(id, r#"{"send_on_behalf_of":"other","outlier":true}"#);
+    run("same").unwrap();
+    let db = Database::open_with_policies(
+        root.join("same"),
+        mtxdb::interop::homeserver_pool_policies(),
+    )
+    .unwrap();
+    let pool = db.pool(ShardType::EventDag);
+    let node = mtxdb::event_record_id(id.as_bytes());
+    let record = pool
+        .get(&event_collection(room_id), &node)
+        .unwrap()
+        .unwrap();
+    let record =
+        mtxdb::event_record::decode_event_record_for(id.as_bytes(), &record.bytes).unwrap();
+    assert_eq!(record.application, metadata.as_bytes());
+    assert_eq!(record.body, body.as_bytes());
+    // One record, so one index entry, for the event and its metadata.
+    let stored = pool
+        .scan_collection(&event_collection(room_id))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().0 != mtxdb::COLLECTION_METADATA_RECORD_ID)
+        .count();
+    assert_eq!(stored, 1);
+    drop(db);
+
+    put_metadata(id, r#"{"outlier":true}"#);
+    let error = format!("{:#}", run("differs").unwrap_err());
+    assert!(error.contains("send_on_behalf_of"), "{error}");
+    put_metadata(id, metadata);
+    put_metadata("$gone:old.example", "{}");
+    let error = format!("{:#}", run("unknown").unwrap_err());
+    assert!(error.contains("any stored event"), "{error}");
     std::fs::remove_dir_all(&root).unwrap();
 }

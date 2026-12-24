@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use super::source_scan;
 use anyhow::{anyhow, bail, Context as _};
 use mtxdb::auth_closure::AuthClosure;
 use mtxdb::csr_adjacency::{AppendDurability, CsrAdjacency, EventEdges};
@@ -19,18 +20,18 @@ use mtxdb::event_record::{
 };
 use mtxdb::interop::{
     encode_state_group_refcount, event_state_group_runs, homeserver_pool_policies,
-    homeserver_runs_on_disk, state_group_refcount_id, Verdict,
+    state_group_refcount_id, Verdict,
 };
 use mtxdb::{
-    BitmapSet, Database, DatabaseLayout, DigestAlgorithm, NodeData, NodeId, PackfileStorage,
-    ShardType, StorageEngine, COLLECTION_METADATA_RECORD_ID, MEMBER_NAMESPACE_AUTH,
-    MEMBER_NAMESPACE_INTL, MEMBER_NAMESPACE_PREV, MEMBER_NAMESPACE_STAT,
+    BitmapSet, Database, DigestAlgorithm, NodeData, NodeId, ShardType, StorageEngine,
+    MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_INTL, MEMBER_NAMESPACE_PREV, MEMBER_NAMESPACE_STAT,
 };
 use rezzy::json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::blake3_format::{
-    event_collection_id, event_room_id, old_event_node_id, recover_event_id,
+    differing_fields, event_collection_id, event_room_id, old_event_node_id, recover_event_id,
+    split_metadata_node_id,
 };
 
 const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
@@ -145,46 +146,10 @@ fn old_auth_children_node_id(short_id: u32) -> NodeId {
     sha_node(&[b"authchain:children:", &short_id.to_be_bytes()])
 }
 
-/// Every live record of one pool. The run collection is not in the pool's
-/// index, so it is added by name when the store has it.
+/// Every live record of one pool, including committed WAL frames not yet in a
+/// checkpoint.
 fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
-    let layout = DatabaseLayout::open_read_only(root.to_path_buf())
-        .with_context(|| format!("opening source root {}", root.display()))?;
-    let pool_path = layout.pool_path(pool);
-    if !pool_path.is_dir() {
-        return Ok(BTreeMap::new());
-    }
-    let runs = homeserver_runs_on_disk(&pool_path)?;
-    let store = match runs {
-        Some(runs) => PackfileStorage::open_read_committed_shared_with_run_collection(
-            pool_path,
-            layout.shared_wal_path(),
-            pool,
-            crate::runtime_config(),
-            runs,
-        ),
-        None => {
-            PackfileStorage::open_read_committed_shared(pool_path, layout.shared_wal_path(), pool)
-        }
-    }
-    .with_context(|| format!("opening {pool:?} pool of {} read-only", root.display()))?;
-    let mut collections = BTreeMap::new();
-    let mut ids = store.collection_ids();
-    ids.extend(runs.map(|runs| runs.collection_id));
-    for collection in ids {
-        let mut records = BTreeMap::new();
-        for entry in store.scan_collection(&collection)? {
-            let (node, data) = entry?;
-            if node == COLLECTION_METADATA_RECORD_ID || data.bytes.is_empty() {
-                continue;
-            }
-            records.insert(node, data.bytes.to_vec());
-        }
-        if !records.is_empty() {
-            collections.insert(collection, records);
-        }
-    }
-    Ok(collections)
+    source_scan::scan_pool(root, pool)
 }
 
 fn read_id_set(path: &Path, label: &str) -> anyhow::Result<BTreeSet<String>> {
@@ -379,6 +344,7 @@ fn build_migration(
     let mut old_nodes: HashMap<NodeId, usize> = HashMap::new();
     let mut new_nodes: HashMap<NodeId, String> = HashMap::new();
     let mut old_event_collection_ids = HashSet::new();
+    let mut leftovers = 0_usize;
 
     // First read event bodies, so locator records can be checked in a second
     // pass regardless of collection iteration order.
@@ -387,15 +353,17 @@ fn build_migration(
             continue;
         }
         old_event_collection_ids.insert(*collection);
+        let mut metadata_of: HashMap<NodeId, (String, Option<Value>)> = HashMap::new();
+        let mut not_events = Vec::new();
         for (node, bytes) in records {
-            let (format_version, metadata, body) = crate::auth_check::event_record_parts(bytes)
-                .map_err(|error| {
-                    anyhow!(
-                        "event record {} in collection {} is malformed: {error}",
-                        hex::encode(node),
-                        hex::encode(collection)
-                    )
-                })?;
+            let (format_version, metadata, body) =
+                match crate::auth_check::event_record_parts(bytes) {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        not_events.push((node, bytes, error));
+                        continue;
+                    }
+                };
             let metadata_value = if metadata.is_empty() {
                 None
             } else {
@@ -489,6 +457,10 @@ fn build_migration(
             if old_nodes.insert(*node, events.len()).is_some() {
                 bail!("duplicate old event node id {}", hex::encode(node));
             }
+            metadata_of.insert(
+                split_metadata_node_id(namespace, &event_id),
+                (event_id.clone(), metadata_value),
+            );
             events.push(SourceEvent {
                 event_id,
                 room_id,
@@ -503,6 +475,20 @@ fn build_migration(
                 redacts,
             });
         }
+        for (node, bytes, error) in not_events {
+            merge_split_metadata(&metadata_of, node, bytes).with_context(|| {
+                format!(
+                    "record {} in collection {} is not an event ({error})",
+                    hex::encode(node),
+                    hex::encode(collection)
+                )
+            })?;
+            leftovers = leftovers.saturating_add(1);
+        }
+    }
+
+    if leftovers > 0 {
+        eprintln!("merged {leftovers} separate metadata record(s) into their events");
     }
 
     let mut located = HashSet::new();
@@ -1116,7 +1102,32 @@ fn write_room_index(root: &Path, index: &BTreeMap<i64, Vec<u8>>) -> anyhow::Resu
     Ok(())
 }
 
-/// The events that have CSR rows, by room.
+/// Merge a separate metadata record into its event, whose own record already
+/// holds newer metadata. Equal metadata needs no change. Anything else is an
+/// error: copying the older value back could undo a later change.
+fn merge_split_metadata(
+    metadata_of: &HashMap<NodeId, (String, Option<Value>)>,
+    node: &NodeId,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let Some((event_id, current)) = metadata_of.get(node) else {
+        bail!("it is not the metadata of any stored event either");
+    };
+    let leftover = Value::parse_bytes(bytes)
+        .map_err(|error| anyhow!("the separate metadata of {event_id} is not JSON: {error}"))?;
+    if !matches!(leftover, Value::Object(_)) {
+        bail!("the separate metadata of {event_id} is not a JSON object");
+    }
+    let fields = current.as_ref().map_or_else(
+        || vec!["(all)".to_owned()],
+        |current| differing_fields(current, &leftover),
+    );
+    if !fields.is_empty() {
+        bail!("the separate metadata of {event_id} differs from its record in {fields:?}");
+    }
+    Ok(())
+}
+
 /// The room of each previous event that is named but not stored, as when history
 /// was purged or never fetched. Synapse finds the events after such a gap through
 /// this locator, and backfills from there. If two rooms name one, the lower
@@ -1136,6 +1147,7 @@ fn missing_prev_locators(events: &[SourceEvent]) -> BTreeMap<NodeId, [u8; 16]> {
     missing
 }
 
+/// The events that have CSR rows, by room.
 fn events_by_room(events: &[SourceEvent]) -> BTreeMap<[u8; 16], Vec<&SourceEvent>> {
     let mut rooms: BTreeMap<[u8; 16], Vec<&SourceEvent>> = BTreeMap::new();
     for event in events.iter().filter(|event| event.auth.is_some()) {
