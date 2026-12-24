@@ -84,6 +84,32 @@ impl PackfileStorage {
         Self::open_read_only_omitting(base_dir, config, HashSet::new())
     }
 
+    /// [`Self::open_read_only_with_config`] for a pool whose policy names a
+    /// run-backed collection ([`crate::PoolPolicy::run_collection`]).
+    ///
+    /// This is a durable snapshot: it does not read the shared log. A worker
+    /// that must see committed writes uses
+    /// [`Self::open_read_committed_shared_with_run_collection`].
+    ///
+    /// # Errors
+    /// As [`Self::open_read_only_with_config`], and if the run store is
+    /// missing, damaged, or does not match `run`.
+    #[cfg(feature = "multi-reader")]
+    pub fn open_read_only_with_run_collection(
+        base_dir: PathBuf,
+        config: &RuntimeConfig,
+        run: super::RunCollectionConfig,
+    ) -> Result<Self, StorageError> {
+        let store =
+            Self::open_read_only_omitting(base_dir, config, HashSet::from([run.collection_id]))?;
+        store.configure_run_collection(run);
+        store.attach_run_binding(super::runs::RunBinding::open_read_only(
+            &store.base_dir,
+            run,
+        )?);
+        Ok(store)
+    }
+
     /// [`Self::open_read_only_with_config`] for a pool whose writer keeps
     /// `omitted_index_collections` out of its index.
     fn open_read_only_omitting(
@@ -366,15 +392,9 @@ impl PackfileStorage {
         config: &RuntimeConfig,
         run: super::RunCollectionConfig,
     ) -> Result<Self, StorageError> {
-        let store =
-            Self::open_read_only_omitting(base_dir, config, HashSet::from([run.collection_id]))?;
-        store.configure_run_collection(run);
-        // Attach before the overlay is built, so the overlay keeps every log
-        // entry these runs do not cover.
-        store.attach_run_binding(super::runs::RunBinding::open_read_only(
-            &store.base_dir,
-            run,
-        )?);
+        // The runs attach before the overlay is built, so the overlay keeps
+        // every log entry these runs do not cover.
+        let store = Self::open_read_only_with_run_collection(base_dir, config, run)?;
         store.enable_read_journal_shared(wal_path, pool)?;
         Ok(store)
     }

@@ -347,7 +347,6 @@ fn state_batches_split_under_the_budget_and_read_back() {
 #[test]
 fn homeserver_record_ids_are_distinct_and_fixed() {
     let ids = [
-        event_to_state_group_id(b"$event"),
         state_group_refcount_id(1),
         hamt_root_pointer_id(1),
         hamt_root_id(&[1; 32]),
@@ -362,5 +361,53 @@ fn homeserver_record_ids_are_distinct_and_fixed() {
     assert_eq!(distinct.len(), ids.len());
     // The stored form: BLAKE3 of the tagged input the adapter uses.
     let digest = blake3::hash(b"state_group_refcount:\0\0\0\0\0\0\0\x01");
-    assert_eq!(ids[1], digest.as_bytes()[..16]);
+    assert_eq!(ids[0], digest.as_bytes()[..16]);
+}
+
+#[test]
+fn a_state_group_refcount_names_its_group() {
+    let bytes = encode_state_group_refcount(7, 3);
+    assert_eq!(bytes[..8], 3_i64.to_be_bytes());
+    assert_eq!(bytes[8..], 7_i64.to_be_bytes());
+    assert_eq!(decode_state_group_refcount(7, &bytes).unwrap(), 3);
+    assert!(decode_state_group_refcount(8, &bytes).is_err());
+    assert!(decode_state_group_refcount(7, &bytes[..8]).is_err());
+    assert!(decode_state_group_refcount(7, &[]).is_err());
+}
+
+#[cfg(feature = "multi-reader")]
+#[test]
+fn a_snapshot_open_reads_the_homeserver_runs() {
+    let dir = std::env::temp_dir().join(format!("mtxdb-homeserver-runs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let runs = event_state_group_runs();
+    let key = event_record_id(b"$event");
+    let state = crate::DatabaseLayout::open(dir.clone())
+        .unwrap()
+        .pool_path(ShardType::State);
+    assert_eq!(homeserver_runs_on_disk(&state).unwrap(), None);
+
+    let db = crate::Database::open_with_policies(dir.clone(), homeserver_pool_policies()).unwrap();
+    let txn = db.begin_transaction();
+    let value = crate::NodeData::from_slice(&5_i64.to_be_bytes());
+    txn.put(ShardType::State, runs.collection_id, key, &value)
+        .unwrap();
+    txn.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    drop(db);
+
+    assert_eq!(homeserver_runs_on_disk(&state).unwrap(), Some(runs));
+    let config = crate::RuntimeConfig::default();
+    assert!(crate::PackfileStorage::open_read_only_with_config(state.clone(), &config).is_err());
+    let store =
+        crate::PackfileStorage::open_read_only_with_run_collection(state, &config, runs).unwrap();
+    let found = store
+        .get_read_committed(&runs.collection_id, &[key])
+        .unwrap();
+    assert_eq!(
+        found[0].as_ref().unwrap().bytes.as_ref(),
+        5_i64.to_be_bytes()
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

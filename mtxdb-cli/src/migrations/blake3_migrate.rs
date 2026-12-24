@@ -15,7 +15,10 @@ use mtxdb::csr_adjacency::{AppendDurability, CsrAdjacency, EventEdges};
 use mtxdb::event_record::{
     encode_event_record, EventRecord as StoredEventRecord, REASON_UNRECORDED,
 };
-use mtxdb::interop::Verdict;
+use mtxdb::interop::{
+    encode_state_group_refcount, event_state_group_runs, homeserver_pool_policies,
+    homeserver_runs_on_disk, state_group_refcount_id, Verdict,
+};
 use mtxdb::{
     Database, DatabaseLayout, DigestAlgorithm, NodeData, NodeId, PackfileStorage, ShardType,
     StorageEngine, COLLECTION_METADATA_RECORD_ID, MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_INTL,
@@ -141,6 +144,8 @@ fn old_auth_children_node_id(short_id: u32) -> NodeId {
     sha_node(&[b"authchain:children:", &short_id.to_be_bytes()])
 }
 
+/// Every live record of one pool. The run collection is not in the pool's
+/// index, so it is added by name when the store has it.
 fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
     let layout = DatabaseLayout::open_read_only(root.to_path_buf())
         .with_context(|| format!("opening source root {}", root.display()))?;
@@ -148,11 +153,24 @@ fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
     if !pool_path.is_dir() {
         return Ok(BTreeMap::new());
     }
-    let store =
-        PackfileStorage::open_read_committed_shared(pool_path, layout.shared_wal_path(), pool)
-            .with_context(|| format!("opening source {pool:?} pool read-only"))?;
+    let runs = homeserver_runs_on_disk(&pool_path)?;
+    let store = match runs {
+        Some(runs) => PackfileStorage::open_read_committed_shared_with_run_collection(
+            pool_path,
+            layout.shared_wal_path(),
+            pool,
+            crate::runtime_config(),
+            runs,
+        ),
+        None => {
+            PackfileStorage::open_read_committed_shared(pool_path, layout.shared_wal_path(), pool)
+        }
+    }
+    .with_context(|| format!("opening {pool:?} pool of {} read-only", root.display()))?;
     let mut collections = BTreeMap::new();
-    for collection in store.collection_ids() {
+    let mut ids = store.collection_ids();
+    ids.extend(runs.map(|runs| runs.collection_id));
+    for collection in ids {
         let mut records = BTreeMap::new();
         for entry in store.scan_collection(&collection)? {
             let (node, data) = entry?;
@@ -530,7 +548,8 @@ fn build_migration(
             .push((event.new_node, NodeData::from_slice(&event.room_collection)));
     }
 
-    // Flat KV: event_to_state_group, state_group_refcount, redaction.
+    // Old flat KV: event_to_state_group, state_group_refcount, redaction. The
+    // mapping moves to its own sorted-run collection.
     let flat_collection = flat_kv_collection();
     let old_flat = source_state_pool
         .get(&flat_collection)
@@ -540,6 +559,8 @@ fn build_migration(
     let ns_hex = hex::encode(namespace_digest(namespace));
     let mut state_groups: BTreeSet<i64> = old_index.keys().copied().collect();
     let mut new_flat_pairs: Vec<(NodeId, Vec<u8>)> = Vec::new();
+    let mut mappings: Vec<(NodeId, NodeData)> = Vec::new();
+    let mut references: BTreeMap<i64, i64> = BTreeMap::new();
 
     for event in &events {
         let old_key = format!("event_to_state_group:{ns_hex}:{}", event.event_id).into_bytes();
@@ -552,10 +573,10 @@ fn build_migration(
                 );
             }
             accounted_flat.insert(old_node);
-            let new_key = format!("event_to_state_group:{}", event.event_id).into_bytes();
-            let new_node = blake_node(&[&new_key]);
-            new_flat_pairs.push((new_node, value.clone()));
+            mappings.push((event.new_node, NodeData::from_slice(value)));
             let state_group = i64::from_be_bytes(value.as_slice().try_into().unwrap());
+            let count = references.entry(state_group).or_default();
+            *count = count.saturating_add(1);
             state_groups.insert(state_group);
         } else if !event.outlier && !event.rejected {
             bail!(
@@ -580,7 +601,12 @@ fn build_migration(
         }
     }
 
+    // The old server wrote a mapping and its count separately, so a crash could
+    // leave a count wrong. The mappings are complete, so count them again.
+    let mut wrong_counts = 0_usize;
     for state_group in &state_groups {
+        let count = references.get(state_group).copied().unwrap_or(0);
+        let mut old_count = 0;
         let mut old_key = format!("state_group_refcount:{ns_hex}:").into_bytes();
         old_key.extend_from_slice(&state_group.to_be_bytes());
         let old_node = sha_node(&[&old_key]);
@@ -589,11 +615,23 @@ fn build_migration(
                 bail!("state_group_refcount value for {state_group} is not 8 bytes");
             }
             accounted_flat.insert(old_node);
-            let mut new_key = b"state_group_refcount:".to_vec();
-            new_key.extend_from_slice(&state_group.to_be_bytes());
-            let new_node = blake_node(&[&new_key]);
-            new_flat_pairs.push((new_node, value.clone()));
+            old_count = i64::from_be_bytes(value.as_slice().try_into().unwrap());
         }
+        if old_count != count {
+            wrong_counts = wrong_counts.saturating_add(1);
+        }
+        if count > 0 {
+            new_flat_pairs.push((
+                state_group_refcount_id(*state_group),
+                encode_state_group_refcount(*state_group, count).to_vec(),
+            ));
+        }
+    }
+    if wrong_counts > 0 {
+        eprintln!("corrected the event count of {wrong_counts} state group(s)");
+    }
+    if !mappings.is_empty() {
+        state_writes.insert(event_state_group_runs().collection_id, mappings);
     }
     for old_node in old_flat.keys() {
         if !accounted_flat.contains(old_node) {
@@ -1008,13 +1046,38 @@ fn write_writes(db: &Database, pool: ShardType, writes: &Writes) -> anyhow::Resu
         if pairs.is_empty() {
             continue;
         }
-        engine.put_many(collection, pairs).map_err(|error| {
+        let written = if *collection == event_state_group_runs().collection_id {
+            put_in_transactions(db, pool, *collection, pairs)
+        } else {
+            engine
+                .put_many(collection, pairs)
+                .map(|_| ())
+                .map_err(|error| anyhow!("{error}"))
+        };
+        written.map_err(|error| {
             anyhow!(
                 "writing {:?} collection {}: {error}",
                 pool,
                 hex::encode(collection)
             )
         })?;
+    }
+    Ok(())
+}
+
+/// Write a sorted-run collection, which takes only transactional writes.
+fn put_in_transactions(
+    db: &Database,
+    pool: ShardType,
+    collection: [u8; 16],
+    pairs: &[(NodeId, NodeData)],
+) -> anyhow::Result<()> {
+    for chunk in pairs.chunks(10_000) {
+        let txn = db.begin_transaction();
+        for (node, data) in chunk {
+            txn.put(pool, collection, *node, data)?;
+        }
+        txn.commit().map_err(|error| anyhow!("{error}"))?;
     }
     Ok(())
 }
@@ -1304,7 +1367,7 @@ pub(crate) fn migrate(
         let _ = source_dag;
         let _ = source_state;
 
-        let db = Database::open(temp.clone())
+        let db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("creating destination {}: {error}", temp.display()))?;
         write_writes(&db, ShardType::EventDag, &dag_writes)?;
         write_writes(&db, ShardType::State, &state_writes)?;
@@ -1330,7 +1393,7 @@ pub(crate) fn migrate(
         drop(db);
 
         verify_destination(&temp, &dag_writes, &state_writes, &index, marker_node)?;
-        let verify_db = Database::open(temp.clone())
+        let verify_db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("reopening destination for CSR verification: {error}"))?;
         verify_csr(&verify_db, &events)?;
         drop(verify_db);

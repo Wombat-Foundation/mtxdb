@@ -20,9 +20,12 @@
 //! `rezzy` HAMT builder and encoding; this module owns only stable mtxdb
 //! collection/node identities and bounded publication helpers.
 
+use crate::database::PoolPolicies;
+use crate::packfile::storage::RunCollectionConfig;
 use crate::{
-    derive_group_full_id, derive_member_collection_id_from_group, storage::StorageError, ShardType,
-    MEMBER_NAMESPACE_EVNT, MEMBER_NAMESPACE_FLAG, MEMBER_NAMESPACE_STAT, MEMBER_NAMESPACE_STGP,
+    derive_collection_id, derive_group_full_id, derive_member_collection_id_from_group,
+    storage::StorageError, ShardType, MEMBER_NAMESPACE_EVNT, MEMBER_NAMESPACE_FLAG,
+    MEMBER_NAMESPACE_INTL, MEMBER_NAMESPACE_STAT, MEMBER_NAMESPACE_STGP,
 };
 
 /// Serialized `rezzy::hamt::RootHandle` length used by the server's state
@@ -302,10 +305,72 @@ fn homeserver_node_id(parts: &[&[u8]]) -> [u8; 16] {
     id
 }
 
-/// Node id of the flat-KV mapping an event to its state group.
+/// The State-pool collection mapping each event to its state group.
+///
+/// Records are keyed by [`event_record_id`]. The value is the state group as a
+/// big-endian `i64`. The collection lives in sorted runs, so it takes only
+/// transactional writes, and every open of the pool must configure it.
 #[must_use]
-pub fn event_to_state_group_id(event_id: &[u8]) -> [u8; 16] {
-    homeserver_node_id(&[b"event_to_state_group:", event_id])
+pub fn event_state_group_runs() -> RunCollectionConfig {
+    RunCollectionConfig {
+        collection_id: derive_collection_id(
+            Some(MEMBER_NAMESPACE_INTL),
+            b"sys:event-to-state-group",
+        ),
+        value_len: 8,
+    }
+}
+
+/// [`crate::matrix_pool_policies`] plus the homeserver's sorted-run collection.
+///
+/// A non-empty State pool that never had the collection refuses to open with
+/// these, so a converter must use them from the first open.
+#[must_use]
+pub fn homeserver_pool_policies() -> PoolPolicies {
+    let mut policies = crate::matrix_pool_policies();
+    policies.for_shard_mut(ShardType::State).run_collection = Some(event_state_group_runs());
+    policies
+}
+
+/// The homeserver's run collection, if the State pool at `pool_dir` has one.
+/// A tool that opens stores of either kind uses this to pick the right open.
+///
+/// # Errors
+/// Returns an error if the pool's `index.omitted` is damaged or unreadable.
+pub fn homeserver_runs_on_disk(
+    pool_dir: &std::path::Path,
+) -> std::io::Result<Option<RunCollectionConfig>> {
+    let runs = event_state_group_runs();
+    Ok(
+        crate::PackfileStorage::persisted_omits_collection(pool_dir, &runs.collection_id)?
+            .then_some(runs),
+    )
+}
+
+/// Encode a numbered state group's event reference count. The state group is
+/// repeated in the value so that the record's key can be recovered.
+#[must_use]
+pub fn encode_state_group_refcount(state_group: i64, count: i64) -> [u8; 16] {
+    let mut out = [0; 16];
+    out[..8].copy_from_slice(&count.to_be_bytes());
+    out[8..].copy_from_slice(&state_group.to_be_bytes());
+    out
+}
+
+/// Decode the count stored for `state_group`.
+///
+/// # Errors
+/// Returns [`StorageError::Corrupt`] if the record has another length or names
+/// another state group.
+pub fn decode_state_group_refcount(state_group: i64, bytes: &[u8]) -> Result<i64, StorageError> {
+    match bytes.as_chunks::<8>() {
+        ([count, group], []) if i64::from_be_bytes(*group) == state_group => {
+            Ok(i64::from_be_bytes(*count))
+        }
+        _ => Err(StorageError::Corrupt(format!(
+            "invalid reference count record for state group {state_group}"
+        ))),
+    }
 }
 
 /// Node id of a numbered state group's event reference count.

@@ -249,7 +249,8 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
     }
     let mut v11_refcount = format!("state_group_refcount:{ns_hex}:").into_bytes();
     v11_refcount.extend_from_slice(&12_i64.to_be_bytes());
-    put_old_flat(&db, &v11_refcount, &1_i64.to_be_bytes());
+    // A count the old server got wrong.
+    put_old_flat(&db, &v11_refcount, &5_i64.to_be_bytes());
     db.pool(ShardType::State).sync().unwrap();
     drop(db);
 
@@ -269,10 +270,13 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
         ShardType::EventDag,
     )
     .unwrap();
-    let state = PackfileStorage::open_read_committed_shared(
+    let runs = mtxdb::interop::event_state_group_runs();
+    let state = PackfileStorage::open_read_committed_shared_with_run_collection(
         layout.pool_path(ShardType::State),
         layout.shared_wal_path(),
         ShardType::State,
+        crate::runtime_config(),
+        runs,
     )
     .unwrap();
 
@@ -312,17 +316,26 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
     assert_eq!(locator.bytes.as_ref(), message_room.as_slice());
 
     let flat_collection = derive_collection_id(Some(mtxdb::MEMBER_NAMESPACE_INTL), b"sys:flat-kv");
-    let mapping_key = format!("event_to_state_group:{message_id}").into_bytes();
-    let mapping_node = blake3_node(&[&mapping_key]);
     let mapping = state
-        .get_read_committed(&flat_collection, &[mapping_node])
+        .get_read_committed(&runs.collection_id, &[message_node])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapping.bytes.as_ref(), 12_i64.to_be_bytes());
+    let count = state
+        .get_read_committed(
+            &flat_collection,
+            &[mtxdb::interop::state_group_refcount_id(12)],
+        )
         .unwrap()
         .pop()
         .unwrap()
         .unwrap();
     assert_eq!(
-        i64::from_be_bytes(mapping.bytes.as_ref().try_into().unwrap()),
-        12
+        mtxdb::interop::decode_state_group_refcount(12, &count.bytes).unwrap(),
+        1,
+        "the count comes from the mappings"
     );
 
     let marker_node = blake3_node(&[b"mtxdb:format"]);
@@ -494,10 +507,13 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
-    let state = PackfileStorage::open_read_committed_shared(
+    let runs = mtxdb::interop::event_state_group_runs();
+    let state = PackfileStorage::open_read_committed_shared_with_run_collection(
         layout.pool_path(ShardType::State),
         layout.shared_wal_path(),
         ShardType::State,
+        crate::runtime_config(),
+        runs,
     )
     .unwrap();
     assert_eq!(
@@ -593,7 +609,8 @@ fn converted_events_keep_their_auth_edges() {
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
 
-    let db = Database::open(dest).unwrap();
+    let db =
+        Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
     let record = |room: &str, event_id: &str, prev: &[&str], auth: &[&str]| {
         mtxdb::csr_adjacency::CsrAdjacency::for_collection(&event_collection(room)).record_events(
             &db,
@@ -737,7 +754,8 @@ fn rejected_events_convert_and_old_auth_is_checked() {
         ("$gone:x", &["$create:x"]),
     ]);
     result.unwrap();
-    let db = Database::open(dest).unwrap();
+    let db =
+        Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
     let adjacency =
         mtxdb::csr_adjacency::CsrAdjacency::for_collection(&event_collection(canonical_room));
     assert_eq!(

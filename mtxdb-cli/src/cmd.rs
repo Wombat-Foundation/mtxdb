@@ -947,7 +947,16 @@ fn compression_override() -> anyhow::Result<Option<bool>> {
 }
 
 /// Open a writable pool with the CLI's resolved runtime config.
+///
+/// This opens the pool on its own, outside its database, so it cannot keep a
+/// sorted-run collection up to date and refuses a pool that has one.
 fn open_pool(dir: PathBuf) -> io::Result<PackfileStorage> {
+    if mtxdb::interop::homeserver_runs_on_disk(&dir)?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this pool keeps its event-to-state-group map in sorted runs, which this command cannot write to yet",
+        ));
+    }
     if let Some(compress) = compression_override()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
     {
@@ -967,7 +976,16 @@ fn open_pool(dir: PathBuf) -> io::Result<PackfileStorage> {
 
 /// Open a read-only pool with the CLI's resolved runtime config.
 fn open_pool_read_only(dir: PathBuf) -> io::Result<PackfileStorage> {
-    PackfileStorage::open_read_only_with_config(dir, crate::runtime_config())
+    match mtxdb::interop::homeserver_runs_on_disk(&dir)? {
+        Some(runs) => {
+            PackfileStorage::open_read_only_with_run_collection(dir, crate::runtime_config(), runs)
+                .map_err(|error| match error {
+                    mtxdb::storage::StorageError::Io(error) => error,
+                    error => io::Error::other(error.to_string()),
+                })
+        }
+        None => PackfileStorage::open_read_only_with_config(dir, crate::runtime_config()),
+    }
 }
 
 /// Open a shared-WAL database with the Matrix pool policies and CLI runtime
@@ -975,6 +993,11 @@ fn open_pool_read_only(dir: PathBuf) -> io::Result<PackfileStorage> {
 /// controlled format/performance comparisons; unset keeps the Matrix defaults.
 fn open_database(dir: PathBuf) -> anyhow::Result<Database> {
     let mut policies = mtxdb::matrix_pool_policies();
+    if dir.is_dir() {
+        let state = DatabaseLayout::open_read_only(dir.clone())?.pool_path(ShardType::State);
+        policies.for_shard_mut(ShardType::State).run_collection =
+            mtxdb::interop::homeserver_runs_on_disk(&state)?;
+    }
     if let Some(compress) = compression_override()? {
         for shard in ShardType::ALL {
             policies.for_shard_mut(shard).compress = compress;
@@ -17723,11 +17746,18 @@ fn cmd_auth_check(
     let graph_layout = DatabaseLayout::open_read_only(layout.root().to_path_buf())?;
     let mut graph_pools = Vec::with_capacity(ShardType::ALL.len());
     for shard_type in ShardType::ALL {
-        let pool = PackfileStorage::open_read_committed_shared(
-            pool_dir(&graph_layout, shard_type)?,
-            graph_layout.shared_wal_path(),
-            shard_type,
-        )
+        let dir = pool_dir(&graph_layout, shard_type)?;
+        let wal = graph_layout.shared_wal_path();
+        let pool = match mtxdb::interop::homeserver_runs_on_disk(&dir)? {
+            Some(runs) => PackfileStorage::open_read_committed_shared_with_run_collection(
+                dir,
+                wal,
+                shard_type,
+                crate::runtime_config(),
+                runs,
+            ),
+            None => PackfileStorage::open_read_committed_shared(dir, wal, shard_type),
+        }
         .with_context(|| {
             format!(
                 "auth-check requires a readable shared WAL (multi-reader read-committed path); opening the {shard_type:?} pool for adjacency reads"
