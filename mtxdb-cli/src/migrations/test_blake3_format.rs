@@ -766,10 +766,10 @@ fn state_dag_events_take_their_auth_events_from_the_metadata() {
     let metadata = Value::parse_bytes(br#"{"calculated_auth_event_ids":["$a","$b"]}"#).unwrap();
     assert_eq!(
         event_auth_ids(5, Some(&metadata), &body, "!room").unwrap(),
-        ["$a", "$b"]
+        Some(vec!["$a".to_owned(), "$b".to_owned()])
     );
-    // Missing calculated events are an error, not an event without auth events.
-    assert!(event_auth_ids(5, None, &body, "!room").is_err());
+    // Never calculated is not the same as having no auth events.
+    assert_eq!(event_auth_ids(5, None, &body, "!room").unwrap(), None);
 
     // Other formats read the body, plus the create event it leaves out.
     let body = Value::parse_bytes(
@@ -778,6 +778,6 @@ fn state_dag_events_take_their_auth_events_from_the_metadata() {
     .unwrap();
     assert_eq!(
         event_auth_ids(4, None, &body, "!create").unwrap(),
-        ["$a", "$create"]
+        Some(vec!["$a".to_owned(), "$create".to_owned()])
     );
 }

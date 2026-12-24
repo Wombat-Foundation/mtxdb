@@ -321,7 +321,9 @@ struct SourceEvent {
     rejected: bool,
     outlier: bool,
     prev: Vec<String>,
-    auth: Vec<String>,
+    /// `None` for a rejected state DAG event whose auth events were never
+    /// calculated. Synapse records no edges for it.
+    auth: Option<Vec<String>>,
     redacts: Vec<String>,
 }
 
@@ -448,6 +450,9 @@ fn build_migration(
                 &room_id,
             )
             .map_err(|error| anyhow!("event {event_id}: {error}"))?;
+            if auth.is_none() && rejected_code.is_none() {
+                bail!("state DAG event {event_id} has no calculated auth events");
+            }
             let mut redacts = Vec::new();
             if let Some(id) = body_value.get("redacts").and_then(Value::as_str) {
                 redacts.push(id.to_owned());
@@ -834,20 +839,21 @@ fn convert_state_collection(
     Ok(())
 }
 
-/// The event's direct auth events, exactly as Synapse writes them.
+/// The event's direct auth events, exactly as Synapse writes them. `None` if it is
+/// a state DAG event whose auth events were never calculated.
 pub(crate) fn event_auth_ids(
     format_version: i32,
     metadata: Option<&Value>,
     body: &Value,
     room_id: &str,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Option<Vec<String>>> {
     if format_version == crate::auth_check::MSC4242_FORMAT_VERSION {
         // State DAG events name no auth events. Synapse calculates them when it
         // receives the event and keeps them in the metadata.
-        let Some(Value::Array(ids)) =
-            metadata.and_then(|metadata| metadata.get("calculated_auth_event_ids"))
-        else {
-            bail!("state DAG event has no calculated auth events");
+        let ids = match metadata.and_then(|value| value.get("calculated_auth_event_ids")) {
+            None => return Ok(None),
+            Some(Value::Array(ids)) => ids,
+            Some(_) => bail!("calculated_auth_event_ids is not a list"),
         };
         return ids
             .iter()
@@ -856,15 +862,16 @@ pub(crate) fn event_auth_ids(
                     .map(str::to_owned)
                     .ok_or_else(|| anyhow!("a calculated auth event is not a string"))
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<String>>>()
+            .map(Some);
     }
     // Only rooms named after their create event have no server part. Their events
     // leave that auth event out of the body.
     let auth_version = if room_id.contains(':') { "11" } else { "12" };
-    Ok(crate::auth_check::authoritative_auth_ids(
+    Ok(Some(crate::auth_check::authoritative_auth_ids(
         body,
         auth_version,
-    ))
+    )))
 }
 
 /// The short ids in an old auth-chain edge or children record.
@@ -981,7 +988,7 @@ fn check_auth_collection(
         let Some(old) = old_auth.get(event.event_id.as_str()) else {
             continue;
         };
-        if *old != event.auth.iter().map(String::as_str).collect() {
+        if *old != event.auth.iter().flatten().map(String::as_str).collect() {
             wrong.push(&event.event_id);
         }
     }
@@ -1043,9 +1050,10 @@ fn write_room_index(root: &Path, index: &BTreeMap<i64, Vec<u8>>) -> anyhow::Resu
     Ok(())
 }
 
+/// The events that have CSR rows, by room.
 fn events_by_room(events: &[SourceEvent]) -> BTreeMap<[u8; 16], Vec<&SourceEvent>> {
     let mut rooms: BTreeMap<[u8; 16], Vec<&SourceEvent>> = BTreeMap::new();
-    for event in events {
+    for event in events.iter().filter(|event| event.auth.is_some()) {
         rooms.entry(event.room_collection).or_default().push(event);
     }
     rooms
@@ -1059,7 +1067,7 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
             .collect();
         let auths: Vec<Vec<&str>> = room_events
             .iter()
-            .map(|event| event.auth.iter().map(String::as_str).collect())
+            .map(|event| event.auth.iter().flatten().map(String::as_str).collect())
             .collect();
         // The live server writes the same rows: a rejected event has auth
         // edges but no `prev` row, which a later acceptance can still add.
@@ -1087,7 +1095,9 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
 
 /// Read every event's CSR rows back and compare them with its body.
 fn verify_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
-    let ids = |list: &[String]| -> BTreeSet<String> { list.iter().cloned().collect() };
+    fn ids(list: &[String]) -> BTreeSet<String> {
+        list.iter().cloned().collect()
+    }
     for (collection, room_events) in events_by_room(events) {
         let adjacency = CsrAdjacency::for_collection(&collection);
         let report = adjacency.verify(db).map_err(|error| {
@@ -1108,7 +1118,7 @@ fn verify_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
             let prev = adjacency.prev_of(db, &event.event_id).map_err(read)?;
             let auth = adjacency.auth_of(db, &event.event_id).map_err(read)?;
             if prev.as_deref().map(ids) != (!event.rejected).then(|| ids(&event.prev))
-                || auth.as_deref().map(ids) != Some(ids(&event.auth))
+                || auth.as_deref().map(ids) != event.auth.as_deref().map(ids)
             {
                 bail!("the CSR rows of {} differ from its body", event.event_id);
             }
