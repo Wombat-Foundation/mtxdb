@@ -24,6 +24,10 @@ use crate::template::{derive_collection_id, MEMBER_NAMESPACE_INTL};
 
 const ENTRY_MAGIC: [u8; 4] = *b"EDLG";
 const ENTRY_VERSION: u8 = 1;
+/// Entry flag: a relation follows.
+const FLAG_RELATION: u8 = 1;
+/// Entry flag: the event's `prev` edges are unknown, not empty.
+const FLAG_NO_PREV: u8 = 2;
 const COUNTER_ID: NodeId = *b"MTXD-EDGELOG-CNT";
 const PRUNED_ID: NodeId = *b"MTXD-EDGELOG-PRN";
 const ENTRY_PREFIX: [u8; 8] = *b"EDGELOG1";
@@ -45,8 +49,8 @@ pub struct LoggedEvent {
     pub scope: [u8; 16],
     /// The event id.
     pub event_id: String,
-    /// The event's `prev_events`.
-    pub prev: Vec<String>,
+    /// The event's `prev_events`, or `None` if they were not recorded.
+    pub prev: Option<Vec<String>>,
     /// The event's `auth_events`.
     pub auth: Vec<String>,
     /// The event's relation, as `(target, rel_type)`, if it has one.
@@ -113,12 +117,17 @@ fn encode(event: &LoggedEvent) -> Result<Vec<u8>, StorageError> {
     out.push(ENTRY_VERSION);
     out.extend_from_slice(&event.scope);
     put_str(&mut out, &event.event_id)?;
-    put_list(&mut out, &event.prev)?;
+    put_list(&mut out, event.prev.as_deref().unwrap_or_default())?;
     put_list(&mut out, &event.auth)?;
+    let no_prev = if event.prev.is_none() {
+        FLAG_NO_PREV
+    } else {
+        0
+    };
     match &event.relation {
-        None => out.push(0),
+        None => out.push(no_prev),
         Some((target, rel_type)) => {
-            out.push(1);
+            out.push(no_prev | FLAG_RELATION);
             put_str(&mut out, target)?;
             put_str(&mut out, rel_type)?;
         }
@@ -175,15 +184,20 @@ fn decode(bytes: &[u8]) -> Result<LoggedEvent, StorageError> {
     let event_id = cursor.string()?;
     let prev = cursor.list()?;
     let auth = cursor.list()?;
-    let relation = match cursor.take(1)?[0] {
-        0 => None,
-        1 => Some((cursor.string()?, cursor.string()?)),
-        _ => return Err(StorageError::Corrupt("edge log relation flag".to_owned())),
+    let flags = cursor.take(1)?[0];
+    let no_prev = flags & FLAG_NO_PREV != 0;
+    if flags & !(FLAG_RELATION | FLAG_NO_PREV) != 0 || (no_prev && !prev.is_empty()) {
+        return Err(StorageError::Corrupt("edge log entry flags".to_owned()));
+    }
+    let relation = if flags & FLAG_RELATION == 0 {
+        None
+    } else {
+        Some((cursor.string()?, cursor.string()?))
     };
     Ok(LoggedEvent {
         scope,
         event_id,
-        prev,
+        prev: (!no_prev).then_some(prev),
         auth,
         relation,
     })
@@ -244,7 +258,7 @@ impl EdgeLog {
         let marker = LoggedEvent {
             scope,
             event_id: format!("{PURGE_EVENT_PREFIX}{token:016x}"),
-            prev: Vec::new(),
+            prev: Some(Vec::new()),
             auth: Vec::new(),
             relation: None,
         };
@@ -254,7 +268,7 @@ impl EdgeLog {
 
     pub(crate) fn is_scope_purge(event: &LoggedEvent) -> bool {
         (event.event_id == PURGE_EVENT_ID || Self::purge_token(event).is_some())
-            && event.prev.is_empty()
+            && event.prev.as_ref().is_some_and(Vec::is_empty)
             && event.auth.is_empty()
             && event.relation.is_none()
     }
@@ -496,7 +510,7 @@ mod tests {
         LoggedEvent {
             scope: [room; 16],
             event_id: id.to_owned(),
-            prev: prev.iter().map(|p| (*p).to_owned()).collect(),
+            prev: Some(prev.iter().map(|p| (*p).to_owned()).collect()),
             auth: vec!["$create".to_owned()],
             relation: None,
         }
@@ -506,7 +520,13 @@ mod tests {
     fn entries_round_trip_including_a_relation() {
         let mut with_relation = event(1, "$react", &["$msg"]);
         with_relation.relation = Some(("$msg".to_owned(), "m.annotation".to_owned()));
+        let without_prev = |event: LoggedEvent| LoggedEvent {
+            prev: None,
+            ..event
+        };
         for original in [
+            without_prev(event(1, "$rejected", &[])),
+            without_prev(with_relation.clone()),
             event(1, "$a", &[]),
             event(2, "$b", &["$a", "$c"]),
             with_relation,

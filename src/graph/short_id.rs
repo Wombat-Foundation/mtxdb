@@ -581,20 +581,36 @@ impl ShortIdIndex {
         db: &R,
         key: &[u8],
     ) -> Result<Option<u32>, StorageError> {
-        let records = db.read_nodes(self.pool, &self.collection_id, &[forward_id(key)])?;
-        match records.into_iter().next().flatten() {
-            None => Ok(None),
-            Some(record) => {
+        Ok(self.lookup_batch(db, &[key])?.pop().flatten())
+    }
+
+    /// [`Self::lookup`] for several keys in one read, in order.
+    ///
+    /// # Errors
+    /// As [`Self::lookup`].
+    pub fn lookup_batch<R: GraphReader + ?Sized>(
+        &self,
+        db: &R,
+        keys: &[&[u8]],
+    ) -> Result<Vec<Option<u32>>, StorageError> {
+        let ids: Vec<NodeId> = keys.iter().map(|key| forward_id(key)).collect();
+        db.read_nodes(self.pool, &self.collection_id, &ids)?
+            .into_iter()
+            .zip(keys)
+            .map(|(record, key)| {
+                let Some(record) = record else {
+                    return Ok(None);
+                };
                 let forward = decode_forward(&record.bytes)?;
-                if forward.key == key {
+                if forward.key == *key {
                     Ok(Some(forward.short_id))
                 } else {
                     Err(StorageError::Collision(
                         "short-id key hash collision between different keys".to_owned(),
                     ))
                 }
-            }
-        }
+            })
+            .collect()
     }
 
     /// Record several owners in **one** transaction.

@@ -160,6 +160,35 @@ pub struct EventRecord<'a> {
     pub relation: Option<RelationRef<'a>>,
 }
 
+/// An event's edges, any of which may not be known yet.
+///
+/// Rows never change once written, so a caller that must not commit to an
+/// event's `prev` edges (a rejected event, which may later be accepted) leaves
+/// them out rather than recording an empty list. They can be added by a later
+/// record of the same event.
+#[derive(Debug, Clone, Copy)]
+pub struct EventEdges<'a> {
+    /// The event id.
+    pub event_id: &'a str,
+    /// The event's `prev_events`, or `None` to leave them unrecorded.
+    pub prev: Option<&'a [&'a str]>,
+    /// The event's `auth_events`.
+    pub auth: &'a [&'a str],
+    /// The event's relation, if it is known.
+    pub relation: Option<RelationRef<'a>>,
+}
+
+impl<'a> From<EventRecord<'a>> for EventEdges<'a> {
+    fn from(event: EventRecord<'a>) -> Self {
+        Self {
+            event_id: event.event_id,
+            prev: Some(event.prev),
+            auth: event.auth,
+            relation: event.relation,
+        }
+    }
+}
+
 /// Result of [`CsrAdjacency::verify`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdjacencyVerifyReport {
@@ -442,7 +471,7 @@ impl CsrAdjacency {
         events: &[EventRecord<'_>],
         durability: AppendDurability,
     ) -> Result<Vec<u32>, StorageError> {
-        self.record_events_inner(db, events, durability, None)
+        self.record_edges(db, None, &as_edges(events), durability)
     }
 
     /// [`Self::record_events_with`], also writing the events' edges to the
@@ -470,15 +499,25 @@ impl CsrAdjacency {
         events: &[EventRecord<'_>],
         durability: AppendDurability,
     ) -> Result<Vec<u32>, StorageError> {
-        self.record_events_inner(db, events, durability, Some(log))
+        self.record_edges(db, Some(log), &as_edges(events), durability)
     }
 
-    fn record_events_inner(
+    /// [`Self::record_events_logged`] for events whose `prev` edges may be
+    /// unknown (see [`EventEdges`]); without a `log` it is
+    /// [`Self::record_events_with`].
+    ///
+    /// An event recorded without `prev` has no `PREV` row, so
+    /// [`Self::prev_of`] returns `None` for it, and it is not listed among its
+    /// parents' children.
+    ///
+    /// # Errors
+    /// As [`Self::record_events_logged`].
+    pub fn record_edges(
         &self,
         db: &Database,
-        events: &[EventRecord<'_>],
-        durability: AppendDurability,
         log: Option<&EdgeLog>,
+        events: &[EventEdges<'_>],
+        durability: AppendDurability,
     ) -> Result<Vec<u32>, StorageError> {
         let store = self.store(db);
         if events.is_empty() {
@@ -519,7 +558,7 @@ impl CsrAdjacency {
             let mut prev_pairs: Vec<(u32, u32)> = Vec::new();
             for (event, &start) in prepared.iter().zip(&starts) {
                 let first = start.saturating_add(1);
-                for offset in 0..event.prev.len() {
+                for offset in 0..event.families[0].as_ref().map_or(0, Vec::len) {
                     prev_pairs.push((ids[start], ids[first.saturating_add(offset)]));
                 }
             }
@@ -536,7 +575,9 @@ impl CsrAdjacency {
                         .map(|event| LoggedEvent {
                             scope,
                             event_id: event.event_id.to_owned(),
-                            prev: event.prev.iter().map(|p| (*p).to_owned()).collect(),
+                            prev: event
+                                .prev
+                                .map(|prev| prev.iter().map(|p| (*p).to_owned()).collect()),
                             auth: event.auth.iter().map(|a| (*a).to_owned()).collect(),
                             relation: event
                                 .relation
@@ -818,7 +859,7 @@ impl CsrAdjacency {
     fn prepare_events<'a>(
         &self,
         db: &Database,
-        events: &[EventRecord<'a>],
+        events: &[EventEdges<'a>],
     ) -> Result<Vec<PreparedEvent<'a>>, StorageError> {
         let mut kinds: HashMap<&str, u16> = HashMap::new();
         let mut prepared = Vec::with_capacity(events.len());
@@ -832,26 +873,19 @@ impl CsrAdjacency {
                         kinds.insert(relation.rel_type, kind);
                         kind
                     };
-                    vec![EdgeKey {
+                    Some(vec![EdgeKey {
                         target: relation.target.as_bytes(),
                         kind,
-                    }]
+                    }])
                 }
-                None => Vec::new(),
+                None => None,
+            };
+            let plain = |ids: &[&'a str]| -> Vec<EdgeKey<'a>> {
+                ids.iter().map(|id| EdgeKey::plain(id.as_bytes())).collect()
             };
             prepared.push(PreparedEvent {
                 owner: event.event_id.as_bytes(),
-                prev: event
-                    .prev
-                    .iter()
-                    .map(|id| EdgeKey::plain(id.as_bytes()))
-                    .collect(),
-                auth: event
-                    .auth
-                    .iter()
-                    .map(|id| EdgeKey::plain(id.as_bytes()))
-                    .collect(),
-                relation,
+                families: [event.prev.map(plain), Some(plain(event.auth)), relation],
             });
         }
         Ok(prepared)
@@ -894,17 +928,16 @@ impl CsrAdjacency {
         owner_ids: &HashMap<&[u8], u32>,
         stored: &StoredRows,
     ) -> Result<(), StorageError> {
-        let mut claims: HashMap<&[u8], Vec<ClaimedEdges>> = HashMap::new();
+        let mut claims: HashMap<&[u8], [Option<ClaimedEdges>; 3]> = HashMap::new();
         for event in prepared {
-            let wanted = [
-                event_key_set(&event.prev),
-                event_key_set(&event.auth),
-                event_key_set(&event.relation),
-            ];
+            let wanted = event
+                .families
+                .each_ref()
+                .map(|edges| edges.as_deref().map(event_key_set));
             if let Some(claim) = claims.get_mut(event.owner) {
                 claim_again(claim, &wanted)?;
             } else {
-                claims.insert(event.owner, wanted.to_vec());
+                claims.insert(event.owner, wanted.clone());
             }
             if let Some(owner) = owner_ids.get(event.owner).copied() {
                 self.check_stored(db, stored, owner, &wanted)?;
@@ -919,21 +952,19 @@ impl CsrAdjacency {
         db: &Database,
         stored: &StoredRows,
         owner: u32,
-        wanted: &[ClaimedEdges; 3],
+        wanted: &[Option<ClaimedEdges>; 3],
     ) -> Result<(), StorageError> {
         for (index, family) in FAMILIES.iter().enumerate() {
+            // Edges the caller does not know contradict nothing.
+            let Some(requested) = &wanted[index] else {
+                continue;
+            };
             let Some(stored_edges) = stored.get(&(family.id, owner)) else {
                 continue;
             };
             let stored_set = self.resolve_row(db, stored_edges)?;
-            let requested = &wanted[index];
-            // Relations are add-only and absent means "unknown".
-            let conflicts = if family.typed {
-                !requested.is_empty() && !stored_set.is_empty() && stored_set != *requested
-            } else {
-                stored_set != *requested
-            };
-            if conflicts {
+            // An empty relations row means "unknown", so it can be added to.
+            if stored_set != *requested && !(family.typed && stored_set.is_empty()) {
                 return Err(StorageError::Collision(DIFFERS_FROM_RECORDED.to_owned()));
             }
         }
@@ -971,6 +1002,19 @@ impl CsrAdjacency {
         self.events.lookup(db, event_id.as_bytes())
     }
 
+    /// [`Self::short_id`] for several events in one read, in order.
+    ///
+    /// # Errors
+    /// Returns an error on a read failure.
+    pub fn short_ids<R: GraphReader + ?Sized>(
+        &self,
+        db: &R,
+        event_ids: &[&str],
+    ) -> Result<Vec<Option<u32>>, StorageError> {
+        let keys: Vec<&[u8]> = event_ids.iter().map(|id| id.as_bytes()).collect();
+        self.events.lookup_batch(db, &keys)
+    }
+
     /// Resolve room-local short ids back to event ids; `None` for an unknown
     /// id.
     ///
@@ -996,7 +1040,8 @@ impl CsrAdjacency {
             .collect()
     }
 
-    /// The event's `prev_events`, or `None` if the event was never recorded.
+    /// The event's `prev_events`, or `None` if they were never recorded (see
+    /// [`EventEdges`] for an event recorded without them).
     ///
     /// # Errors
     /// Returns an error on a read failure or a corrupt record.
@@ -1019,6 +1064,27 @@ impl CsrAdjacency {
         event_id: &str,
     ) -> Result<Option<Vec<String>>, StorageError> {
         self.targets_of(db, event_id, AUTH)
+    }
+
+    /// The stored `AUTH` targets of each of `short_ids`, in order, from one
+    /// store read. `None` marks an id whose auth edges were never recorded,
+    /// which is a gap; an event with no auth events has an empty list.
+    ///
+    /// # Errors
+    /// Returns an error on a read failure or a corrupt segment.
+    pub fn auth_targets_batch<R: GraphReader + ?Sized>(
+        &self,
+        db: &R,
+        short_ids: &[u32],
+    ) -> Result<Vec<Option<Vec<u32>>>, StorageError> {
+        let keys: Vec<(EdgeFamily, u32)> = short_ids.iter().map(|&id| (AUTH, id)).collect();
+        Ok(self
+            .store(db)
+            .read_rows(self.scope(), &keys)
+            .map_err(StorageError::Io)?
+            .into_iter()
+            .map(|row| row.map(|edges| edges.into_iter().map(|edge| edge.target).collect()))
+            .collect())
     }
 
     /// The raw edge list of `short_id` in `family`, as stored in the CSR.
@@ -1420,43 +1486,33 @@ impl CsrAdjacency {
 
 struct PreparedEvent<'a> {
     owner: &'a [u8],
-    prev: Vec<EdgeKey<'a>>,
-    auth: Vec<EdgeKey<'a>>,
-    relation: Vec<EdgeKey<'a>>,
+    /// The edges of each of [`FAMILIES`], or `None` where they are not known.
+    families: [Option<Vec<EdgeKey<'a>>>; 3],
+}
+
+fn as_edges<'a>(events: &[EventRecord<'a>]) -> Vec<EventEdges<'a>> {
+    events.iter().copied().map(EventEdges::from).collect()
 }
 
 /// Stored rows of the batch's owners, by `(family id, owner)`.
 type StoredRows = HashMap<(u16, u32), Vec<Edge>>;
 
-impl<'a> PreparedEvent<'a> {
-    /// The edge keys of the family at `index` in [`FAMILIES`].
-    fn family_keys(&self, index: usize) -> &[EdgeKey<'a>] {
-        match index {
-            0 => &self.prev,
-            1 => &self.auth,
-            _ => &self.relation,
-        }
-    }
-}
-
 const DIFFERS_FROM_RECORDED: &str = "short-id edge list differs from the recorded one";
 const DIFFERS_IN_BATCH: &str = "short-id edge list differs from one already in this batch";
 
 /// Fold a repeated owner's edges into what the batch already claimed for it.
-fn claim_again(claim: &mut [ClaimedEdges], wanted: &[ClaimedEdges; 3]) -> Result<(), StorageError> {
-    for (index, family) in FAMILIES.iter().enumerate() {
-        if family.typed {
-            // Relations are add-only: an absent relation (a redacted copy) does
-            // not contradict an observed one.
-            if !claim[index].is_empty()
-                && !wanted[index].is_empty()
-                && claim[index] != wanted[index]
-            {
-                return Err(StorageError::Collision(DIFFERS_IN_BATCH.to_owned()));
-            }
-            claim[index].extend(wanted[index].iter().cloned());
-        } else if claim[index] != wanted[index] {
-            return Err(StorageError::Collision(DIFFERS_IN_BATCH.to_owned()));
+fn claim_again(
+    claim: &mut [Option<ClaimedEdges>; 3],
+    wanted: &[Option<ClaimedEdges>; 3],
+) -> Result<(), StorageError> {
+    for (claimed, wanted) in claim.iter_mut().zip(wanted) {
+        match (&claimed, wanted) {
+            // Edges one copy does not know (a redacted copy's relation, a
+            // rejected copy's `prev`) do not contradict the other's.
+            (_, None) => {}
+            (None, Some(_)) => claimed.clone_from(wanted),
+            (Some(known), Some(wanted)) if known == wanted => {}
+            _ => return Err(StorageError::Collision(DIFFERS_IN_BATCH.to_owned())),
         }
     }
     Ok(())
@@ -1469,7 +1525,7 @@ fn batch_keys<'a>(prepared: &[PreparedEvent<'a>]) -> (Vec<&'a [u8]>, Vec<usize>)
     for event in prepared {
         starts.push(keys.len());
         keys.push(event.owner);
-        for family in [&event.prev, &event.auth, &event.relation] {
+        for family in event.families.iter().flatten() {
             keys.extend(family.iter().map(|edge| edge.target));
         }
     }
@@ -1490,19 +1546,19 @@ fn merge_batch(
         let owner = ids[start];
         owners.push(owner);
         let mut cursor = start.saturating_add(1);
-        for (index, family) in FAMILIES.iter().enumerate() {
+        for (family, edges) in FAMILIES.iter().zip(&event.families) {
+            // Unknown edges get no row, so they can be added later and a
+            // stored row is never contradicted.
+            let Some(edges) = edges else {
+                continue;
+            };
             let mut wanted: BTreeSet<Edge> = BTreeSet::new();
-            for edge in event.family_keys(index) {
+            for edge in edges {
                 wanted.insert(Edge {
                     target: ids[cursor],
                     kind: edge.kind,
                 });
                 cursor = cursor.saturating_add(1);
-            }
-            // No relation known means no relations row, so a relation can be
-            // added later and a stored one is never contradicted.
-            if family.id == RELATIONS.id && wanted.is_empty() {
-                continue;
             }
             let list: Vec<Edge> = wanted.into_iter().collect();
             merge_row(stored, *family, owner, list, &mut changed_rows)?;
@@ -1523,11 +1579,11 @@ fn merge_row(
     let key = (family.id, owner);
     if let Some(stored_edges) = stored.get(&key) {
         if family.typed {
-            if !list.is_empty() && !stored_edges.is_empty() && *stored_edges != list {
-                return Err(StorageError::Collision(DIFFERS_FROM_RECORDED.to_owned()));
-            }
-            if list.is_empty() || !stored_edges.is_empty() {
+            if *stored_edges == list {
                 return Ok(());
+            }
+            if !stored_edges.is_empty() {
+                return Err(StorageError::Collision(DIFFERS_FROM_RECORDED.to_owned()));
             }
         } else if *stored_edges != list {
             return Err(StorageError::Collision(DIFFERS_FROM_RECORDED.to_owned()));
@@ -2018,21 +2074,26 @@ fn replay_edge_log_run(
     if run.is_empty() {
         return Ok(0);
     }
-    let prevs: Vec<Vec<&str>> = run
+    let prevs: Vec<Option<Vec<&str>>> = run
         .iter()
-        .map(|event| event.prev.iter().map(String::as_str).collect())
+        .map(|event| {
+            event
+                .prev
+                .as_ref()
+                .map(|prev| prev.iter().map(String::as_str).collect())
+        })
         .collect();
     let auths: Vec<Vec<&str>> = run
         .iter()
         .map(|event| event.auth.iter().map(String::as_str).collect())
         .collect();
-    let records: Vec<EventRecord<'_>> = run
+    let records: Vec<EventEdges<'_>> = run
         .iter()
         .zip(&prevs)
         .zip(&auths)
-        .map(|((event, prev), auth)| EventRecord {
+        .map(|((event, prev), auth)| EventEdges {
             event_id: &event.event_id,
-            prev,
+            prev: prev.as_deref(),
             auth,
             relation: event
                 .relation
@@ -2040,11 +2101,11 @@ fn replay_edge_log_run(
                 .map(|(target, rel_type)| RelationRef { target, rel_type }),
         })
         .collect();
-    CsrAdjacency::for_collection(&scope).record_events_inner(
+    CsrAdjacency::for_collection(&scope).record_edges(
         db,
+        None,
         &records,
         AppendDurability::Deferred,
-        None,
     )?;
     Ok(u32::try_from(run.len()).unwrap_or(u32::MAX))
 }

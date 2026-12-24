@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _};
-use mtxdb::csr_adjacency::{CsrAdjacency, EventRecord as CsrEventRecord};
+use mtxdb::csr_adjacency::{AppendDurability, CsrAdjacency, EventEdges};
 use mtxdb::event_record::{
     encode_event_record, EventRecord as StoredEventRecord, REASON_UNRECORDED,
 };
@@ -36,6 +36,15 @@ const INDEX_MAGIC: &[u8; 4] = b"MTRI";
 
 type CollectionMap = BTreeMap<[u8; 16], BTreeMap<NodeId, Vec<u8>>>;
 type Writes = HashMap<[u8; 16], Vec<(NodeId, NodeData)>>;
+type MigrationOutput = (
+    CollectionMap,
+    CollectionMap,
+    CollectionMap,
+    BTreeMap<i64, Vec<u8>>,
+    Vec<SourceEvent>,
+    Writes,
+    Writes,
+);
 
 fn sha_node(parts: &[&[u8]]) -> NodeId {
     let mut hasher = Sha256::new();
@@ -141,7 +150,7 @@ fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
     }
     let store =
         PackfileStorage::open_read_committed_shared(pool_path, layout.shared_wal_path(), pool)
-            .with_context(|| format!("opening source {:?} pool read-only", pool))?;
+            .with_context(|| format!("opening source {pool:?} pool read-only"))?;
     let mut collections = BTreeMap::new();
     for collection in store.collection_ids() {
         let mut records = BTreeMap::new();
@@ -169,7 +178,10 @@ fn read_id_set(path: &Path, label: &str) -> anyhow::Result<BTreeSet<String>> {
             continue;
         }
         if !out.insert(line.to_owned()) {
-            bail!("duplicate event id {line} on {label} line {}", line_no + 1);
+            bail!(
+                "duplicate event id {line} on {label} line {}",
+                line_no.saturating_add(1)
+            );
         }
     }
     Ok(out)
@@ -194,7 +206,7 @@ fn read_rejected(path: &Path) -> anyhow::Result<BTreeMap<String, u8>> {
             other => other.parse::<u8>().with_context(|| {
                 format!(
                     "invalid rejection reason {other:?} on line {} of {}",
-                    line_no + 1,
+                    line_no.saturating_add(1),
                     path.display()
                 )
             })?,
@@ -202,7 +214,7 @@ fn read_rejected(path: &Path) -> anyhow::Result<BTreeMap<String, u8>> {
         if out.insert(event_id.to_owned(), code).is_some() {
             bail!(
                 "duplicate rejected event {event_id} on line {}",
-                line_no + 1
+                line_no.saturating_add(1)
             );
         }
     }
@@ -231,7 +243,12 @@ fn read_old_room_index(source: &Path, namespace: &str) -> anyhow::Result<BTreeMa
                 bytes.len()
             );
         }
-        for (record_no, chunk) in bytes.chunks_exact(OLD_INDEX_RECORD_LEN).enumerate() {
+        for (record_no, chunk) in bytes
+            .as_chunks::<OLD_INDEX_RECORD_LEN>()
+            .0
+            .iter()
+            .enumerate()
+        {
             if &chunk[..4] != INDEX_MAGIC {
                 bail!(
                     "old room index {} record {} has bad magic",
@@ -312,20 +329,13 @@ fn read_body_field(value: &Value, field: &str) -> Vec<String> {
     crate::state_resolve::reference_list(value, field)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_migration(
     source: &Path,
     namespace: &str,
     rejected_path: &Path,
     outliers_path: &Path,
-) -> anyhow::Result<(
-    CollectionMap,
-    CollectionMap,
-    CollectionMap,
-    BTreeMap<i64, Vec<u8>>,
-    Vec<SourceEvent>,
-    Writes,
-    Writes,
-)> {
+) -> anyhow::Result<MigrationOutput> {
     let source_event_pool = scan_pool(source, ShardType::EventDag)?;
     let source_state_pool = scan_pool(source, ShardType::State)?;
     let source_server_pool = scan_pool(source, ShardType::ServerInfo)?;
@@ -388,7 +398,7 @@ fn build_migration(
                     hex::encode(node)
                 )
             })?;
-            let event_id = recover_event_id(namespace, &node, &body_value).ok_or_else(|| {
+            let event_id = recover_event_id(namespace, node, &body_value).ok_or_else(|| {
                 anyhow!(
                     "event record {} does not match any event id hashed with namespace {}",
                     hex::encode(node),
@@ -431,10 +441,13 @@ fn build_migration(
             let target_record = encode_event_record(&record)
                 .map_err(|error| anyhow!("encoding event {event_id}: {error}"))?;
             let prev = read_body_field(&body_value, "prev_events");
-            // Only rooms named after their create event have no server part.
-            // Their events leave that auth event out of the body.
-            let auth_version = if room_id.contains(':') { "11" } else { "12" };
-            let auth = crate::auth_check::authoritative_auth_ids(&body_value, auth_version);
+            let auth = event_auth_ids(
+                format_version,
+                metadata_value.as_ref(),
+                &body_value,
+                &room_id,
+            )
+            .map_err(|error| anyhow!("event {event_id}: {error}"))?;
             let mut redacts = Vec::new();
             if let Some(id) = body_value.get("redacts").and_then(Value::as_str) {
                 redacts.push(id.to_owned());
@@ -668,14 +681,13 @@ fn build_migration(
                 room_id,
                 collection,
                 records,
-                index_by_stat
-                    .get(collection)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
+                index_by_stat.get(collection).map_or(&[], Vec::as_slice),
                 &mut state_writes,
             )?;
-        } else if auth_by_collection.contains_key(collection) {
-            convert_auth_collection(collection, records, &mut state_writes)?;
+        } else if let Some(room_id) = auth_by_collection.get(collection) {
+            // Auth edges move to the CSR rows rebuilt from event bodies, so
+            // the old copy is only checked against them, not carried over.
+            check_auth_collection(collection, records, room_id, &events)?;
         } else if prev_by_collection.contains_key(collection) {
             // Legacy PREV edge records are replaced by the CSR graph rebuilt
             // from converted event bodies after the destination is opened.
@@ -822,117 +834,162 @@ fn convert_state_collection(
     Ok(())
 }
 
-fn convert_auth_collection(
+/// The event's direct auth events, exactly as Synapse writes them.
+pub(crate) fn event_auth_ids(
+    format_version: i32,
+    metadata: Option<&Value>,
+    body: &Value,
+    room_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    if format_version == crate::auth_check::MSC4242_FORMAT_VERSION {
+        // State DAG events name no auth events. Synapse calculates them when it
+        // receives the event and keeps them in the metadata.
+        let Some(Value::Array(ids)) =
+            metadata.and_then(|metadata| metadata.get("calculated_auth_event_ids"))
+        else {
+            bail!("state DAG event has no calculated auth events");
+        };
+        return ids
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("a calculated auth event is not a string"))
+            })
+            .collect();
+    }
+    // Only rooms named after their create event have no server part. Their events
+    // leave that auth event out of the body.
+    let auth_version = if room_id.contains(':') { "11" } else { "12" };
+    Ok(crate::auth_check::authoritative_auth_ids(
+        body,
+        auth_version,
+    ))
+}
+
+/// The short ids in an old auth-chain edge or children record.
+fn decode_old_auth_list(value: &[u8]) -> Option<Vec<u32>> {
+    let (&version, rest) = value.split_first()?;
+    let (count, ids) = rest.split_at_checked(4)?;
+    let count = u32::from_be_bytes(count.try_into().ok()?) as usize;
+    let (ids, tail) = ids.as_chunks::<4>();
+    (version == 1 && tail.is_empty() && ids.len() == count)
+        .then(|| ids.iter().map(|id| u32::from_be_bytes(*id)).collect())
+}
+
+/// Check an old AUTH collection against the event bodies before it is dropped.
+///
+/// Every record must be recognised, every edge list must name the same events
+/// as the body it came from, and the children lists must be the reverse of the
+/// edge lists. Edges of an event whose body is gone (a rolled-back write or an
+/// expired event) have nothing to be compared with and are dropped with it.
+fn check_auth_collection(
     collection: &[u8; 16],
     records: &BTreeMap<NodeId, Vec<u8>>,
-    writes: &mut Writes,
+    room_id: &str,
+    events: &[SourceEvent],
 ) -> anyhow::Result<()> {
     let mut handled: HashSet<NodeId> = HashSet::new();
-    let counter_old = old_auth_counter_node_id();
-    if let Some(value) = records.get(&counter_old) {
+    let counter = old_auth_counter_node_id();
+    if let Some(value) = records.get(&counter) {
         if value.len() != 8 {
             bail!(
                 "auth-chain counter in {} is not 8 bytes",
                 hex::encode(collection)
             );
         }
-        handled.insert(counter_old);
-        writes.entry(*collection).or_default().push((
-            mtxdb::interop::auth_chain_counter_id(),
-            NodeData::from_slice(value),
-        ));
+        handled.insert(counter);
     }
 
-    // Recover reverse records by matching each candidate event id's old
-    // forward key to a 4-byte short id, then validating the old reverse key.
-    let mut short_to_event: BTreeMap<u32, String> = BTreeMap::new();
-    let mut event_to_short: BTreeMap<String, u32> = BTreeMap::new();
+    // A reverse record holds the event id; its forward record must name the
+    // short id the reverse record is stored under.
+    let mut event_of: BTreeMap<u32, &str> = BTreeMap::new();
     for (node, value) in records {
-        if *node == counter_old || value.len() == 4 {
-            continue;
-        }
-        let Ok(event_id) = std::str::from_utf8(value) else {
-            continue;
-        };
-        if !event_id.starts_with('$') {
-            continue;
-        }
-        let forward_old = old_auth_forward_node_id(event_id);
-        let Some(short_bytes) = records.get(&forward_old) else {
+        let Some(event_id) = std::str::from_utf8(value)
+            .ok()
+            .filter(|id| id.starts_with('$'))
+        else {
             continue;
         };
-        if short_bytes.len() != 4 {
+        let forward = old_auth_forward_node_id(event_id);
+        let Some(short_id) = records
+            .get(&forward)
+            .and_then(|value| <[u8; 4]>::try_from(value.as_slice()).ok())
+            .map(u32::from_be_bytes)
+        else {
             continue;
-        }
-        let short_id = u32::from_be_bytes(short_bytes.as_slice().try_into().unwrap());
+        };
         if old_auth_reverse_node_id(short_id) != *node {
             continue;
         }
-        if let Some(existing) = short_to_event.insert(short_id, event_id.to_owned()) {
-            if existing != event_id {
-                bail!("auth-chain short id {short_id} maps to two event ids");
+        event_of.insert(short_id, event_id);
+        handled.extend([*node, forward]);
+    }
+
+    let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut children: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut old_auth: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    let list = |node: &NodeId| -> anyhow::Result<Option<Vec<u32>>> {
+        records
+            .get(node)
+            .map(|value| {
+                decode_old_auth_list(value)
+                    .ok_or_else(|| anyhow!("auth-chain list {} is malformed", hex::encode(node)))
+            })
+            .transpose()
+    };
+    for (&short_id, &event_id) in &event_of {
+        let node = old_auth_edges_node_id(short_id);
+        if let Some(auth_ids) = list(&node)? {
+            handled.insert(node);
+            let mut names = BTreeSet::new();
+            for auth_id in auth_ids {
+                edges.insert((short_id, auth_id));
+                names.insert(*event_of.get(&auth_id).ok_or_else(|| {
+                    anyhow!("auth edge of {event_id} names unknown short id {auth_id}")
+                })?);
             }
+            old_auth.insert(event_id, names);
         }
-        event_to_short.insert(event_id.to_owned(), short_id);
-        handled.insert(*node);
-        writes.entry(*collection).or_default().push((
-            mtxdb::interop::auth_chain_reverse_id(short_id),
-            NodeData::from_slice(value),
-        ));
-    }
-
-    for (event_id, short_id) in &event_to_short {
-        let old_node = old_auth_forward_node_id(event_id);
-        let value = records
-            .get(&old_node)
-            .ok_or_else(|| anyhow!("missing old forward record for {event_id}"))?;
-        if u32::from_be_bytes(value.as_slice().try_into().unwrap()) != *short_id {
-            bail!("auth-chain forward record for {event_id} disagrees with reverse record");
-        }
-        handled.insert(old_node);
-        writes.entry(*collection).or_default().push((
-            mtxdb::interop::auth_chain_forward_id(event_id.as_bytes()),
-            NodeData::from_slice(value),
-        ));
-    }
-
-    for (&short_id, _) in &short_to_event {
-        let old_edges = old_auth_edges_node_id(short_id);
-        if let Some(value) = records.get(&old_edges) {
-            handled.insert(old_edges);
-            writes.entry(*collection).or_default().push((
-                mtxdb::interop::auth_chain_edges_id(short_id),
-                NodeData::from_slice(value),
-            ));
-        }
-        let old_children = old_auth_children_node_id(short_id);
-        if let Some(value) = records.get(&old_children) {
-            handled.insert(old_children);
-            writes.entry(*collection).or_default().push((
-                mtxdb::interop::auth_chain_children_id(short_id),
-                NodeData::from_slice(value),
-            ));
+        let node = old_auth_children_node_id(short_id);
+        if let Some(child_ids) = list(&node)? {
+            handled.insert(node);
+            children.extend(child_ids.into_iter().map(|child| (child, short_id)));
         }
     }
 
     for (node, value) in records {
-        if handled.contains(node) {
-            continue;
-        }
-        // A forward record whose reverse map is missing cannot be recovered
-        // from its hash-keyed old id.
-        if value.len() == 4 {
+        if !handled.contains(node) {
             bail!(
-                "auth-chain forward record {} in {} has no recoverable event id",
+                "unclassified auth-chain record {} ({} bytes) in {}",
                 hex::encode(node),
+                value.len(),
                 hex::encode(collection)
             );
         }
+    }
+    if let Some((child, parent)) = edges.symmetric_difference(&children).next() {
         bail!(
-            "unclassified auth-chain record {} ({} bytes) in {}",
-            hex::encode(node),
-            value.len(),
-            hex::encode(collection)
+            "auth-chain edges and children of {room_id} disagree about {} -> {} ({} in all)",
+            event_of.get(child).unwrap_or(&"an unknown event"),
+            event_of.get(parent).unwrap_or(&"an unknown event"),
+            edges.symmetric_difference(&children).count()
+        );
+    }
+    let mut wrong: Vec<&str> = Vec::new();
+    for event in events.iter().filter(|event| event.room_id == room_id) {
+        let Some(old) = old_auth.get(event.event_id.as_str()) else {
+            continue;
+        };
+        if *old != event.auth.iter().map(String::as_str).collect() {
+            wrong.push(&event.event_id);
+        }
+    }
+    if !wrong.is_empty() {
+        bail!(
+            "the auth edges stored for {} event(s) in {room_id} differ from their bodies, e.g. {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
         );
     }
     Ok(())
@@ -963,7 +1020,7 @@ fn write_room_index(root: &Path, index: &BTreeMap<i64, Vec<u8>>) -> anyhow::Resu
     fs::create_dir_all(&dir)?;
     let mut by_shard: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     for (&state_group, prefix) in index {
-        let shard = (state_group as u64 % 64) as u8;
+        let shard = (state_group.cast_unsigned() % 64) as u8;
         let out = by_shard.entry(shard).or_default();
         out.extend_from_slice(INDEX_MAGIC);
         out.extend_from_slice(&state_group.to_be_bytes());
@@ -986,18 +1043,16 @@ fn write_room_index(root: &Path, index: &BTreeMap<i64, Vec<u8>>) -> anyhow::Resu
     Ok(())
 }
 
-fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
-    let mut by_collection: BTreeMap<[u8; 16], Vec<&SourceEvent>> = BTreeMap::new();
+fn events_by_room(events: &[SourceEvent]) -> BTreeMap<[u8; 16], Vec<&SourceEvent>> {
+    let mut rooms: BTreeMap<[u8; 16], Vec<&SourceEvent>> = BTreeMap::new();
     for event in events {
-        if event.rejected {
-            continue;
-        }
-        by_collection
-            .entry(event.room_collection)
-            .or_default()
-            .push(event);
+        rooms.entry(event.room_collection).or_default().push(event);
     }
-    for (collection, room_events) in by_collection {
+    rooms
+}
+
+fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
+    for (collection, room_events) in events_by_room(events) {
         let prevs: Vec<Vec<&str>> = room_events
             .iter()
             .map(|event| event.prev.iter().map(String::as_str).collect())
@@ -1006,18 +1061,20 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
             .iter()
             .map(|event| event.auth.iter().map(String::as_str).collect())
             .collect();
-        let records: Vec<CsrEventRecord<'_>> = room_events
+        // The live server writes the same rows: a rejected event has auth
+        // edges but no `prev` row, which a later acceptance can still add.
+        let records: Vec<EventEdges<'_>> = room_events
             .iter()
             .enumerate()
-            .map(|(index, event)| CsrEventRecord {
+            .map(|(index, event)| EventEdges {
                 event_id: &event.event_id,
-                prev: &prevs[index],
+                prev: (!event.rejected).then_some(prevs[index].as_slice()),
                 auth: &auths[index],
                 relation: None,
             })
             .collect();
         CsrAdjacency::for_collection(&collection)
-            .record_events(db, &records)
+            .record_edges(db, None, &records, AppendDurability::Durable)
             .map_err(|error| {
                 anyhow!(
                     "rebuilding CSR adjacency for collection {}: {error}",
@@ -1028,7 +1085,39 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn digest_records(pools: &[(u8, CollectionMap)]) -> anyhow::Result<[u8; 32]> {
+/// Read every event's CSR rows back and compare them with its body.
+fn verify_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
+    let ids = |list: &[String]| -> BTreeSet<String> { list.iter().cloned().collect() };
+    for (collection, room_events) in events_by_room(events) {
+        let adjacency = CsrAdjacency::for_collection(&collection);
+        let report = adjacency.verify(db).map_err(|error| {
+            anyhow!(
+                "verifying CSR adjacency for {}: {error}",
+                hex::encode(collection)
+            )
+        })?;
+        if !report.is_consistent() {
+            bail!(
+                "CSR adjacency verification failed for {}: {:?}",
+                hex::encode(collection),
+                report.problems
+            );
+        }
+        for event in room_events {
+            let read = |error| anyhow!("reading CSR rows of {}: {error}", event.event_id);
+            let prev = adjacency.prev_of(db, &event.event_id).map_err(read)?;
+            let auth = adjacency.auth_of(db, &event.event_id).map_err(read)?;
+            if prev.as_deref().map(ids) != (!event.rejected).then(|| ids(&event.prev))
+                || auth.as_deref().map(ids) != Some(ids(&event.auth))
+            {
+                bail!("the CSR rows of {} differ from its body", event.event_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn digest_records(pools: &[(u8, CollectionMap)]) -> [u8; 32] {
     let mut hasher = DigestAlgorithm::Blake3.hasher();
     for (pool_index, collections) in pools {
         for (collection, records) in collections {
@@ -1042,9 +1131,10 @@ fn digest_records(pools: &[(u8, CollectionMap)]) -> anyhow::Result<[u8; 32]> {
             }
         }
     }
-    Ok(hasher.finalize())
+    hasher.finalize()
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_destination(
     dest: &Path,
     expected_dag: &Writes,
@@ -1147,7 +1237,7 @@ fn verify_destination(
                     path.display()
                 );
             }
-            for chunk in bytes.chunks_exact(NEW_INDEX_RECORD_LEN) {
+            for chunk in bytes.as_chunks::<NEW_INDEX_RECORD_LEN>().0 {
                 if &chunk[..4] != INDEX_MAGIC {
                     bail!("destination room index {} has bad magic", path.display());
                 }
@@ -1200,7 +1290,7 @@ pub(crate) fn migrate(
     let result = (|| -> anyhow::Result<()> {
         let (source_dag, source_state, _source_server, index, events, dag_writes, state_writes) =
             build_migration(source, namespace, rejected_path, outliers_path)?;
-        let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())])?;
+        let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())]);
         let _ = source_dag;
         let _ = source_state;
 
@@ -1223,7 +1313,7 @@ pub(crate) fn migrate(
         for pool in ShardType::ALL {
             db.pool(pool)
                 .sync_all()
-                .map_err(|error| anyhow!("syncing destination {:?} pool: {error}", pool))?;
+                .map_err(|error| anyhow!("syncing destination {pool:?} pool: {error}"))?;
         }
         mtxdb::csr_adjacency::sync_all_tails(&db)
             .map_err(|error| anyhow!("syncing destination adjacency: {error}"))?;
@@ -1232,32 +1322,11 @@ pub(crate) fn migrate(
         verify_destination(&temp, &dag_writes, &state_writes, &index, marker_node)?;
         let verify_db = Database::open(temp.clone())
             .map_err(|error| anyhow!("reopening destination for CSR verification: {error}"))?;
-        let room_collections: BTreeSet<[u8; 16]> = events
-            .iter()
-            .filter(|event| !event.rejected)
-            .map(|event| event.room_collection)
-            .collect();
-        for collection in room_collections {
-            let report = CsrAdjacency::for_collection(&collection)
-                .verify(&verify_db)
-                .map_err(|error| {
-                    anyhow!(
-                        "verifying CSR adjacency for {}: {error}",
-                        hex::encode(collection)
-                    )
-                })?;
-            if !report.is_consistent() {
-                bail!(
-                    "CSR adjacency verification failed for {}: {:?}",
-                    hex::encode(collection),
-                    report.problems
-                );
-            }
-        }
+        verify_csr(&verify_db, &events)?;
         drop(verify_db);
         let dest_dag = scan_pool(&temp, ShardType::EventDag)?;
         let dest_state = scan_pool(&temp, ShardType::State)?;
-        let dest_digest = digest_records(&[(0, dest_dag), (1, dest_state)])?;
+        let dest_digest = digest_records(&[(0, dest_dag), (1, dest_state)]);
 
         println!(
             "{{\"events\":{},\"rooms\":{},\"state_groups\":{},\"source_digest\":\"{}\",\"destination_digest\":\"{}\"}}",

@@ -17,6 +17,76 @@ fn adjacency() -> CsrAdjacency {
 }
 
 #[test]
+fn prev_edges_left_out_can_be_added_later() {
+    let root = test_root("late-prev");
+    let db = Database::open(root.clone()).unwrap();
+    let adj = CsrAdjacency::for_collection(&[0xC1; 16]);
+    let log = crate::edge_log::EdgeLog::new();
+    let record = |events: &[EventEdges<'_>]| {
+        adj.record_edges(&db, Some(&log), events, AppendDurability::Deferred)
+    };
+    let edges = |prev| EventEdges {
+        event_id: "$rejected",
+        prev,
+        auth: &["$create"],
+        relation: None,
+    };
+
+    record(&[
+        EventEdges {
+            event_id: "$create",
+            prev: Some(&[]),
+            auth: &[],
+            relation: None,
+        },
+        edges(None),
+    ])
+    .unwrap();
+    assert_eq!(adj.prev_of(&db, "$rejected").unwrap(), None);
+    assert_eq!(
+        adj.auth_of(&db, "$rejected").unwrap(),
+        Some(vec!["$create".to_owned()])
+    );
+    let ids = adj
+        .short_ids(&db, &["$create", "$rejected", "$unseen"])
+        .unwrap();
+    let (create, rejected) = (ids[0].unwrap(), ids[1].unwrap());
+    assert_eq!(ids[2], None);
+    assert_eq!(adj.children_of(&db, create).unwrap(), None);
+    assert_eq!(
+        adj.auth_targets_batch(&db, &[rejected, create, 99])
+            .unwrap(),
+        vec![Some(vec![create]), Some(vec![]), None],
+        "a leaf is recorded as empty; an unrecorded event is a gap"
+    );
+    assert!(adj.verify(&db).unwrap().is_consistent());
+
+    // A copy that knows the edges and one that does not agree in one batch.
+    record(&[edges(None), edges(Some(&["$create"])), edges(None)]).unwrap();
+    assert_eq!(
+        adj.prev_of(&db, "$rejected").unwrap(),
+        Some(vec!["$create".to_owned()])
+    );
+    assert_eq!(adj.children_of(&db, create).unwrap(), Some(vec![rejected]));
+    record(&[edges(None)]).unwrap();
+
+    // Once known, both families are fixed.
+    assert!(matches!(
+        record(&[edges(Some(&[]))]),
+        Err(StorageError::Collision(_))
+    ));
+    assert!(matches!(
+        record(&[EventEdges {
+            auth: &[],
+            ..edges(None)
+        }]),
+        Err(StorageError::Collision(_))
+    ));
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn records_and_reads_prev_auth_and_relation() {
     let root = test_root("roundtrip");
     let db = Database::open(root.clone()).unwrap();
@@ -1336,7 +1406,7 @@ mod edge_log_recovery {
         let lost = LoggedEvent {
             scope: ROOM_B,
             event_id: "$lost".to_owned(),
-            prev: Vec::new(),
+            prev: Some(Vec::new()),
             auth: Vec::new(),
             relation: None,
         };
@@ -1420,7 +1490,7 @@ mod edge_log_recovery {
             &[LoggedEvent {
                 scope: ROOM_B,
                 event_id: "$unapplied".to_owned(),
-                prev: Vec::new(),
+                prev: Some(Vec::new()),
                 auth: Vec::new(),
                 relation: None,
             }],
@@ -1482,7 +1552,7 @@ mod edge_log_recovery {
             &[LoggedEvent {
                 scope: ROOM_B,
                 event_id: "$unapplied".to_owned(),
-                prev: Vec::new(),
+                prev: Some(Vec::new()),
                 auth: Vec::new(),
                 relation: None,
             }],
@@ -1525,7 +1595,7 @@ mod edge_log_recovery {
             &[LoggedEvent {
                 scope: ROOM_B,
                 event_id: "$durable".to_owned(),
-                prev: Vec::new(),
+                prev: Some(Vec::new()),
                 auth: Vec::new(),
                 relation: None,
             }],
@@ -1971,7 +2041,7 @@ mod edge_log_recovery {
             &[LoggedEvent {
                 scope: ROOM_A,
                 event_id: "$unapplied".to_owned(),
-                prev: Vec::new(),
+                prev: Some(Vec::new()),
                 auth: Vec::new(),
                 relation: None,
             }],
@@ -1984,7 +2054,7 @@ mod edge_log_recovery {
             &[LoggedEvent {
                 scope: ROOM_B,
                 event_id: "$after".to_owned(),
-                prev: Vec::new(),
+                prev: Some(Vec::new()),
                 auth: Vec::new(),
                 relation: None,
             }],
@@ -2237,6 +2307,46 @@ mod edge_log_recovery {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A crash must not turn "prev not known" into "no prev events": that would
+    /// stop the event from ever being recorded with its real edges.
+    #[test]
+    fn recovery_keeps_unknown_prev_edges_unknown() {
+        let root = test_root("edge-log-no-prev");
+        let db = Database::open(root.clone()).unwrap();
+        let log = EdgeLog::new();
+        let adj = CsrAdjacency::for_collection(&ROOM_A);
+        let record = |db: &Database, prev| {
+            adj.record_edges(
+                db,
+                Some(&log),
+                &[EventEdges {
+                    event_id: "$rejected",
+                    prev,
+                    auth: &["$create"],
+                    relation: None,
+                }],
+                AppendDurability::Deferred,
+            )
+        };
+        record(&db, None).unwrap();
+
+        let db = crash_keeping_only_the_wal(&root, db);
+        assert_eq!(adj.auth_of(&db, "$rejected").unwrap(), None);
+        assert_eq!(CsrAdjacency::recover_edge_log(&db, &log).unwrap(), 1);
+
+        assert_eq!(
+            adj.auth_of(&db, "$rejected").unwrap(),
+            Some(vec!["$create".to_owned()])
+        );
+        assert_eq!(adj.prev_of(&db, "$rejected").unwrap(), None);
+        record(&db, Some(&["$create"])).unwrap();
+        assert_eq!(
+            adj.prev_of(&db, "$rejected").unwrap(),
+            Some(vec!["$create".to_owned()])
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn recovery_rebuilds_every_room_in_log_order() {
         let root = test_root("edge-log-rooms");
@@ -2273,7 +2383,7 @@ mod edge_log_recovery {
         let lost = LoggedEvent {
             scope: ROOM_B,
             event_id: "$gap".to_owned(),
-            prev: Vec::new(),
+            prev: Some(Vec::new()),
             auth: Vec::new(),
             relation: None,
         };
