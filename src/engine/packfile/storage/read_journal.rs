@@ -675,7 +675,7 @@ impl ReadJournal {
     /// reclaimed past this reader's incorporated coverage; the caller must
     /// reload the checkpoint-bound index and rebind `covered` before retrying.
     fn refresh(&mut self, accept_reclaimed_prefix: bool) -> Result<ReadRefresh, StorageError> {
-        self.refresh_checked(accept_reclaimed_prefix, || true)
+        self.refresh_checked(accept_reclaimed_prefix, |_| true)
     }
 
     /// Refresh as in [`Self::refresh`], checking `still_covered` before accepting
@@ -684,7 +684,7 @@ impl ReadJournal {
     fn refresh_checked(
         &mut self,
         accept_reclaimed_prefix: bool,
-        still_covered: impl FnOnce() -> bool,
+        still_covered: impl FnOnce(&crate::journal::Scan) -> bool,
     ) -> Result<ReadRefresh, StorageError> {
         // Coverage is fixed to the index this reader loaded. Reading
         // `journal.lsn` fresh would prune entries the reader's stale index has
@@ -757,7 +757,7 @@ impl ReadJournal {
             }
             let coverage_gap = (reset || full_scan) && self.reset_has_coverage_gap(&scan);
             if coverage_gap {
-                if !accept_reclaimed_prefix || !still_covered() {
+                if !accept_reclaimed_prefix || !still_covered(&scan) {
                     return Ok(ReadRefresh::NeedsReload);
                 }
                 self.accepted_base_lsn = Some(scan.base_lsn);
@@ -887,6 +887,23 @@ impl PackfileStorage {
             }
         }
         false
+    }
+
+    /// Whether this pool has no saved index yet, so that no checkpoint can be loaded
+    /// and none of its writes should have left the log. A failure to look counts as
+    /// saved.
+    ///
+    /// A pool with run-backed collections always answers `false`: its runs have
+    /// coverage of their own, which only a reload brings up to date.
+    fn index_never_saved(&self) -> bool {
+        self.run_bindings.read().is_empty()
+            && [
+                Self::index_checkpoint_path(&self.base_dir),
+                Self::index_versions_path(&self.base_dir),
+                Self::journal_lsn_path(&self.base_dir),
+            ]
+            .iter()
+            .all(|path| matches!(path.try_exists(), Ok(false)))
     }
 
     /// Reload the durable index from the current on-disk checkpoint and rebind
@@ -1035,7 +1052,11 @@ impl PackfileStorage {
             if self.refresh_worker_overlay(overlay)? == ReadRefresh::Applied {
                 return Ok(guard);
             }
-            if !self.reload_index_from_checkpoint() {
+            // A pool whose index was never saved has no checkpoint to load, but the
+            // log can already have been reclaimed for the other pools' writes. It
+            // lost nothing if the log says so, which is checked with the scan below.
+            let unsaved_pool = overlay.pool.filter(|_| self.index_never_saved());
+            if unsaved_pool.is_none() && !self.reload_index_from_checkpoint() {
                 reload_failed = true;
                 drop(guard);
                 let delay_ms = 1_u64
@@ -1062,8 +1083,15 @@ impl PackfileStorage {
             // Count the full rescan this reload triggers; it is usually the
             // most expensive one, and it bypasses `refresh_worker_overlay`.
             let scanned_before = overlay.scanned_bytes;
-            let result = overlay.refresh_checked(accept_reclaimed_prefix, || {
+            let result = overlay.refresh_checked(accept_reclaimed_prefix, |scan| {
                 Self::read_journal_lsn(&self.base_dir) <= index_covered
+                    && unsaved_pool.is_none_or(|pool| {
+                        // A log which records nothing for any pool may replace a lost
+                        // one, so it does not show that this pool is complete.
+                        scan.reclaimed[pool.index()] == 0
+                            && scan.reclaimed.iter().any(|mark| *mark != 0)
+                            && self.index_never_saved()
+                    })
             });
             self.read_refresh_bytes.fetch_add(
                 overlay.scanned_bytes.saturating_sub(scanned_before),
@@ -1074,6 +1102,8 @@ impl PackfileStorage {
             if result? == ReadRefresh::Applied && !self.stale_runs_republished(overlay) {
                 return Ok(guard);
             }
+            // The writer may be saving this pool's first index right now.
+            reload_failed |= unsaved_pool.is_some();
             drop(guard);
             if attempt.saturating_add(1) < RELOAD_ATTEMPTS {
                 let delay_ms = 1_u64

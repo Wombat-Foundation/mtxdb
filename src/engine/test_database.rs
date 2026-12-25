@@ -4226,6 +4226,108 @@ fn a_reader_opened_before_a_pool_exists_sees_its_first_writes() {
     );
 }
 
+/// Reclaiming the shared log for one pool moves its start past LSN 1. Another pool
+/// which has not saved an index yet has no checkpoint to load, but it lost nothing:
+/// a reader must still open it, and see its first writes before and after they leave
+/// the log.
+#[test]
+#[cfg(feature = "multi-reader")]
+fn a_reader_of_a_pool_without_an_index_accepts_a_log_reclaimed_for_another() {
+    let root = test_root("reader-unsaved-pool-reclaimed-log");
+    let database = Database::open(root.clone()).unwrap();
+    let open_reader = || {
+        PackfileStorage::open_read_committed_shared(
+            database.layout().pool_path(ShardType::EventDag),
+            database.layout().shared_wal_path(),
+            ShardType::EventDag,
+        )
+    };
+    let collection = [4_u8; 16];
+    let before = open_reader().unwrap();
+    let state = database.pool(ShardType::State);
+    for round in 1..=3 {
+        state
+            .put(&collection, &node(round), &data(b"state"))
+            .unwrap();
+        state.sync_all().unwrap();
+        database.coordinator().reclaim_shared().unwrap();
+        let base =
+            crate::journal::Journal::read_base_lsn_read_only(database.layout().shared_wal_path())
+                .unwrap();
+        assert!(base > 1, "the log was not reclaimed");
+        for reader in [&before, &open_reader().unwrap()] {
+            let got = reader.get_read_committed(&collection, &[node(1)]).unwrap();
+            assert!(got[0].is_none());
+        }
+    }
+
+    let after = open_reader().unwrap();
+    let events = database.pool(ShardType::EventDag);
+    let check = |label: &str| {
+        for reader in [&before, &after, &open_reader().unwrap()] {
+            let got = reader.get_read_committed(&collection, &[node(1)]).unwrap();
+            assert_eq!(
+                got[0].as_ref().map(|record| record.bytes.to_vec()),
+                Some(b"event".to_vec()),
+                "{label}"
+            );
+        }
+    };
+    events.put(&collection, &node(1), &data(b"event")).unwrap();
+    check("only in the log");
+    state.put(&collection, &node(9), &data(b"state")).unwrap();
+    state.sync_all().unwrap();
+    database.coordinator().reclaim_shared().unwrap();
+    check("in the log, reclaimed again for the other pool");
+    events.sync_all().unwrap();
+    database.coordinator().reclaim_shared().unwrap();
+    check("after the log was reclaimed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A pool whose files are gone looks like one nobody has written to. The log says
+/// what it reclaimed for each pool, so a reader must refuse rather than say that the
+/// pool is empty.
+#[test]
+#[cfg(feature = "multi-reader")]
+fn a_reader_refuses_a_pool_which_lost_its_files() {
+    let root = test_root("reader-lost-pool");
+    let database = Database::open(root.clone()).unwrap();
+    let events = database.pool(ShardType::EventDag);
+    events.put(&[4_u8; 16], &node(1), &data(b"event")).unwrap();
+    events.sync_all().unwrap();
+    database.coordinator().reclaim_shared().unwrap();
+    let pool_dir = database.layout().pool_path(ShardType::EventDag);
+    let wal = database.layout().shared_wal_path();
+    // Another pool's write, so that this is not the reason for refusing.
+    let state = database.pool(ShardType::State);
+    state.put(&[4_u8; 16], &node(1), &data(b"state")).unwrap();
+    state.sync_all().unwrap();
+    database.coordinator().reclaim_shared().unwrap();
+    drop(database);
+
+    std::fs::remove_dir_all(&pool_dir).unwrap();
+    for label in ["missing directory", "empty directory"] {
+        let opened = PackfileStorage::open_read_committed_shared(
+            pool_dir.clone(),
+            wal.clone(),
+            ShardType::EventDag,
+        );
+        match opened {
+            Ok(_) => panic!("{label}: a lost pool was opened as an empty one"),
+            Err(crate::storage::StorageError::WouldBlock(message)) => {
+                assert!(
+                    message.contains("read-committed reload failed"),
+                    "{message}"
+                );
+            }
+            Err(error) => panic!("{label}: refused for another reason: {error}"),
+        }
+        std::fs::create_dir_all(&pool_dir).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Setting one pool's policy changes that pool and no other, for every pool in
 /// `ShardType::ALL`, so a new pool cannot silently share another's slot.
 #[test]
