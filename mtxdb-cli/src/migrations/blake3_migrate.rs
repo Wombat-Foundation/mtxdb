@@ -35,6 +35,7 @@ use super::blake3_format::{
     differing_fields, event_collection_id, event_room_id, locator_collections, old_event_node_id,
     recover_event_id, split_metadata_node_id,
 };
+use super::leftovers::find_leftovers;
 use super::old_edges::{check_edge_locators, check_prev_collection};
 
 const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
@@ -725,7 +726,25 @@ fn build_migration(
     }
     let legacy_auth_links_collection = namespace_digest(namespace);
     let mut index_by_stat: HashMap<[u8; 16], Vec<(i64, Vec<u8>)>> = HashMap::new();
+    let known: HashSet<[u8; 16]> = stat_by_collection
+        .keys()
+        .chain(auth_by_collection.keys())
+        .chain(prev_by_collection.keys())
+        .copied()
+        .collect();
+    let stored: HashSet<&str> = events.iter().map(|event| event.event_id.as_str()).collect();
+    let leftovers = find_leftovers(namespace, &source_state_pool, &old_index, &known, &stored);
+    if !leftovers.events.is_empty() || !leftovers.state_groups.is_empty() {
+        eprintln!(
+            "left out what purges left behind: edges naming {} event(s), {} state group(s)",
+            leftovers.events.len(),
+            leftovers.state_groups.len()
+        );
+    }
     for (&state_group, prefix) in &old_index {
+        if leftovers.state_groups.contains(&state_group) {
+            continue;
+        }
         if !prefix_to_room.contains_key(prefix) {
             bail!(
                 "room_index state group {state_group} has room prefix {} with no corresponding room",
@@ -752,7 +771,7 @@ fn build_migration(
     let locators = source_state_pool
         .iter()
         .filter(|(collection, _)| locator_collections.contains(*collection));
-    let (_, problems) = check_edge_locators(namespace, locators, named);
+    let (_, problems) = check_edge_locators(namespace, locators, named, &leftovers);
     if let Some(problem) = problems.first() {
         bail!(
             "{} edge locator problem(s), first: {problem}",
@@ -761,7 +780,10 @@ fn build_migration(
     }
 
     for (collection, records) in &source_state_pool {
-        if *collection == flat_collection || locator_collections.contains(collection) {
+        if *collection == flat_collection
+            || locator_collections.contains(collection)
+            || leftovers.collections.contains(collection)
+        {
             continue;
         }
         if let Some(room_id) = stat_by_collection.get(collection) {
@@ -826,7 +848,9 @@ fn build_migration(
 
     let mut target_index: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
     for (&sg, prefix) in &old_index {
-        target_index.insert(sg, prefix.clone());
+        if !leftovers.state_groups.contains(&sg) {
+            target_index.insert(sg, prefix.clone());
+        }
     }
 
     Ok((
@@ -994,6 +1018,50 @@ pub(crate) fn check_auth_collection(
     room_id: &str,
     auth_of: &[(&str, Option<&[String]>)],
 ) -> anyhow::Result<()> {
+    let old_auth = read_auth_collection(collection, records, room_id)?;
+    let stored: HashSet<&str> = auth_of.iter().map(|(event_id, _)| *event_id).collect();
+    let mut gone: Vec<&str> = old_auth
+        .iter()
+        .filter(|(event_id, auth)| !auth.is_empty() && !stored.contains(*event_id))
+        .map(|(event_id, _)| *event_id)
+        .collect();
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        bail!(
+            "auth edges are stored for {} event(s) of {room_id} that are not, e.g. {:?}",
+            gone.len(),
+            &gone[..gone.len().min(5)]
+        );
+    }
+    let mut wrong: Vec<&str> = Vec::new();
+    for (event_id, auth) in auth_of {
+        let Some(old) = old_auth.get(event_id) else {
+            continue;
+        };
+        if *old != auth.iter().copied().flatten().map(String::as_str).collect() {
+            wrong.push(event_id);
+        }
+    }
+    if !wrong.is_empty() {
+        bail!(
+            "the auth edges stored for {} event(s) in {room_id} differ from their bodies, e.g. {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
+    }
+    Ok(())
+}
+
+/// Read an old AUTH collection: the auth events of each event it has edges for.
+///
+/// # Errors
+/// Fails if a record is not recognised, or if the children lists are not the
+/// reverse of the edge lists.
+pub(crate) fn read_auth_collection<'a>(
+    collection: &[u8; 16],
+    records: &'a BTreeMap<NodeId, Vec<u8>>,
+    room_id: &str,
+) -> anyhow::Result<HashMap<&'a str, BTreeSet<&'a str>>> {
     let mut handled: HashSet<NodeId> = HashSet::new();
     let counter = old_auth_counter_node_id();
     if let Some(value) = records.get(&counter) {
@@ -1081,37 +1149,7 @@ pub(crate) fn check_auth_collection(
             edges.symmetric_difference(&children).count()
         );
     }
-    let stored: HashSet<&str> = auth_of.iter().map(|(event_id, _)| *event_id).collect();
-    let mut gone: Vec<&str> = old_auth
-        .iter()
-        .filter(|(event_id, auth)| !auth.is_empty() && !stored.contains(*event_id))
-        .map(|(event_id, _)| *event_id)
-        .collect();
-    if !gone.is_empty() {
-        gone.sort_unstable();
-        bail!(
-            "auth edges are stored for {} event(s) of {room_id} that are not, e.g. {:?}",
-            gone.len(),
-            &gone[..gone.len().min(5)]
-        );
-    }
-    let mut wrong: Vec<&str> = Vec::new();
-    for (event_id, auth) in auth_of {
-        let Some(old) = old_auth.get(event_id) else {
-            continue;
-        };
-        if *old != auth.iter().copied().flatten().map(String::as_str).collect() {
-            wrong.push(event_id);
-        }
-    }
-    if !wrong.is_empty() {
-        bail!(
-            "the auth edges stored for {} event(s) in {room_id} differ from their bodies, e.g. {:?}",
-            wrong.len(),
-            &wrong[..wrong.len().min(5)]
-        );
-    }
-    Ok(())
+    Ok(old_auth)
 }
 
 fn write_writes(db: &Database, pool: ShardType, writes: &Writes) -> anyhow::Result<()> {

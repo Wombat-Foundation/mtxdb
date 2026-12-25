@@ -12,6 +12,7 @@ use mtxdb::{NodeId, MEMBER_NAMESPACE_PREV};
 
 use super::blake3_format::{old_event_node_id, old_node_id};
 use super::blake3_migrate::{member_collection, target_locator_collection};
+use super::leftovers::{purged_events, Leftovers};
 
 /// What a room's `PREV` collection holds, against the room's event bodies.
 #[derive(Debug, Default)]
@@ -131,6 +132,7 @@ pub(crate) fn check_prev_collection(
         .iter()
         .filter(|(event_id, body)| !body.is_empty() && !recorded.contains(**event_id))
         .count();
+    let purged = purged_events(namespace, records, |id| bodies.contains_key(id));
     let parents: HashMap<NodeId, &String> = children
         .keys()
         .map(|id| (forward_node_id(namespace, id), id))
@@ -145,7 +147,10 @@ pub(crate) fn check_prev_collection(
             continue;
         };
         report.child_lists = report.child_lists.saturating_add(1);
-        let listed: BTreeSet<String> = listed.into_iter().collect();
+        let listed: BTreeSet<String> = listed
+            .into_iter()
+            .filter(|id| !purged.contains(id))
+            .collect();
         match parents.get(node) {
             Some(parent) if children[*parent] == listed => {}
             Some(parent) => report.problems.push(format!(
@@ -164,16 +169,25 @@ pub(crate) fn check_prev_collection(
 
 /// Check the locators that edge writes published in the State pool: one for each
 /// event with previous events and one for each previous event it names, holding
-/// the room's `PREV` collection. `named` yields those events with their rooms.
+/// the room's `PREV` collection. `named` yields those events with their rooms,
+/// and `leftovers` holds the purged events and deleted rooms whose locators are
+/// still there.
 ///
 /// Returns how many locators are right, and what is wrong with the others.
 pub(crate) fn check_edge_locators<'a>(
     namespace: &str,
     buckets: impl Iterator<Item = (&'a [u8; 16], &'a BTreeMap<NodeId, Vec<u8>>)>,
     named: impl Iterator<Item = (&'a str, &'a str)>,
+    leftovers: &Leftovers,
 ) -> (usize, Vec<String>) {
     let mut room_collections: HashMap<&str, [u8; 16]> = HashMap::new();
     let mut expected: HashMap<NodeId, Vec<[u8; 16]>> = HashMap::new();
+    for (room, event_id) in &leftovers.events {
+        expected
+            .entry(old_event_node_id(namespace, event_id))
+            .or_default()
+            .push(*room);
+    }
     for (room_id, event_id) in named {
         let room = *room_collections
             .entry(room_id)
@@ -198,6 +212,10 @@ pub(crate) fn check_edge_locators<'a>(
                 } else {
                     problems.push(format!("edge locator {label} names the wrong room"));
                 }
+            } else if <[u8; 16]>::try_from(value.as_slice())
+                .is_ok_and(|room| leftovers.collections.contains(&room))
+            {
+                matching = matching.saturating_add(1);
             } else {
                 problems.push(format!("edge locator {label} is for an unknown event"));
             }

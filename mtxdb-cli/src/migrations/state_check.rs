@@ -16,6 +16,7 @@ use super::blake3_migrate::{
     old_root_node_id, old_state_group_refcount_node_id, old_state_group_root_node_id,
     parse_old_root, read_body_field, read_old_room_index, redacted_ids, sha_node, state_collection,
 };
+use super::leftovers::find_leftovers;
 use super::old_edges::{check_edge_locators, check_prev_collection};
 use super::redactions::decode_recorded_redaction;
 use super::source_scan::scan_pool;
@@ -247,13 +248,29 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
         }
     }
     steps.done("check where the state roots are stored");
+    let mut known: HashMap<[u8; 16], ([u8; 4], &str)> = HashMap::new();
+    for room in &rooms {
+        let prefix = mtxdb::state_hamt::room_hamt_prefix(room);
+        known.insert(state_collection(&prefix), (MEMBER_NAMESPACE_STAT, room));
+        for member in [MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_PREV] {
+            known.insert(member_collection(member, room), (member, room));
+        }
+    }
+    let stored: HashSet<&str> = events.iter().map(|event| event.id.as_str()).collect();
+    let known_ids: HashSet<[u8; 16]> = known.keys().copied().collect();
+    let leftovers = find_leftovers(namespace, &state, &index, &known_ids, &stored);
+    report.count("purged events still named by edges", leftovers.events.len());
+    report.count(
+        "state groups of deleted rooms",
+        leftovers.state_groups.len(),
+    );
     let prefixes: HashSet<Vec<u8>> = rooms
         .iter()
         .map(|room| mtxdb::state_hamt::room_hamt_prefix(room).to_vec())
         .collect();
     report.count("room index entries", index.len());
     for (group, prefix) in &index {
-        if !prefixes.contains(prefix) {
+        if !prefixes.contains(prefix) && !leftovers.state_groups.contains(group) {
             report.problem(
                 "room index entry names no known room",
                 format!("state group {group}"),
@@ -273,14 +290,6 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
     );
 
     steps.done("check state group mappings and redactions");
-    let mut known: HashMap<[u8; 16], ([u8; 4], &str)> = HashMap::new();
-    for room in &rooms {
-        let prefix = mtxdb::state_hamt::room_hamt_prefix(room);
-        known.insert(state_collection(&prefix), (MEMBER_NAMESPACE_STAT, room));
-        for member in [MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_PREV] {
-            known.insert(member_collection(member, room), (member, room));
-        }
-    }
     let locator_collections = locator_collections();
     let named = events.iter().flat_map(|event| {
         std::iter::once(&event.id)
@@ -290,14 +299,17 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
     let buckets = state
         .iter()
         .filter(|(collection, _)| locator_collections.contains(*collection));
-    let (matching, problems) = check_edge_locators(namespace, buckets, named);
+    let (matching, problems) = check_edge_locators(namespace, buckets, named, &leftovers);
     report.count("edge locators", matching);
     for problem in problems {
         report.problem("edge locators cannot be verified", problem);
     }
     steps.done("check edge locators");
     for (collection, records) in &state {
-        if *collection == flat || locator_collections.contains(collection) {
+        if *collection == flat
+            || locator_collections.contains(collection)
+            || leftovers.collections.contains(collection)
+        {
             continue;
         }
         match known.get(collection) {

@@ -4,6 +4,7 @@
 
 pub(crate) mod blake3_format;
 pub(crate) mod blake3_migrate;
+pub(crate) mod leftovers;
 pub(crate) mod legacy_auth;
 pub(crate) mod old_edges;
 pub(crate) mod redactions;

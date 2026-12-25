@@ -24,10 +24,15 @@ fn old_record(metadata: &str, body: &str) -> Vec<u8> {
 }
 
 /// Store one event the way the old server did: body, then a bare room locator.
+/// The collection that holds the locator of the event with this key.
+fn locator_bucket(node: [u8; 16]) -> [u8; 16] {
+    let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
+    event_collection(&format!("sys:event-locator:{bucket}"))
+}
+
 fn put_old_event(db: &Database, room: &str, event_id: &str, metadata: &str, body: &str) {
     let node = old_event_node_id(SERVER, event_id);
     let room = event_collection(room);
-    let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
     let pool = db.pool(ShardType::EventDag);
     pool.put(
         &room,
@@ -35,12 +40,8 @@ fn put_old_event(db: &Database, room: &str, event_id: &str, metadata: &str, body
         &NodeData::from_slice(&old_record(metadata, body)),
     )
     .unwrap();
-    pool.put(
-        &event_collection(&format!("sys:event-locator:{bucket}")),
-        &node,
-        &NodeData::from_slice(&room),
-    )
-    .unwrap();
+    pool.put(&locator_bucket(node), &node, &NodeData::from_slice(&room))
+        .unwrap();
 }
 
 fn hashed_id(body: &str, version: &str) -> String {
@@ -901,12 +902,8 @@ fn a_missing_previous_event_gets_a_locator() {
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
     let locator = |id: &str| {
         let node = mtxdb::event_record_id(id.as_bytes());
-        let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
         db.pool(ShardType::State)
-            .get(
-                &event_collection(&format!("sys:event-locator:{bucket}")),
-                &node,
-            )
+            .get(&locator_bucket(node), &node)
             .unwrap()
             .map(|record| record.bytes.to_vec())
     };
@@ -1077,7 +1074,6 @@ fn old_forward(children: &[&str]) -> Vec<u8> {
 /// A locator as production's edge writes put it in the State pool.
 fn put_old_edge_locator(db: &Database, room: &str, event_id: &str, live: bool) {
     let node = old_event_node_id(SERVER, event_id);
-    let bucket = u32::from_le_bytes([node[0], node[1], node[2], node[3]]) % 256;
     let prev = mtxdb::derive_member_collection_id_from_group(
         mtxdb::MEMBER_NAMESPACE_PREV,
         mtxdb::derive_group_full_id(room.as_bytes()),
@@ -1085,11 +1081,7 @@ fn put_old_edge_locator(db: &Database, room: &str, event_id: &str, live: bool) {
     .unwrap();
     let value = if live { &prev[..] } else { b"" };
     db.pool(ShardType::State)
-        .put(
-            &event_collection(&format!("sys:event-locator:{bucket}")),
-            &node,
-            &NodeData::from_slice(value),
-        )
+        .put(&locator_bucket(node), &node, &NodeData::from_slice(value))
         .unwrap();
 }
 
@@ -1221,6 +1213,120 @@ fn state_side_records_are_all_accounted_for() {
         put_old_flat(db, b"something else", b"value");
     });
     expect("flat", "flat record not understood");
+    std::fs::remove_dir_all(&work_dir).unwrap();
+}
+
+/// The live server's purges leave edges behind. They are not converted, but the
+/// edges of an event that only lost its body still stop the migration.
+#[test]
+fn what_purges_leave_behind_is_told_apart_from_damage() {
+    use crate::migrations::old_edges::{backward_node_id, forward_node_id};
+    use crate::migrations::state_check::check_state_side;
+
+    let work_dir = unique_temp_dir();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let store = work_dir.join("store");
+    let (room, deleted) = ("!v1:old.example", "!deleted:old.example");
+    let [kept, gone, later, bye] = ["$kept:x", "$gone:x", "$later:x", "$bye:x"];
+    let body = format!(
+        r#"{{"type":"x","event_id":"{kept}","room_id":"{room}","sender":"@a:x","content":{{}},"auth_events":[],"prev_events":[]}}"#
+    );
+    let db = Database::open(store.clone()).unwrap();
+    put_old_event(&db, room, kept, "{}", &body);
+    let key = format!("event_to_state_group:{}:{kept}", namespace_hex(SERVER));
+    put_old_flat(&db, key.as_bytes(), &7_i64.to_be_bytes());
+    put_old_auth(&db, room, &[(kept, &[])]);
+    put_old_prev(
+        &db,
+        room,
+        backward_node_id(SERVER, kept),
+        &old_backward(kept, &[]),
+    );
+    put_old_edge_locator(&db, room, kept, true);
+    // `gone` and then `later` followed `kept`; history was purged since.
+    let child_list = |db: &Database, room: &str, parent: &str, child: &str| {
+        let node = forward_node_id(SERVER, parent);
+        put_old_prev(db, room, node, &old_forward(&[child]));
+        put_old_edge_locator(db, room, child, true);
+    };
+    child_list(&db, room, kept, gone);
+    child_list(&db, room, gone, later);
+    // A deleted room keeps its edges, its room index entry and state tree nodes.
+    child_list(&db, deleted, "$first:x", bye);
+    put_old_edge_locator(&db, deleted, "$first:x", true);
+    put_old_auth(&db, deleted, &[("$first:x", &[]), (bye, &["$first:x"])]);
+    let deleted_prefix = mtxdb::state_hamt::room_hamt_prefix(deleted);
+    let deleted_state = blake3_node(&[b"mtxdb/member/v1", b"STAT", &deleted_prefix]);
+    let tree_node = NodeData::from_slice(b"MTHN tree node");
+    db.pool(ShardType::State)
+        .put(&deleted_state, &[7; 16], &tree_node)
+        .unwrap();
+    db.pool(ShardType::EventDag).sync().unwrap();
+    db.pool(ShardType::State).sync().unwrap();
+    drop(db);
+    let digest = Sha256::digest(SERVER.as_bytes());
+    let mut entry = [&b"MTRI"[..], &digest[..16], &42_i64.to_be_bytes()].concat();
+    entry.extend(deleted_prefix);
+    let index_dir = store.join("room_index");
+    std::fs::create_dir_all(&index_dir).unwrap();
+    let file = format!("index-{:02x}.bin", digest[0] % 64);
+    std::fs::write(index_dir.join(file), entry).unwrap();
+
+    let empty = work_dir.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let convert =
+        |name: &str| migrate(&store, &work_dir.join(name), SERVER, SERVER, &empty, &empty);
+    let report = check_state_side(&store, SERVER).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.counts["purged events still named by edges"], 3);
+    assert_eq!(report.counts["state groups of deleted rooms"], 1);
+    convert("good").unwrap();
+    assert!(!work_dir.join("good/room_index").exists());
+
+    let problems_with = |write: &dyn Fn(&Database)| {
+        let db = Database::open(store.clone()).unwrap();
+        write(&db);
+        db.pool(ShardType::State).sync().unwrap();
+        drop(db);
+        let report = check_state_side(&store, SERVER).unwrap();
+        report.problems.keys().copied().collect::<Vec<_>>()
+    };
+    // `bye` still has its edge record, so its room was not deleted.
+    let node = backward_node_id(SERVER, bye);
+    let found = problems_with(&|db| {
+        put_old_prev(db, deleted, node, &old_backward(bye, &["$first:x"]));
+    });
+    assert!(
+        found.contains(&"state collection not understood"),
+        "{found:?}"
+    );
+    convert("room").unwrap_err();
+    problems_with(&|db| put_old_prev(db, deleted, node, b""));
+    // `gone` still has its event locator, so it was not purged but lost.
+    let put_locator = |value: &[u8]| {
+        let node = old_event_node_id(SERVER, gone);
+        let db = Database::open(store.clone()).unwrap();
+        let pool = db.pool(ShardType::EventDag);
+        pool.put(&locator_bucket(node), &node, &NodeData::from_slice(value))
+            .unwrap();
+        pool.sync().unwrap();
+    };
+    cmd_check(&store, SERVER).unwrap();
+    put_locator(&event_collection(room));
+    let error = cmd_check(&store, SERVER).unwrap_err().to_string();
+    assert!(error.starts_with("1 locator(s)"), "{error}");
+    let error = convert("lost").unwrap_err().to_string();
+    assert!(error.contains("names no event record"), "{error}");
+    put_locator(b"");
+    convert("found").unwrap();
+    // `later` still has its edge record, so it was not purged.
+    let node = backward_node_id(SERVER, later);
+    let found = problems_with(&|db| put_old_prev(db, room, node, &old_backward(later, &[gone])));
+    assert!(
+        found.contains(&"previous events cannot be verified"),
+        "{found:?}"
+    );
+    convert("event").unwrap_err();
     std::fs::remove_dir_all(&work_dir).unwrap();
 }
 

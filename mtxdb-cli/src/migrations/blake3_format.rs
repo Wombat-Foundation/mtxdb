@@ -143,7 +143,10 @@ impl CheckReport {
     }
 
     pub(crate) fn passed(&self) -> bool {
-        self.recovered > 0 && self.unrecovered == 0
+        self.recovered > 0
+            && self.unrecovered == 0
+            && self.locators_without_event == 0
+            && self.events_without_locator == 0
     }
 }
 
@@ -297,7 +300,8 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
 /// Run `migrate-format --check` and print what it found.
 ///
 /// # Errors
-/// Fails if the store cannot be read or any event id cannot be recovered.
+/// Fails if the store cannot be read, any event id cannot be recovered, or the
+/// events and their locators do not match.
 pub(crate) fn cmd_check(root: &Path, server_name: &str) -> anyhow::Result<()> {
     let report = check(root, server_name)?;
     println!("Event ids recovered:     {}", report.recovered);
@@ -325,6 +329,13 @@ pub(crate) fn cmd_check(root: &Path, server_name: &str) -> anyhow::Result<()> {
         println!("  {}: {count}", hex::encode(collection));
     }
     if !report.passed() {
+        if report.unrecovered == 0 && report.recovered > 0 {
+            anyhow::bail!(
+                "{} locator(s) name an event that is not there, and {} event(s) have no locator",
+                report.locators_without_event,
+                report.events_without_locator
+            );
+        }
         anyhow::bail!(
             "{} record(s) in the event pool were not understood, and {} events were recovered; \
              if none were, check that --server-name is the live server's name",
