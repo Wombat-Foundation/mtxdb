@@ -18,8 +18,10 @@ use super::blake3_migrate::{
 };
 use super::leftovers::find_leftovers;
 use super::old_edges::{check_edge_locators, check_prev_collection};
+use super::old_room_prefix;
 use super::redactions::decode_recorded_redaction;
 use super::source_scan::scan_pool;
+use super::statuses::{self, StoredEvent};
 use super::steps::Steps;
 
 /// How many records of one kind of problem to list.
@@ -30,6 +32,9 @@ struct Event {
     room_id: String,
     prev: Vec<String>,
     auth: Option<Vec<String>>,
+    format_version: i32,
+    metadata: Option<Value>,
+    body: Value,
     redacts: Vec<String>,
 }
 
@@ -93,6 +98,9 @@ fn read_events(root: &Path, namespace: &str) -> anyhow::Result<Vec<Event>> {
                 redacts: redacted_ids(&body),
                 id: event_id,
                 room_id,
+                format_version: version,
+                metadata,
+                body,
             });
         }
     }
@@ -155,6 +163,36 @@ fn check_flat(
     }
 }
 
+/// Count the outliers and rejected events, and list those that cannot be told.
+fn check_statuses(
+    report: &mut StateReport,
+    namespace: &str,
+    server_name: &str,
+    state: &BTreeMap<[u8; 16], BTreeMap<NodeId, Vec<u8>>>,
+    events: &[Event],
+) -> anyhow::Result<()> {
+    let stored: Vec<StoredEvent<'_>> = events
+        .iter()
+        .map(|event| StoredEvent {
+            id: &event.id,
+            room_id: &event.room_id,
+            format_version: event.format_version,
+            body: &event.body,
+            metadata: event.metadata.as_ref(),
+            auth: event.auth.as_deref(),
+        })
+        .collect();
+    let found = statuses::work_out(namespace, server_name, state, &stored)?;
+    for status in found.iter().flatten() {
+        report.count("outliers", usize::from(status.outlier));
+        report.count("rejected events", usize::from(status.rejection.is_some()));
+    }
+    for problem in statuses::unsettled(stored.iter().map(|event| event.id), &found) {
+        report.problem("outlier or rejected status cannot be told", problem);
+    }
+    Ok(())
+}
+
 /// Sort a room's state collection into roots, pointers, counts and tree nodes.
 fn check_state(
     report: &mut StateReport,
@@ -210,7 +248,11 @@ fn check_state(
 /// # Errors
 /// Fails if the store cannot be read.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<StateReport> {
+pub(crate) fn check_state_side(
+    store: &Path,
+    server_name: &str,
+    namespace: &str,
+) -> anyhow::Result<StateReport> {
     let mut steps = Steps::start();
     let events = read_events(store, namespace)?;
     steps.done("read the events and work out their ids");
@@ -250,7 +292,7 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
     steps.done("check where the state roots are stored");
     let mut known: HashMap<[u8; 16], ([u8; 4], &str)> = HashMap::new();
     for room in &rooms {
-        let prefix = mtxdb::state_hamt::room_hamt_prefix(room);
+        let prefix = old_room_prefix(room);
         known.insert(state_collection(&prefix), (MEMBER_NAMESPACE_STAT, room));
         for member in [MEMBER_NAMESPACE_AUTH, MEMBER_NAMESPACE_PREV] {
             known.insert(member_collection(member, room), (member, room));
@@ -266,7 +308,7 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
     );
     let prefixes: HashSet<Vec<u8>> = rooms
         .iter()
-        .map(|room| mtxdb::state_hamt::room_hamt_prefix(room).to_vec())
+        .map(|room| old_room_prefix(room).to_vec())
         .collect();
     report.count("room index entries", index.len());
     for (group, prefix) in &index {
@@ -290,6 +332,8 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
     );
 
     steps.done("check state group mappings and redactions");
+    check_statuses(&mut report, namespace, server_name, &state, &events)?;
+    steps.done("work out the outliers and rejected events");
     let locator_collections = locator_collections();
     let named = events.iter().flat_map(|event| {
         std::iter::once(&event.id)
@@ -358,9 +402,9 @@ pub(crate) fn check_state_side(store: &Path, namespace: &str) -> anyhow::Result<
 ///
 /// # Errors
 /// Fails if the store cannot be read or a record has no verified mapping.
-pub(crate) fn cmd_check(root: &Path, namespace: &str) -> anyhow::Result<()> {
+pub(crate) fn cmd_check(root: &Path, server_name: &str, namespace: &str) -> anyhow::Result<()> {
     println!("\nState and server-info pools");
-    let report = check_state_side(root, namespace)?;
+    let report = check_state_side(root, server_name, namespace)?;
     report.print();
     let problems: usize = report.problems.values().map(Vec::len).sum();
     if problems > 0 {

@@ -179,8 +179,7 @@ pub fn room_structural_key(room_id: &str) -> [u8; 32] {
 
 /// The room-scoped prefix stored in root records. MSC4291 room ids are the
 /// sigil `!` followed by an unpadded base64url-encoded 32-byte hash; those use
-/// the decoded hash prefix. Ordinary `!localpart:server` ids use the legacy
-/// SHA-256-of-text fallback.
+/// the decoded hash prefix. Ordinary `!localpart:server` ids are hashed with BLAKE3.
 #[must_use]
 pub fn room_hamt_prefix(room_id: &str) -> [u8; 8] {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -195,7 +194,7 @@ pub fn room_hamt_prefix(room_id: &str) -> [u8; 8] {
             }
         }
     }
-    let digest = DigestAlgorithm::Sha256.digest(room_id.as_bytes());
+    let digest = DigestAlgorithm::Blake3.digest(room_id.as_bytes());
     let mut prefix = [0u8; 8];
     prefix.copy_from_slice(&digest[..8]);
     prefix

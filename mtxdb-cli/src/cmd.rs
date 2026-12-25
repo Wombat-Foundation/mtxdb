@@ -719,13 +719,11 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
             cli.require_single_dir("reclaim-wal")?;
             cmd_reclaim_wal(cli)
         }
-        Commands::MigrateFormat {
+        Commands::MigrateSynapse {
             from,
             to,
             server_name,
             namespace,
-            rejected,
-            outliers,
             check,
         } => {
             if *check {
@@ -736,26 +734,14 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
                 }
                 let namespace = namespace.as_deref().unwrap_or(server_name);
                 let events = crate::migrations::blake3_format::cmd_check(from, server_name);
-                let state = crate::migrations::state_check::cmd_check(from, namespace);
+                let state = crate::migrations::state_check::cmd_check(from, server_name, namespace);
                 events.and(state)
             } else {
                 let to = to.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("migrate-format needs --to <dir> unless --check is passed")
+                    anyhow::anyhow!("migrate-synapse needs --to <dir> unless --check is passed")
                 })?;
-                let (Some(rejected), Some(outliers)) = (rejected, outliers) else {
-                    anyhow::bail!(
-                        "migrate-format needs both --rejected <file> and --outliers <file>: the store does not say which events were rejected or are outliers, so list them from the server's SQL database"
-                    );
-                };
                 let namespace = namespace.as_deref().unwrap_or(server_name);
-                crate::migrations::blake3_migrate::migrate(
-                    from,
-                    to,
-                    server_name,
-                    namespace,
-                    rejected,
-                    outliers,
-                )
+                crate::migrations::blake3_migrate::migrate(from, to, server_name, namespace)
             }
         }
         Commands::Init => {

@@ -1,4 +1,4 @@
-//! `migrate-format --check` against a small store in the old key format.
+//! `migrate-synapse --check` against a small store in the old key format.
 
 use std::collections::BTreeMap;
 
@@ -7,9 +7,14 @@ use crate::migrations::blake3_format::{
     check, cmd_check, old_event_node_id, recover_event_id, split_metadata_node_id,
 };
 use crate::migrations::blake3_migrate::migrate;
+use crate::migrations::old_room_prefix;
 use sha2::{Digest as _, Sha256};
 
 const SERVER: &str = "old.example";
+
+/// The metadata of an invite or the like that came from outside its room: an
+/// outlier that is never rejected, whatever its auth events.
+const OUTSIDE: &str = r#"{"out_of_band_membership":true}"#;
 
 fn event_collection(canonical_id: &str) -> [u8; 16] {
     derive_collection_id(Some(mtxdb::MEMBER_NAMESPACE_EVNT), canonical_id.as_bytes())
@@ -55,7 +60,7 @@ fn hashed_id(body: &str, version: &str) -> String {
 fn write_old_store(dir: &Path) {
     let db = Database::open(dir.to_path_buf()).unwrap();
 
-    let v1 = r#"{"type":"m.room.message","event_id":"$one:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{"body":"hi"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
+    let v1 = r#"{"type":"m.room.create","state_key":"","event_id":"$one:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{"creator":"@a:old.example"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
     put_old_event(&db, "!v1:old.example", "$one:old.example", "{}", v1);
 
     let create = r#"{"type":"m.room.create","state_key":"","room_id":"!v11:old.example","sender":"@a:old.example","content":{"room_version":"11"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
@@ -112,7 +117,6 @@ fn check_recovers_every_event_id_and_leaves_the_store_alone() {
     assert!(report.passed());
     assert_eq!(report.recovered, 5);
     assert_eq!(report.rooms, 3);
-    assert_eq!(report.outliers, 1);
     assert_eq!(report.soft_failed, 1);
     assert_eq!(report.locators, 5);
     assert_eq!(report.locators_without_event, 0);
@@ -214,6 +218,70 @@ fn put_old_flat(db: &Database, key: &[u8], value: &[u8]) {
         .unwrap();
 }
 
+/// Store a room's state the way the live server does, under one state group.
+fn put_old_state(store: &Path, room: &str, group: i64, state: &[(&str, &str, &str)]) {
+    let mut lattice = rezzy::incremental::LtHash::default();
+    for (event_type, state_key, event_id) in state {
+        lattice.insert(event_type, state_key, event_id);
+    }
+    let entries = state.iter().map(|(event_type, state_key, event_id)| {
+        let key = format!("[\"{event_type}\",\"{state_key}\"]");
+        (key, (*event_id).to_owned())
+    });
+    let tree = mtxdb::hamt::build_hamt(room.as_bytes(), entries);
+    let id = rezzy::hamt::state_group_id_from_lthash(&lattice);
+    let prefix = old_room_prefix(room);
+    let encoded_root =
+        mtxdb::state_hamt::encode_state_hamt_root(&prefix, room, &tree.structural_hash, &lattice);
+    let mut records = vec![
+        (old_pointer_node(SERVER, group), id.to_vec()),
+        (old_state_root_node(SERVER, &id), encoded_root),
+        (
+            old_state_refcount_node(SERVER, &id),
+            1_u64.to_be_bytes().to_vec(),
+        ),
+    ];
+    for (hash, bytes) in mtxdb::hamt_store::encode_nodes(&tree) {
+        records.push((mtxdb::state_hamt_node_id(&hash), bytes));
+    }
+    let collection = blake3_node(&[b"mtxdb/member/v1", b"STAT", &prefix]);
+    let db = Database::open(store.to_path_buf()).unwrap();
+    for (node, bytes) in records {
+        db.pool(ShardType::State)
+            .put(&collection, &node, &NodeData::from_slice(&bytes))
+            .unwrap();
+    }
+    db.pool(ShardType::State).sync().unwrap();
+    drop(db);
+    put_old_room_index(store, group, prefix);
+}
+
+fn put_old_room_index(store: &Path, group: i64, prefix: [u8; 8]) {
+    use std::io::Write as _;
+
+    let digest = Sha256::digest(SERVER.as_bytes());
+    let dir = store.join("room_index");
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = [
+        &b"MTRI"[..],
+        &digest[..16],
+        &group.to_be_bytes(),
+        prefix.as_slice(),
+    ]
+    .concat();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("index-{:02x}.bin", digest[0] % 64)))
+        .unwrap();
+    file.write_all(&entry).unwrap();
+}
+
+fn put_old_state_group(db: &Database, event_id: &str, group: i64) {
+    let key = format!("event_to_state_group:{}:{event_id}", namespace_hex(SERVER));
+    put_old_flat(db, key.as_bytes(), &group.to_be_bytes());
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
@@ -232,10 +300,6 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
     );
     let v12_body = r#"{"type":"m.room.create","state_key":"","sender":"@a:old.example","content":{"room_version":"12"},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
     let create_v12_id = hashed_id(v12_body, "12");
-    let member_id = hashed_id(
-        r#"{"type":"m.room.member","state_key":"@b:old.example","room_id":"!v11:old.example","sender":"@b:old.example","content":{"membership":"join","displayname":"b"},"depth":2,"origin_server_ts":2,"auth_events":[],"prev_events":[]}"#,
-        "11",
-    );
 
     let db = Database::open(source.clone()).unwrap();
     let ns_hex = namespace_hex(SERVER);
@@ -256,14 +320,24 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
     put_old_flat(&db, &v11_refcount, &5_i64.to_be_bytes());
     db.pool(ShardType::State).sync().unwrap();
     drop(db);
+    let create = |id: &str| [("m.room.create", "", id.to_owned())];
+    let v12_room = create_v12_id.replacen('$', "!", 1);
+    // Nobody has joined, so the message was rejected.
+    for (room, group, state) in [
+        ("!v1:old.example", 10, create(&v1_id)),
+        ("!v11:old.example", 11, create(&create_id)),
+        ("!v11:old.example", 12, create(&create_id)),
+        (v12_room.as_str(), 13, create(&create_v12_id)),
+    ] {
+        let state = state
+            .each_ref()
+            .map(|(kind, key, id)| (*kind, *key, id.as_str()));
+        put_old_state(&source, room, group, &state);
+    }
 
-    let rejected = root.join("rejected.txt");
-    std::fs::write(&rejected, format!("{message_id} auth_error\n")).unwrap();
-    let outliers = root.join("outliers.txt");
-    std::fs::write(&outliers, format!("{member_id}\n")).unwrap();
     let before = snapshot(&source);
     let dest = root.join("dest");
-    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
     assert!(snapshot(&source) == before, "migration modified the source");
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
@@ -348,7 +422,7 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
         .pop()
         .unwrap()
         .unwrap();
-    assert_eq!(marker.bytes.as_ref(), b"blake3-event-record-v1");
+    assert_eq!(marker.bytes.as_ref(), b"blake3-event-record-v2");
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -409,25 +483,30 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     let source = root.join("source");
     let db = Database::open(source.clone()).unwrap();
     let state_room = "!state-room:old.example";
-    let prefix = mtxdb::state_hamt::room_hamt_prefix(state_room);
-    let built = mtxdb::state_hamt::build_state_hamt(
-        state_room,
-        &prefix,
-        &[(
-            "m.room.create".to_owned(),
-            String::new(),
-            "$create:old.example".to_owned(),
-        )],
-    )
-    .unwrap();
+    let prefix = old_room_prefix(state_room);
+    let new_prefix = mtxdb::state_hamt::room_hamt_prefix(state_room);
+    assert_ne!(prefix, new_prefix);
+    let entries = [(
+        "m.room.create".to_owned(),
+        String::new(),
+        "$create:old.example".to_owned(),
+    )];
+    let build = |prefix: &[u8; 8]| {
+        mtxdb::state_hamt::build_state_hamt(state_room, prefix, &entries).unwrap()
+    };
+    let state_tree = build(&prefix);
     // As production's `room_id_from_prefix` derives it.
     let stat = blake3_node(&[b"mtxdb/member/v1", b"STAT", &prefix]);
     let state_pool = db.pool(ShardType::State);
-    let root_node = old_state_root_node(SERVER, &built.state_group_id);
+    let root_node = old_state_root_node(SERVER, &state_tree.state_group_id);
     state_pool
-        .put(&stat, &root_node, &NodeData::from_slice(&built.root_record))
+        .put(
+            &stat,
+            &root_node,
+            &NodeData::from_slice(&state_tree.root_record),
+        )
         .unwrap();
-    let refcount_node = old_state_refcount_node(SERVER, &built.state_group_id);
+    let refcount_node = old_state_refcount_node(SERVER, &state_tree.state_group_id);
     state_pool
         .put(
             &stat,
@@ -440,10 +519,10 @@ fn migrate_converts_state_roots_auth_and_room_index() {
         .put(
             &stat,
             &pointer_node,
-            &NodeData::from_slice(&built.state_group_id),
+            &NodeData::from_slice(&state_tree.state_group_id),
         )
         .unwrap();
-    for (hash, bytes) in &built.nodes {
+    for (hash, bytes) in &state_tree.nodes {
         let mut node = [0u8; 16];
         node.copy_from_slice(&hash[..16]);
         state_pool
@@ -480,29 +559,17 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     state_pool.sync().unwrap();
     drop(db);
 
-    let index_dir = source.join("room_index");
-    std::fs::create_dir_all(&index_dir).unwrap();
-    let ns_digest = Sha256::digest(SERVER.as_bytes());
-    let mut record = Vec::new();
-    record.extend_from_slice(b"MTRI");
-    record.extend_from_slice(&ns_digest[..16]);
-    record.extend_from_slice(&42_i64.to_be_bytes());
-    record.extend_from_slice(&prefix);
-    let shard = ns_digest[0] % 64;
-    std::fs::write(index_dir.join(format!("index-{shard:02x}.bin")), &record).unwrap();
+    put_old_room_index(&source, 42, prefix);
 
-    let rejected = root.join("rejected.txt");
-    std::fs::write(&rejected, "").unwrap();
-    let outliers = root.join("outliers.txt");
-    std::fs::write(&outliers, "").unwrap();
     let dest = root.join("dest");
-    let report = crate::migrations::state_check::check_state_side(&source, SERVER).unwrap();
+    let report = crate::migrations::state_check::check_state_side(&source, SERVER, SERVER).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.counts["state roots"], 1);
     assert_eq!(report.counts["state root counts"], 1);
     assert_eq!(report.counts["state group pointers"], 1);
-    assert_eq!(report.counts["state tree nodes"], built.nodes.len());
-    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    assert_eq!(report.counts["state tree nodes"], state_tree.nodes.len());
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
+    let new_stat = blake3_node(&[b"mtxdb/member/v1", b"STAT", &new_prefix]);
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
     let runs = mtxdb::interop::event_state_group_runs();
@@ -517,21 +584,23 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     assert_eq!(
         state
             .get_read_committed(
-                &stat,
-                &[mtxdb::interop::hamt_root_id(&built.state_group_id)],
+                &new_stat,
+                &[mtxdb::interop::hamt_root_id(&state_tree.state_group_id)],
             )
             .unwrap()[0]
             .as_ref()
             .unwrap()
             .bytes
             .as_ref(),
-        built.root_record.as_slice()
+        build(&new_prefix).root_record.as_slice()
     );
     assert_eq!(
         state
             .get_read_committed(
-                &stat,
-                &[mtxdb::interop::hamt_root_refcount_id(&built.state_group_id)],
+                &new_stat,
+                &[mtxdb::interop::hamt_root_refcount_id(
+                    &state_tree.state_group_id
+                )],
             )
             .unwrap()[0]
             .as_ref()
@@ -542,19 +611,19 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     );
     assert_eq!(
         state
-            .get_read_committed(&stat, &[mtxdb::interop::hamt_root_pointer_id(42)])
+            .get_read_committed(&new_stat, &[mtxdb::interop::hamt_root_pointer_id(42)])
             .unwrap()[0]
             .as_ref()
             .unwrap()
             .bytes
             .as_ref(),
-        &built.state_group_id
+        &state_tree.state_group_id
     );
-    for (hash, bytes) in &built.nodes {
+    for (hash, bytes) in &state_tree.nodes {
         let mut node = [0u8; 16];
         node.copy_from_slice(&hash[..16]);
         assert_eq!(
-            state.get_read_committed(&stat, &[node]).unwrap()[0]
+            state.get_read_committed(&new_stat, &[node]).unwrap()[0]
                 .as_ref()
                 .unwrap()
                 .bytes
@@ -565,7 +634,7 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     assert!(state
         .collection_ids()
         .iter()
-        .all(|collection| *collection != auth));
+        .all(|collection| *collection != auth && *collection != stat));
 
     let index_bytes = std::fs::read(
         dest.join("room_index")
@@ -578,7 +647,7 @@ fn migrate_converts_state_roots_auth_and_room_index() {
         i64::from_be_bytes(index_bytes[4..12].try_into().unwrap()),
         42
     );
-    assert_eq!(&index_bytes[12..20], prefix.as_slice());
+    assert_eq!(&index_bytes[12..20], new_prefix.as_slice());
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -593,19 +662,15 @@ fn converted_events_keep_their_auth_edges() {
     let v1 = r#"{"type":"m.room.message","event_id":"$out:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{"body":"hi"},"depth":2,"origin_server_ts":2,"auth_events":[["$create:old.example",{"sha256":"x"}]],"prev_events":[["$one:old.example",{"sha256":"x"}]]}"#;
     let v12 = r#"{"type":"m.room.message","room_id":"!createhash","sender":"@a:old.example","content":{"body":"hi"},"depth":2,"origin_server_ts":2,"auth_events":["$member"],"prev_events":["$member"]}"#;
     let v12_id = hashed_id(v12, "12");
-    let outlier = r#"{"outlier":true}"#;
+    let outlier = OUTSIDE;
     let db = Database::open(source.clone()).unwrap();
     put_old_event(&db, "!v1:old.example", "$out:old.example", outlier, v1);
     put_old_event(&db, "!createhash", &v12_id, outlier, v12);
     db.pool(ShardType::EventDag).sync().unwrap();
     drop(db);
 
-    let rejected = root.join("rejected.txt");
-    std::fs::write(&rejected, "").unwrap();
-    let outliers = root.join("outliers.txt");
-    std::fs::write(&outliers, "").unwrap();
     let dest = root.join("dest");
-    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -715,9 +780,11 @@ fn put_old_auth(db: &Database, room: &str, events: &[(&str, &[&str])]) {
 #[test]
 fn rejected_events_convert_and_old_auth_is_checked() {
     let canonical_room = "!v1:old.example";
+    // The server rejects an event with a field this long.
+    let long = "k".repeat(300);
     let event = |id: &str, auth: &str| {
         format!(
-            r#"{{"type":"m.room.topic","state_key":"","event_id":"{id}","room_id":"{canonical_room}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[{auth}],"prev_events":[["$create:x",{{"sha256":"x"}}]]}}"#
+            r#"{{"type":"m.room.topic","state_key":"{long}","event_id":"{id}","room_id":"{canonical_room}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[{auth}],"prev_events":[["$create:x",{{"sha256":"x"}}]]}}"#
         )
     };
     let create = r#"["$create:x",{"sha256":"x"}]"#;
@@ -730,18 +797,14 @@ fn rejected_events_convert_and_old_auth_is_checked() {
             &db,
             canonical_room,
             "$bad:x",
-            r#"{"outlier":true}"#,
+            "{}",
             &event("$bad:x", create),
         );
         put_old_auth(&db, canonical_room, old_auth);
         db.pool(ShardType::EventDag).sync().unwrap();
         drop(db);
-        let rejected = root.join("rejected.txt");
-        std::fs::write(&rejected, "$bad:x auth_error\n").unwrap();
-        let outliers = root.join("outliers.txt");
-        std::fs::write(&outliers, "").unwrap();
         let dest = root.join("dest");
-        let result = migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers);
+        let result = migrate(&source, &dest, SERVER, SERVER);
         (root, dest, result)
     };
 
@@ -814,12 +877,25 @@ fn converted_state_events_carry_their_auth_closure() {
             .iter()
             .map(|id| format!(r#"["{id}",{{"sha256":"x"}}]"#))
             .collect();
-        let state = if state { r#""state_key":"","# } else { "" };
+        let rejected = id == "$rejected:x";
+        // The server rejects an event with a field this long.
+        let key = "k".repeat(if rejected { 300 } else { 1 });
+        let state = if state {
+            format!(r#""state_key":"{key}","#)
+        } else {
+            String::new()
+        };
         let body = format!(
             r#"{{"type":"x",{state}"event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[{}],"prev_events":[]}}"#,
             auth.join(",")
         );
-        put_old_event(&db, room_id, id, r#"{"outlier":true}"#, &body);
+        put_old_event(
+            &db,
+            room_id,
+            id,
+            if rejected { "{}" } else { OUTSIDE },
+            &body,
+        );
     };
     auth_of("$create:x", true, &[]);
     auth_of("$member:x", true, &["$create:x"]);
@@ -830,12 +906,8 @@ fn converted_state_events_carry_their_auth_closure() {
     auth_of("$after-gap:x", true, &["$gap:x"]);
     db.pool(ShardType::EventDag).sync().unwrap();
     drop(db);
-    let rejected = root.join("rejected.txt");
-    std::fs::write(&rejected, "$rejected:x auth_error\n").unwrap();
-    let outliers = root.join("outliers.txt");
-    std::fs::write(&outliers, "").unwrap();
     let dest = root.join("dest");
-    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -883,20 +955,21 @@ fn a_missing_previous_event_gets_a_locator() {
     let source = root.join("source");
     let room_id = "!v1:old.example";
     let db = Database::open(source.clone()).unwrap();
-    for (id, prev) in [("$after-gap:x", "$purged:x"), ("$refused:x", "$unknown:x")] {
+    // The server rejects an event with a field this long.
+    let long = "x".repeat(300);
+    for (id, prev, kind, metadata) in [
+        ("$after-gap:x", "$purged:x", "x", OUTSIDE),
+        ("$refused:x", "$unknown:x", long.as_str(), "{}"),
+    ] {
         let body = format!(
-            r#"{{"type":"x","event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[],"prev_events":[["{prev}",{{"sha256":"x"}}]]}}"#
+            r#"{{"type":"{kind}","event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":2,"origin_server_ts":2,"auth_events":[],"prev_events":[["{prev}",{{"sha256":"x"}}]]}}"#
         );
-        put_old_event(&db, room_id, id, r#"{"outlier":true}"#, &body);
+        put_old_event(&db, room_id, id, metadata, &body);
     }
     db.pool(ShardType::EventDag).sync().unwrap();
     drop(db);
-    let rejected = root.join("rejected.txt");
-    std::fs::write(&rejected, "$refused:x auth_error\n").unwrap();
-    let outliers = root.join("outliers.txt");
-    std::fs::write(&outliers, "").unwrap();
     let dest = root.join("dest");
-    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -967,7 +1040,7 @@ fn migrate_merges_separate_metadata_into_the_event() {
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("source");
     let (room_id, id) = ("!v1:old.example", "$one:old.example");
-    let metadata = r#"{"outlier":true,"send_on_behalf_of":"other"}"#;
+    let metadata = r#"{"out_of_band_membership":true,"send_on_behalf_of":"other"}"#;
     let body = r#"{"type":"x","event_id":"$one:old.example","room_id":"!v1:old.example","sender":"@a:old.example","content":{},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}"#;
     let put_metadata = |event_id: &str, value: &str| {
         let db = Database::open(source.clone()).unwrap();
@@ -985,12 +1058,13 @@ fn migrate_merges_separate_metadata_into_the_event() {
     put_old_event(&db, room_id, id, metadata, body);
     db.pool(ShardType::EventDag).sync().unwrap();
     drop(db);
-    let empty = root.join("empty.txt");
-    std::fs::write(&empty, "").unwrap();
-    let run = |name: &str| migrate(&source, &root.join(name), SERVER, SERVER, &empty, &empty);
+    let run = |name: &str| migrate(&source, &root.join(name), SERVER, SERVER);
 
     // The same fields in another order are the same metadata.
-    put_metadata(id, r#"{"send_on_behalf_of":"other","outlier":true}"#);
+    put_metadata(
+        id,
+        r#"{"send_on_behalf_of":"other","out_of_band_membership":true}"#,
+    );
     run("same").unwrap();
     let db = Database::open_with_policies(
         root.join("same"),
@@ -1016,7 +1090,7 @@ fn migrate_merges_separate_metadata_into_the_event() {
     assert_eq!(stored, 1);
     drop(db);
 
-    put_metadata(id, r#"{"outlier":true}"#);
+    put_metadata(id, OUTSIDE);
     let error = format!("{:#}", run("differs").unwrap_err());
     assert!(error.contains("send_on_behalf_of"), "{error}");
     put_metadata(id, metadata);
@@ -1101,16 +1175,15 @@ fn state_side_records_are_all_accounted_for() {
     let by_hash = format!("${}", "A".repeat(43));
     let body = |id: &str, prev: &str| {
         format!(
-            r#"{{"type":"x","event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[{prev}]}}"#
+            r#"{{"type":"x","state_key":"{id}","event_id":"{id}","room_id":"{room_id}","sender":"@a:old.example","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[{prev}]}}"#
         )
     };
     let db = Database::open(store.clone()).unwrap();
     put_old_event(&db, room_id, one, "{}", &body(one, ""));
     let previous_ids = format!(r#"["{one}",{{}}],["{by_hash}",{{}}]"#);
     put_old_event(&db, room_id, two, "{}", &body(two, &previous_ids));
-    for (id, group) in [(one, 7_i64), (two, 7)] {
-        let key = format!("event_to_state_group:{}:{id}", namespace_hex(SERVER));
-        put_old_flat(&db, key.as_bytes(), &group.to_be_bytes());
+    for id in [one, two] {
+        put_old_state_group(&db, id, 7);
     }
     put_old_auth(&db, room_id, &[(one, &[]), (two, &[])]);
     for id in [one, two, by_hash.as_str()] {
@@ -1134,13 +1207,11 @@ fn state_side_records_are_all_accounted_for() {
     db.pool(ShardType::EventDag).sync().unwrap();
     db.pool(ShardType::State).sync().unwrap();
     drop(db);
+    put_old_state(&store, room_id, 7, &[("x", one, one), ("x", two, two)]);
 
-    let empty = work_dir.join("empty.txt");
-    std::fs::write(&empty, "").unwrap();
-    let convert =
-        |name: &str| migrate(&store, &work_dir.join(name), SERVER, SERVER, &empty, &empty);
+    let convert = |name: &str| migrate(&store, &work_dir.join(name), SERVER, SERVER);
     let before = snapshot(&store);
-    let report = check_state_side(&store, SERVER).unwrap();
+    let report = check_state_side(&store, SERVER, SERVER).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.counts["previous-event records matching"], 1);
     assert_eq!(report.counts["events with no previous-event record"], 0);
@@ -1162,7 +1233,7 @@ fn state_side_records_are_all_accounted_for() {
         db.pool(ShardType::State).sync().unwrap();
     };
     let expect = |name: &str, kind: &str| {
-        let report = check_state_side(&store, SERVER).unwrap();
+        let report = check_state_side(&store, SERVER, SERVER).unwrap();
         let kinds: Vec<_> = report.problems.keys().collect();
         assert_eq!(kinds, [&kind], "{:?}", report.problems);
         convert(name).unwrap_err();
@@ -1229,12 +1300,11 @@ fn what_purges_leave_behind_is_told_apart_from_damage() {
     let (room, deleted) = ("!v1:old.example", "!deleted:old.example");
     let [kept, gone, later, bye] = ["$kept:x", "$gone:x", "$later:x", "$bye:x"];
     let body = format!(
-        r#"{{"type":"x","event_id":"{kept}","room_id":"{room}","sender":"@a:x","content":{{}},"auth_events":[],"prev_events":[]}}"#
+        r#"{{"type":"x","state_key":"","event_id":"{kept}","room_id":"{room}","sender":"@a:x","content":{{}},"auth_events":[],"prev_events":[]}}"#
     );
     let db = Database::open(store.clone()).unwrap();
     put_old_event(&db, room, kept, "{}", &body);
-    let key = format!("event_to_state_group:{}:{kept}", namespace_hex(SERVER));
-    put_old_flat(&db, key.as_bytes(), &7_i64.to_be_bytes());
+    put_old_state_group(&db, kept, 7);
     put_old_auth(&db, room, &[(kept, &[])]);
     put_old_prev(
         &db,
@@ -1255,7 +1325,7 @@ fn what_purges_leave_behind_is_told_apart_from_damage() {
     child_list(&db, deleted, "$first:x", bye);
     put_old_edge_locator(&db, deleted, "$first:x", true);
     put_old_auth(&db, deleted, &[("$first:x", &[]), (bye, &["$first:x"])]);
-    let deleted_prefix = mtxdb::state_hamt::room_hamt_prefix(deleted);
+    let deleted_prefix = old_room_prefix(deleted);
     let deleted_state = blake3_node(&[b"mtxdb/member/v1", b"STAT", &deleted_prefix]);
     let tree_node = NodeData::from_slice(b"MTHN tree node");
     db.pool(ShardType::State)
@@ -1264,31 +1334,29 @@ fn what_purges_leave_behind_is_told_apart_from_damage() {
     db.pool(ShardType::EventDag).sync().unwrap();
     db.pool(ShardType::State).sync().unwrap();
     drop(db);
-    let digest = Sha256::digest(SERVER.as_bytes());
-    let mut entry = [&b"MTRI"[..], &digest[..16], &42_i64.to_be_bytes()].concat();
-    entry.extend(deleted_prefix);
-    let index_dir = store.join("room_index");
-    std::fs::create_dir_all(&index_dir).unwrap();
-    let file = format!("index-{:02x}.bin", digest[0] % 64);
-    std::fs::write(index_dir.join(file), entry).unwrap();
+    put_old_state(&store, room, 7, &[("x", "", kept)]);
+    put_old_room_index(&store, 42, deleted_prefix);
 
-    let empty = work_dir.join("empty.txt");
-    std::fs::write(&empty, "").unwrap();
-    let convert =
-        |name: &str| migrate(&store, &work_dir.join(name), SERVER, SERVER, &empty, &empty);
-    let report = check_state_side(&store, SERVER).unwrap();
+    let convert = |name: &str| migrate(&store, &work_dir.join(name), SERVER, SERVER);
+    let report = check_state_side(&store, SERVER, SERVER).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.counts["purged events still named by edges"], 3);
     assert_eq!(report.counts["state groups of deleted rooms"], 1);
     convert("good").unwrap();
-    assert!(!work_dir.join("good/room_index").exists());
+    let index = std::fs::read_dir(work_dir.join("good/room_index")).unwrap();
+    let files: Vec<_> = index.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(
+        files,
+        ["index-07.bin"],
+        "the deleted room's entry is left out"
+    );
 
     let problems_with = |write: &dyn Fn(&Database)| {
         let db = Database::open(store.clone()).unwrap();
         write(&db);
         db.pool(ShardType::State).sync().unwrap();
         drop(db);
-        let report = check_state_side(&store, SERVER).unwrap();
+        let report = check_state_side(&store, SERVER, SERVER).unwrap();
         report.problems.keys().copied().collect::<Vec<_>>()
     };
     // `bye` still has its edge record, so its room was not deleted.
@@ -1341,26 +1409,18 @@ fn flags_are_listed_for_every_room_of_a_converted_store() {
     let db = Database::open(source.clone()).unwrap();
     let redacts = |id: &str| format!(r#""type":"m.room.redaction","redacts":"{id}""#);
     let plain = || r#""type":"x""#.to_owned();
+    let soft_failed = r#"{"soft_failed":true,"out_of_band_membership":true}"#;
+    let recheck = r#"{"recheck_redaction":true,"out_of_band_membership":true}"#;
+    // The server rejects an event with a field this long.
+    let long = format!("@{}:x", "a".repeat(300));
     for (room, id, sender, fields, metadata) in [
-        ("!a:x", "$1:x", "@a:x", plain(), r#"{"soft_failed":true}"#),
-        ("!a:x", "$2:x", "@a:x", plain(), "{}"),
+        ("!a:x", "$1:x", "@a:x", plain(), soft_failed),
+        ("!a:x", "$2:x", "@a:x", plain(), OUTSIDE),
         // The first redaction of `$2:x` is from a server that may not redact it.
-        (
-            "!a:x",
-            "$3:x",
-            "@a:y",
-            redacts("$2:x"),
-            r#"{"recheck_redaction":true}"#,
-        ),
-        (
-            "!a:x",
-            "$4:x",
-            "@b:x",
-            redacts("$2:x"),
-            r#"{"recheck_redaction":true}"#,
-        ),
-        ("!a:x", "$5:x", "@a:x", redacts("$1:x"), "{}"),
-        ("!b:x", "$6:x", "@a:x", plain(), r#"{"soft_failed":true}"#),
+        ("!a:x", "$3:x", "@a:y", redacts("$2:x"), recheck),
+        ("!a:x", "$4:x", "@b:x", redacts("$2:x"), recheck),
+        ("!a:x", "$5:x", long.as_str(), redacts("$1:x"), "{}"),
+        ("!b:x", "$6:x", "@a:x", plain(), soft_failed),
     ] {
         let body = format!(
             r#"{{{fields},"event_id":"{id}","room_id":"{room}","sender":"{sender}","content":{{}},"depth":1,"origin_server_ts":1,"auth_events":[],"prev_events":[]}}"#
@@ -1377,12 +1437,8 @@ fn flags_are_listed_for_every_room_of_a_converted_store() {
     db.pool(ShardType::EventDag).sync().unwrap();
     db.pool(ShardType::State).sync().unwrap();
     drop(db);
-    let rejected = root.join("rejected.txt");
-    std::fs::write(&rejected, "$5:x auth_error\n").unwrap();
-    let outliers = root.join("outliers.txt");
-    std::fs::write(&outliers, "$1:x\n$2:x\n$3:x\n$4:x\n$6:x\n").unwrap();
     let dest = root.join("dest");
-    migrate(&source, &dest, SERVER, SERVER, &rejected, &outliers).unwrap();
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -1413,4 +1469,111 @@ fn flags_are_listed_for_every_room_of_a_converted_store() {
         redacted.unwrap().status.redacted_by.as_deref(),
         Some(&b"$4:x"[..])
     );
+}
+
+/// Which events are outliers and which were rejected comes from the store alone.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn statuses_are_worked_out_from_the_store() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let room_id = "!v1:old.example";
+    let (a, b) = ("@a:old.example", "@b:old.example");
+    let (create, join) = ("$create:x", "$join:x");
+    let creator = format!(r#"{{"creator":"{a}"}}"#);
+    let joined = r#"{"membership":"join"}"#;
+    let db = Database::open(source.clone()).unwrap();
+    let mut depth = 0;
+    let mut put = |id: &str,
+                   kind: &str,
+                   key: Option<&str>,
+                   sender: &str,
+                   content: &str,
+                   auth: &[&str]| {
+        depth += 1;
+        let key = key.map_or_else(String::new, |key| format!(r#""state_key":"{key}","#));
+        let list = |ids: &[&str]| {
+            let ids: Vec<_> = ids.iter().map(|id| format!(r#"["{id}",{{}}]"#)).collect();
+            ids.join(",")
+        };
+        let prev = if id == create { vec![] } else { vec![create] };
+        let body = format!(
+            r#"{{"type":"{kind}",{key}"event_id":"{id}","room_id":"{room_id}","sender":"{sender}","content":{content},"depth":{depth},"origin_server_ts":{depth},"auth_events":[{}],"prev_events":[{}]}}"#,
+            list(auth),
+            list(&prev),
+        );
+        put_old_event(&db, room_id, id, "{}", &body);
+    };
+    let auth = [create, join];
+    put(create, "m.room.create", Some(""), a, &creator, &[]);
+    put(join, "m.room.member", Some(a), a, joined, &[create]);
+    put("$topic:x", "m.room.topic", Some(""), a, "{}", &auth);
+    put("$no-topic:x", "m.room.topic", Some(""), b, "{}", &[create]);
+    put("$hello:x", "m.room.message", None, a, "{}", &auth);
+    put("$stranger:x", "m.room.message", None, b, "{}", &[create]);
+    put("$seen:x", "m.room.topic", Some(""), a, "{}", &auth);
+    put("$seen-bad:x", "m.room.topic", Some(""), b, "{}", &[create]);
+    for (id, group) in [
+        (create, 1),
+        (join, 2),
+        ("$topic:x", 3),
+        ("$no-topic:x", 3),
+        ("$hello:x", 3),
+        ("$stranger:x", 3),
+    ] {
+        put_old_state_group(&db, id, group);
+    }
+    db.pool(ShardType::EventDag).sync().unwrap();
+    db.pool(ShardType::State).sync().unwrap();
+    drop(db);
+    let state = [
+        ("m.room.create", "", create),
+        ("m.room.member", a, join),
+        ("m.room.topic", "", "$topic:x"),
+    ];
+    put_old_state(&source, room_id, 1, &state[..1]);
+    put_old_state(&source, room_id, 2, &state[..2]);
+
+    // Group 3 is not stored, so nothing shows what became of its events.
+    let error = migrate(&source, &root.join("no-state"), SERVER, SERVER)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot tell whether 4 event(s)"), "{error}");
+    for id in ["$topic:x", "$no-topic:x", "$hello:x", "$stranger:x"] {
+        assert!(
+            error.contains(&format!("{id}: its state group 3")),
+            "{error}"
+        );
+    }
+    let report = crate::migrations::state_check::check_state_side(&source, SERVER, SERVER).unwrap();
+    assert!(report
+        .problems
+        .contains_key("outlier or rejected status cannot be told"));
+
+    put_old_state(&source, room_id, 3, &state);
+    let report = crate::migrations::state_check::check_state_side(&source, SERVER, SERVER).unwrap();
+    assert_eq!(report.counts["outliers"], 2);
+    assert_eq!(report.counts["rejected events"], 3);
+    let dest = root.join("dest");
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
+    let db =
+        Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
+    let rooms = crate::event_flags::read_statuses(&db, None).unwrap();
+    let ids = |wanted: &dyn Fn(&mtxdb::interop::Verdict) -> bool| {
+        let events = rooms[0].events.iter();
+        let mut ids: Vec<_> = events
+            .filter(|event| wanted(&event.status))
+            .map(|event| event.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(ids(&|status| status.outlier), ["$seen-bad:x", "$seen:x"]);
+    assert_eq!(
+        ids(&|status| status.rejection == Some(1)),
+        ["$no-topic:x", "$seen-bad:x", "$stranger:x"]
+    );
+    drop(db);
+    std::fs::remove_dir_all(&root).unwrap();
 }

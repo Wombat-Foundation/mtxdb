@@ -204,6 +204,16 @@ mod tests {
         assert_eq!(room_hamt_prefix(&room_id), hash[..8]);
     }
 
+    /// Older room ids hold no hash, so theirs is worked out. The server derives
+    /// the same value, and must keep doing so to find a converted room's state.
+    #[test]
+    fn older_room_prefix_is_blake3_of_the_room_id() {
+        assert_eq!(
+            hex::encode(room_hamt_prefix("!room:test.example")),
+            "2fb55c933b8a960a"
+        );
+    }
+
     fn encode_base64(bytes: &[u8]) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;

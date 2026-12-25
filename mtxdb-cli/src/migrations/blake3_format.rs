@@ -1,7 +1,7 @@
-//! `migrate-format`: move a homeserver store from the namespaced SHA-256 record
+//! `migrate-synapse`: move a homeserver store from the namespaced SHA-256 record
 //! keys to the BLAKE3 format.
 //!
-//! Only the read-only `--check` exists so far. A BLAKE3 key is computed from the
+//! This is the event half of the read-only `--check`. A BLAKE3 key is computed from the
 //! event id, and the old store keeps no event ids, so each one has to be
 //! recovered from the event body. The check proves that is possible: it derives
 //! every event's id and confirms the id hashes, the old way, to the key the
@@ -111,8 +111,7 @@ pub(crate) fn event_collection_id(canonical_id: &[u8]) -> Option<[u8; 16]> {
 pub(crate) struct CheckReport {
     /// Events whose id was recovered and matches their key and room.
     pub(crate) recovered: usize,
-    /// Recovered events by the disposition their metadata records.
-    pub(crate) outliers: usize,
+    /// Recovered events that their metadata says soft-failed.
     pub(crate) soft_failed: usize,
     /// Rooms those events belong to.
     pub(crate) rooms: usize,
@@ -257,7 +256,6 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
                 Some(Ok((event_id, room_id, metadata))) => {
                     let flag = |name| matches!(metadata.get(name), Some(Value::Bool(true)));
                     report.recovered = report.recovered.saturating_add(1);
-                    report.outliers = report.outliers.saturating_add(usize::from(flag("outlier")));
                     report.soft_failed = report
                         .soft_failed
                         .saturating_add(usize::from(flag("soft_failed")));
@@ -297,7 +295,7 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
     Ok(report)
 }
 
-/// Run `migrate-format --check` and print what it found.
+/// Run `migrate-synapse --check` and print what it found.
 ///
 /// # Errors
 /// Fails if the store cannot be read, any event id cannot be recovered, or the
@@ -306,7 +304,6 @@ pub(crate) fn cmd_check(root: &Path, server_name: &str) -> anyhow::Result<()> {
     let report = check(root, server_name)?;
     println!("Event ids recovered:     {}", report.recovered);
     println!("  rooms:                 {}", report.rooms);
-    println!("  outliers:              {}", report.outliers);
     println!("  soft-failed:           {}", report.soft_failed);
     println!("Leftover metadata:       {}", report.leftover_metadata);
     println!("  differs from event's:  {}", report.leftover_differs);

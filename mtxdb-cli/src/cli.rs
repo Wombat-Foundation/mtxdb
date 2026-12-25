@@ -306,13 +306,11 @@ pub(crate) enum Commands {
         all: bool,
     },
     ReclaimWal,
-    MigrateFormat {
+    MigrateSynapse {
         from: PathBuf,
         to: Option<PathBuf>,
         server_name: String,
         namespace: Option<String>,
-        rejected: Option<PathBuf>,
-        outliers: Option<PathBuf>,
         check: bool,
     },
     Init,
@@ -402,7 +400,7 @@ fn build_cli() -> Command {
         .subcommand(sub_meta())
         .subcommand(sub_sync())
         .subcommand(sub_reclaim_wal())
-        .subcommand(sub_migrate_format())
+        .subcommand(sub_migrate_synapse())
         .subcommand(sub_completions())
         .subcommand(sub_import())
         .subcommand(sub_export())
@@ -800,12 +798,13 @@ fn sub_reclaim_wal() -> Command {
         )
 }
 
-fn sub_migrate_format() -> Command {
-    Command::new("migrate-format")
-        .about("Move a homeserver store to BLAKE3 event-record keys")
+fn sub_migrate_synapse() -> Command {
+    Command::new("migrate-synapse")
+        .about("Convert a stopped Synapse server's store to the BLAKE3 format")
         .long_about(
-            "Move a stopped homeserver's mtxdb store from the old namespaced SHA-256 \
-             record keys and split event metadata/status layout to BLAKE3 event records.\n\n\
+            "Convert the mtxdb store of a stopped Synapse server from its namespaced SHA-256 \
+             record keys to the BLAKE3 format. Nothing else is needed: which events are \
+             outliers or were rejected is worked out from the store.\n\n\
              --check only inventories the source read-only. Otherwise --to names a fresh \
              destination directory; the source is never modified.",
         )
@@ -836,18 +835,6 @@ fn sub_migrate_format() -> Command {
                 .value_name("NAME")
                 .value_parser(clap::builder::NonEmptyStringValueParser::new())
                 .help("Old embedded_db.namespace when it differs from --server-name"),
-        )
-        .arg(
-            Arg::new("rejected")
-                .long("rejected")
-                .value_name("FILE")
-                .help("Text file listing rejected event ids and optional reasons (one per line)"),
-        )
-        .arg(
-            Arg::new("outliers")
-                .long("outliers")
-                .value_name("FILE")
-                .help("Text file listing outlier event ids (one per line)"),
         )
         .arg(
             Arg::new("check")
@@ -1919,13 +1906,11 @@ fn parse_cli() -> Cli {
             all: m.get_flag("all"),
         },
         Some(("reclaim-wal", _)) => Commands::ReclaimWal,
-        Some(("migrate-format", m)) => Commands::MigrateFormat {
+        Some(("migrate-synapse", m)) => Commands::MigrateSynapse {
             from: PathBuf::from(m.get_one::<String>("from").unwrap()),
             to: m.get_one::<String>("to").map(PathBuf::from),
             server_name: m.get_one::<String>("server-name").unwrap().clone(),
             namespace: m.get_one::<String>("namespace").cloned(),
-            rejected: m.get_one::<String>("rejected").map(PathBuf::from),
-            outliers: m.get_one::<String>("outliers").map(PathBuf::from),
             check: m.get_flag("check"),
         },
         Some(("init", _)) => Commands::Init,

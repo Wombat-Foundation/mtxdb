@@ -1,4 +1,4 @@
-//! `migrate-format`: convert a stopped homeserver's old SHA-256 store into the
+//! `migrate-synapse`: convert a stopped homeserver's old SHA-256 store into the
 //! target BLAKE3 event-record store.
 //!
 //! The source is opened read-only and never modified. All source records are
@@ -10,8 +10,10 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use super::old_room_prefix;
 use super::redactions::{decode_recorded_redaction, find_redactions, EventFacts, Redactions};
 use super::source_scan;
+use super::statuses::{self, StoredEvent};
 use super::steps::Steps;
 use anyhow::{anyhow, bail, Context as _};
 use mtxdb::auth_closure::AuthClosure;
@@ -39,7 +41,7 @@ use super::leftovers::find_leftovers;
 use super::old_edges::{check_edge_locators, check_prev_collection};
 
 const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
-const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v1";
+const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v2";
 const OLD_INDEX_RECORD_LEN: usize = 36;
 const NEW_INDEX_RECORD_LEN: usize = 20;
 const INDEX_MAGIC: &[u8; 4] = b"MTRI";
@@ -172,59 +174,6 @@ fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<CollectionMap> {
     source_scan::scan_pool(root, pool)
 }
 
-fn read_id_set(path: &Path, label: &str) -> anyhow::Result<BTreeSet<String>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading {label} file {}", path.display()))?;
-    let mut out = BTreeSet::new();
-    for (line_no, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !out.insert(line.to_owned()) {
-            bail!(
-                "duplicate event id {line} on {label} line {}",
-                line_no.saturating_add(1)
-            );
-        }
-    }
-    Ok(out)
-}
-
-fn read_rejected(path: &Path) -> anyhow::Result<BTreeMap<String, u8>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading rejected file {}", path.display()))?;
-    let mut out = BTreeMap::new();
-    for (line_no, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let event_id = parts.next().expect("non-empty line has a token");
-        let reason = parts.next().unwrap_or("auth_error");
-        let code = match reason {
-            "auth_error" | "1" => 1,
-            "oversized_event" | "2" => 2,
-            "partial_state_auth_error" | "3" => 3,
-            other => other.parse::<u8>().with_context(|| {
-                format!(
-                    "invalid rejection reason {other:?} on line {} of {}",
-                    line_no.saturating_add(1),
-                    path.display()
-                )
-            })?,
-        };
-        if out.insert(event_id.to_owned(), code).is_some() {
-            bail!(
-                "duplicate rejected event {event_id} on line {}",
-                line_no.saturating_add(1)
-            );
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) fn read_old_room_index(
     source: &Path,
     namespace: &str,
@@ -326,7 +275,6 @@ struct SourceEvent {
     new_node: NodeId,
     target_record: Vec<u8>,
     rejected: bool,
-    outlier: bool,
     is_state: bool,
     prev: Vec<String>,
     /// `None` for a rejected state DAG event whose auth events were never
@@ -355,9 +303,8 @@ pub(crate) fn redacted_ids(body: &Value) -> Vec<String> {
 #[allow(clippy::too_many_lines)]
 fn build_migration(
     source: &Path,
+    server_name: &str,
     namespace: &str,
-    rejected_path: &Path,
-    outliers_path: &Path,
 ) -> anyhow::Result<MigrationOutput> {
     let source_event_pool = scan_pool(source, ShardType::EventDag)?;
     let source_state_pool = scan_pool(source, ShardType::State)?;
@@ -368,14 +315,12 @@ fn build_migration(
             source_server_pool.len()
         );
     }
-    let rejected = read_rejected(rejected_path)?;
-    let outliers = read_id_set(outliers_path, "outliers")?;
     let old_index = read_old_room_index(source, namespace)?;
 
     let locator_collections = locator_collections();
 
     let mut events = Vec::new();
-    let mut facts = Vec::new();
+    let mut contents = Vec::new();
     let mut old_nodes: HashMap<NodeId, usize> = HashMap::new();
     let mut new_nodes: HashMap<NodeId, String> = HashMap::new();
     let mut old_event_collection_ids = HashSet::new();
@@ -435,14 +380,9 @@ fn build_migration(
             if event_collection_id(room_id.as_bytes()) != Some(*collection) {
                 bail!("event {event_id} is stored outside its room {room_id}");
             }
-            let metadata_outlier = metadata_value
-                .as_ref()
-                .is_some_and(|value| matches!(value.get("outlier"), Some(Value::Bool(true))));
             let soft_failed = metadata_value
                 .as_ref()
                 .is_some_and(|value| matches!(value.get("soft_failed"), Some(Value::Bool(true))));
-            let outlier = outliers.contains(&event_id) || metadata_outlier;
-            let rejected_code = rejected.get(&event_id).copied();
             let new_node = mtxdb::event_record_id(event_id.as_bytes());
             if let Some(existing) = new_nodes.insert(new_node, event_id.clone()) {
                 bail!(
@@ -458,9 +398,7 @@ fn build_migration(
                 ..StoredEventRecord::default()
             };
             record.status = Verdict {
-                rejection: rejected_code,
                 soft_fail: soft_failed.then_some(REASON_UNRECORDED),
-                outlier,
                 ..Verdict::default()
             };
             let target_record = encode_event_record(&record)
@@ -473,23 +411,13 @@ fn build_migration(
                 &room_id,
             )
             .map_err(|error| anyhow!("event {event_id}: {error}"))?;
-            if auth.is_none() && rejected_code.is_none() {
-                bail!("state DAG event {event_id} has no calculated auth events");
-            }
             let redacts = redacted_ids(&body_value);
-            facts.push(EventFacts::new(
-                &event_id,
-                &room_id,
-                &body_value,
-                metadata_value.as_ref(),
-                rejected_code.is_some(),
-            ));
             if old_nodes.insert(*node, events.len()).is_some() {
                 bail!("duplicate old event node id {}", hex::encode(node));
             }
             metadata_of.insert(
                 split_metadata_node_id(namespace, &event_id),
-                (event_id.clone(), metadata_value),
+                (event_id.clone(), metadata_value.clone()),
             );
             events.push(SourceEvent {
                 event_id,
@@ -497,13 +425,13 @@ fn build_migration(
                 room_collection: *collection,
                 new_node,
                 target_record,
-                rejected: rejected_code.is_some(),
-                outlier,
+                rejected: false,
                 is_state: body_value.get("state_key").is_some(),
                 prev,
                 auth,
                 redacts,
             });
+            contents.push((format_version, metadata_value, body_value));
         }
         for (node, bytes, error) in not_events {
             merge_split_metadata(&metadata_of, node, bytes).with_context(|| {
@@ -520,6 +448,14 @@ fn build_migration(
     if leftovers > 0 {
         eprintln!("merged {leftovers} separate metadata record(s) into their events");
     }
+
+    let facts = set_statuses(
+        namespace,
+        server_name,
+        &source_state_pool,
+        &mut events,
+        &contents,
+    )?;
 
     let mut located = HashSet::new();
     for (collection, records) in &source_event_pool {
@@ -598,11 +534,6 @@ fn build_migration(
             let count = references.entry(state_group).or_default();
             *count = count.saturating_add(1);
             state_groups.insert(state_group);
-        } else if !event.outlier && !event.rejected {
-            bail!(
-                "non-outlier, non-rejected event {} has no event_to_state_group record",
-                event.event_id
-            );
         }
     }
 
@@ -699,7 +630,7 @@ fn build_migration(
     let mut auth_by_collection: HashMap<[u8; 16], String> = HashMap::new();
     let mut prev_by_collection: HashMap<[u8; 16], String> = HashMap::new();
     for room_id in &room_ids {
-        let prefix = mtxdb::state_hamt::room_hamt_prefix(room_id).to_vec();
+        let prefix = old_room_prefix(room_id).to_vec();
         let stat = state_collection(&prefix);
         if let Some(existing) = prefix_to_room.insert(prefix, room_id.clone()) {
             if existing != *room_id {
@@ -849,7 +780,9 @@ fn build_migration(
     let mut target_index: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
     for (&sg, prefix) in &old_index {
         if !leftovers.state_groups.contains(&sg) {
-            target_index.insert(sg, prefix.clone());
+            let room_id = &prefix_to_room[prefix];
+            let prefix = mtxdb::state_hamt::room_hamt_prefix(room_id).to_vec();
+            target_index.insert(sg, prefix);
         }
     }
 
@@ -871,6 +804,8 @@ fn convert_state_collection(
     index_entries: &[(i64, Vec<u8>)],
     writes: &mut Writes,
 ) -> anyhow::Result<()> {
+    let new_prefix = mtxdb::state_hamt::room_hamt_prefix(room_id);
+    let writes = writes.entry(state_collection(&new_prefix)).or_default();
     let mut handled: HashSet<NodeId> = HashSet::new();
     let mut semantic_ids: HashSet<[u8; 32]> = HashSet::new();
 
@@ -885,7 +820,7 @@ fn convert_state_collection(
                 hex::encode(collection)
             );
         }
-        if prefix != mtxdb::state_hamt::room_hamt_prefix(room_id) {
+        if prefix != old_room_prefix(room_id) {
             bail!("HAMT root room prefix does not match room {room_id}");
         }
         let old_node = old_state_group_root_node_id(namespace, &state_group_id);
@@ -899,17 +834,22 @@ fn convert_state_collection(
         semantic_ids.insert(state_group_id);
         handled.insert(*node);
         let new_node = mtxdb::interop::hamt_root_id(&state_group_id);
-        writes
-            .entry(*collection)
-            .or_default()
-            .push((new_node, NodeData::from_slice(value)));
+        let root = mtxdb::state_hamt::decode_state_hamt_root(value)
+            .ok_or_else(|| anyhow!("HAMT root for room {room_id} cannot be read"))?;
+        let new_root = mtxdb::state_hamt::encode_state_hamt_root(
+            &new_prefix,
+            room_id,
+            &root.root_hash,
+            &root.lattice,
+        );
+        writes.push((new_node, NodeData::from_slice(&new_root)));
         let old_refcount = old_state_group_refcount_node_id(namespace, &state_group_id);
         if let Some(refcount) = records.get(&old_refcount) {
             if refcount.len() != 8 {
                 bail!("HAMT root refcount for room {room_id} is not 8 bytes");
             }
             handled.insert(old_refcount);
-            writes.entry(*collection).or_default().push((
+            writes.push((
                 mtxdb::interop::hamt_root_refcount_id(&state_group_id),
                 NodeData::from_slice(refcount),
             ));
@@ -929,7 +869,7 @@ fn convert_state_collection(
             bail!("HAMT root pointer for state group {state_group} names a missing semantic root");
         }
         handled.insert(old_node);
-        writes.entry(*collection).or_default().push((
+        writes.push((
             mtxdb::interop::hamt_root_pointer_id(*state_group),
             NodeData::from_slice(value),
         ));
@@ -952,10 +892,7 @@ fn convert_state_collection(
                 hex::encode(node)
             );
         }
-        writes
-            .entry(*collection)
-            .or_default()
-            .push((*node, NodeData::from_slice(value)));
+        writes.push((*node, NodeData::from_slice(value)));
     }
     Ok(())
 }
@@ -1313,20 +1250,82 @@ fn rebuild_csr(db: &Database, events: &[SourceEvent]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Work out which events are outliers and which were rejected, and save that in
+/// their records. Returns what decides which events are redacted.
+fn set_statuses(
+    namespace: &str,
+    server_name: &str,
+    state: &CollectionMap,
+    events: &mut [SourceEvent],
+    contents: &[(i32, Option<Value>, Value)],
+) -> anyhow::Result<Vec<EventFacts>> {
+    let stored: Vec<StoredEvent<'_>> = events
+        .iter()
+        .zip(contents)
+        .map(|(event, (format_version, metadata, body))| StoredEvent {
+            id: &event.event_id,
+            room_id: &event.room_id,
+            format_version: *format_version,
+            body,
+            metadata: metadata.as_ref(),
+            auth: event.auth.as_deref(),
+        })
+        .collect();
+    let found = statuses::work_out(namespace, server_name, state, &stored)?;
+    let unsettled = statuses::unsettled(stored.iter().map(|event| event.id), &found);
+    if !unsettled.is_empty() {
+        bail!(
+            "cannot tell whether {} event(s) are outliers or were rejected:\n  {}",
+            unsettled.len(),
+            unsettled.join("\n  ")
+        );
+    }
+    let mut facts = Vec::with_capacity(events.len());
+    let (mut outliers, mut rejections) = (0_usize, 0_usize);
+    for ((event, status), (_, metadata, body)) in events.iter_mut().zip(found).zip(contents) {
+        let status = status.map_err(|error| anyhow!("{}: {error}", event.event_id))?;
+        event.rejected = status.rejection.is_some();
+        outliers = outliers.saturating_add(usize::from(status.outlier));
+        rejections = rejections.saturating_add(usize::from(event.rejected));
+        change_record(event, |record| {
+            record.status.outlier = status.outlier;
+            record.status.rejection = status.rejection;
+        })?;
+        facts.push(EventFacts::new(
+            &event.event_id,
+            &event.room_id,
+            body,
+            metadata.as_ref(),
+            event.rejected,
+        ));
+    }
+    eprintln!("outliers: {outliers}, rejected events: {rejections}");
+    Ok(facts)
+}
+
+fn change_record(
+    event: &mut SourceEvent,
+    change: impl FnOnce(&mut StoredEventRecord),
+) -> anyhow::Result<()> {
+    let encode = || {
+        let mut record = decode_event_record_for(event.event_id.as_bytes(), &event.target_record)?;
+        change(&mut record);
+        encode_event_record(&record)
+    };
+    event.target_record =
+        encode().map_err(|error| anyhow!("record of {}: {error}", event.event_id))?;
+    Ok(())
+}
+
 /// Name the redaction of every redacted event in its record.
 fn mark_redacted(events: &mut [SourceEvent], redactions: &Redactions) -> anyhow::Result<()> {
     for event in events {
         let Some(redaction_id) = redactions.redacted_by.get(&event.event_id) else {
             continue;
         };
-        let mark = || {
-            let mut record =
-                decode_event_record_for(event.event_id.as_bytes(), &event.target_record)?;
+        change_record(event, |record| {
             record.status.redacted_by = Some(redaction_id.clone().into_bytes());
-            encode_event_record(&record)
-        };
-        event.target_record =
-            mark().map_err(|error| anyhow!("redaction of {}: {error}", event.event_id))?;
+        })?;
     }
     eprintln!(
         "events marked as redacted: {}",
@@ -1601,6 +1600,17 @@ fn verify_destination(
             }
         }
     }
+    // The edge collections are not in the map: they are verified separately.
+    for (collection, expected) in &expected_state_map {
+        let mut nodes = state.get(collection).into_iter().flat_map(BTreeMap::keys);
+        if let Some(node) = nodes.find(|node| !expected.contains_key(*node)) {
+            bail!(
+                "destination State record {} in {} was not expected",
+                hex::encode(node),
+                hex::encode(collection)
+            );
+        }
+    }
     let marker_record = state
         .get(&flat)
         .and_then(|records| records.get(&marker_node))
@@ -1651,8 +1661,6 @@ pub(crate) fn migrate(
     dest: &Path,
     server_name: &str,
     namespace: &str,
-    rejected_path: &Path,
-    outliers_path: &Path,
 ) -> anyhow::Result<()> {
     if source == dest {
         bail!("--from and --to must be different directories");
@@ -1680,11 +1688,10 @@ pub(crate) fn migrate(
         bail!("partial destination {} already exists", temp.display());
     }
 
-    let _ = server_name;
     let mut steps = Steps::start();
     let result = (|| -> anyhow::Result<()> {
         let (source_dag, source_state, _source_server, index, mut events, state_writes) =
-            build_migration(source, namespace, rejected_path, outliers_path)?;
+            build_migration(source, server_name, namespace)?;
         steps.done("read the source and convert its records");
         let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())]);
         let _ = source_dag;

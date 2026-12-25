@@ -1520,7 +1520,8 @@ pub(crate) fn judge_event_with_state(
     judge_event_auth(event, subject, index, lean, create, version, Some(base))
 }
 
-fn judge_event_auth(
+/// Judge an event against its auth events and, if given, the state before it.
+pub(crate) fn judge_event_auth(
     event: &RoomEvent,
     subject: Option<&LeanEvent<String>>,
     index: &HashMap<&[u8], usize>,
