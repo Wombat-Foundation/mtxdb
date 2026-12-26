@@ -1009,6 +1009,15 @@ fn open_database(dir: PathBuf) -> anyhow::Result<Database> {
         .map_err(Into::into)
 }
 
+/// Open the database as its writer. Record writes go through its shared WAL;
+/// [`open_store`] is only for maintenance of one pool's packs. Call `sync_all`
+/// on the pool before exiting: `get` and `export` read its packs without
+/// replaying the WAL.
+fn open_writer(cli: &Cli) -> anyhow::Result<Database> {
+    open_database(open_layout(cli)?.root().to_path_buf())
+        .context("opening the database for writing")
+}
+
 /// Open the store as its exclusive writer. Fails fast if another process
 /// (e.g. a live embedder) already holds the writer lock — required for
 /// any command that mutates data.
@@ -1283,10 +1292,13 @@ fn other_shard_type_node_hint(cli: &Cli, node_id: &[u8; 16]) -> String {
 fn cmd_put(cli: &Cli, collection: &str, id: &str, data: &str) -> anyhow::Result<()> {
     let collection_id = parse_collection_id(collection)?;
     let node_id = parse_node_id(id)?;
-    let store = open_store(cli)?;
+    let database = open_writer(cli)?;
+    let shard_type = cli.require_shard_type()?;
     let node_data = NodeData::new(bytes::Bytes::from(data.as_bytes().to_vec()));
-    store.put(&collection_id, &node_id, &node_data)?;
-    store.sync()?;
+    let txn = database.begin_transaction();
+    txn.put(shard_type, collection_id, node_id, &node_data)?;
+    txn.commit()?;
+    database.pool(shard_type).sync_all()?;
     let collection_hex = format_id(&collection_id);
     let id_hex = format_id(&node_id);
     eprintln!(
@@ -17638,15 +17650,25 @@ fn cmd_drop(cli: &Cli, collections: &[String], yes: bool) -> anyhow::Result<()> 
         }
     }
 
-    let store = open_store(cli)?;
-    for collection_id in collection_ids {
-        let count = store
-            .collection_index_info(&collection_id)
-            .map_or(0, |(len, _, _)| len);
-        store.delete_collection(&collection_id)?;
+    let database = open_writer(cli)?;
+    let shard_type = cli.require_shard_type()?;
+    let txn = database.begin_transaction();
+    let mut counts = Vec::with_capacity(collection_ids.len());
+    for &collection_id in &collection_ids {
+        counts.push(
+            database
+                .pool(shard_type)
+                .collection_index_info(&collection_id)
+                .map_or(0, |(len, _, _)| len),
+        );
+        txn.delete_collection(shard_type, collection_id)?;
+    }
+    txn.commit()?;
+    database.pool(shard_type).sync_all()?;
+    for (collection_id, count) in collection_ids.iter().zip(counts) {
         println!(
             "deleted {count} nodes for collection {}",
-            format_id(&collection_id)
+            format_id(collection_id)
         );
     }
     Ok(())
@@ -18386,16 +18408,23 @@ fn cmd_remove(cli: &Cli, collection: &str, ids: &[String], yes: bool) -> anyhow:
         }
     }
 
-    let store = open_store(cli)?;
+    let database = open_writer(cli)?;
+    let shard_type = cli.require_shard_type()?;
+    let txn = database.begin_transaction();
     let mut removed = 0usize;
-    for node_id in &node_ids {
-        if store.remove_record(&collection_id, node_id)? {
+    for (node_id, live) in node_ids
+        .iter()
+        .zip(txn.get(shard_type, &collection_id, &node_ids)?)
+    {
+        if live.is_some() {
             removed = removed.saturating_add(1);
         } else {
             eprintln!("skipped {}: not a live record", format_id(node_id));
         }
     }
-    store.sync()?;
+    txn.remove_many(shard_type, collection_id, &node_ids)?;
+    txn.commit()?;
+    database.pool(shard_type).sync_all()?;
     println!(
         "removed {removed} of {} record(s) from collection {}",
         node_ids.len(),

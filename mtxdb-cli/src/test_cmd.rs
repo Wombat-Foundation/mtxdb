@@ -1,7 +1,7 @@
 use super::{
     all_verdicts_present, base_is_incomplete, build_event_dag, canonical_column_width,
-    cmd_auth_check, cmd_collections, cmd_flags, cmd_gap_edit, cmd_gap_list, cmd_get, cmd_import,
-    cmd_import_file, cmd_info, cmd_remove, cmd_repack_coalesced, cmd_scan,
+    cmd_auth_check, cmd_collections, cmd_drop, cmd_flags, cmd_gap_edit, cmd_gap_list, cmd_get,
+    cmd_import, cmd_import_file, cmd_info, cmd_put, cmd_remove, cmd_repack_coalesced, cmd_scan,
     cmd_scan_collection_live_rows, cmd_shards, cmd_stats, cmd_sync, cmd_tombstones,
     collection_canonical_id, committed_through, compile_import_template,
     compute_state_groups_partial, decode_event_json_record, decode_hamt_node, decode_hamt_root,
@@ -8526,6 +8526,54 @@ fn remove_hides_records_and_tombstones_reports_them() {
     // An unknown collection is an error, not an empty report.
     assert!(cmd_tombstones(&report, &format_id(&[0x77u8; 16]), false, false, false).is_err());
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `put`, `remove` and `drop` must work on a database a server has written:
+/// its pools only accept writes that go through the shared WAL.
+#[test]
+fn record_writes_work_on_a_database_a_server_has_used() {
+    let dir = unique_temp_dir();
+    let (first, second, other) = ([0x31u8; 16], [0x32u8; 16], [0x33u8; 16]);
+    let value = NodeData::from_slice(b"server");
+    {
+        let database = Database::open(dir.clone()).unwrap();
+        let txn = database.begin_transaction();
+        for collection in [first, second, other] {
+            txn.put(ShardType::State, collection, [1; 16], &value)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        database.pool(ShardType::State).sync_all().unwrap();
+    }
+    let cli = state_cli(&dir, Commands::ReclaimWal);
+    // The ids that are live, read back the way `get` and `export` do: from the
+    // packs, without replaying the WAL.
+    let live = |collection: [u8; 16]| -> Vec<u8> {
+        let pool_dir = DatabaseLayout::open(dir.clone())
+            .unwrap()
+            .pool_dir(ShardType::State)
+            .unwrap();
+        let store = PackfileStorage::open_read_only(pool_dir).unwrap();
+        let ids: Vec<[u8; 16]> = (1..=3).map(|id| [id; 16]).collect();
+        let found = store.get_many(&collection, &ids).unwrap();
+        (1..=3)
+            .zip(found)
+            .filter_map(|(id, record)| record.map(|_| id))
+            .collect()
+    };
+
+    cmd_put(&cli, &format_id(&first), &format_id(&[2; 16]), "cli").unwrap();
+    assert_eq!(live(first), [1, 2]);
+    // The second id was never live: it is skipped, not an error.
+    let ids = [format_id(&[1; 16]), format_id(&[3; 16])];
+    cmd_remove(&cli, &format_id(&first), &ids, true).unwrap();
+    assert_eq!(live(first), [2]);
+    cmd_drop(&cli, &[format_id(&first), format_id(&second)], true).unwrap();
+    assert!(live(first).is_empty() && live(second).is_empty());
+    assert_eq!(live(other), [1], "an unnamed collection is untouched");
+    cmd_put(&cli, &format_id(&first), &format_id(&[3; 16]), "again").unwrap();
+    assert_eq!(live(first), [3], "dropped records must not come back");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

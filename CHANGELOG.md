@@ -28,6 +28,10 @@
   deleted and recreated, and scans the packs instead. Before, a crash soon after
   the recreation could show the deleted records again: in read-only opens such
   as `mtxdb get` and `export`, and in the writer itself when it had no WAL.
+- `mtxdb put`, `remove` and `drop` now work on a database a server has written.
+  Before, they failed with "this store is configured for journaled writes". Each
+  command is one transaction. Note that `drop` can now delete collections from a
+  stopped server's database, where it used to be refused.
 - The reload of the ledger notices a same-length rewrite within one second.
 - `migrate-synapse` refuses a source pool with history and no ledger, and
   initializes every destination pool with a deletion ledger.
