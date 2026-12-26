@@ -18080,3 +18080,121 @@ fn deleting_an_omitted_collection_saves_a_clean_delta_removal() {
     );
     assert!(!store.collection_exists(&collection));
 }
+
+/// Open prefers a pack with room over a newer full one. A recreated
+/// collection's write must not follow it below the collection's generation
+/// floor, where the next pack scan would drop it.
+#[test]
+fn a_recreated_collection_is_never_written_below_its_floor() {
+    let dir = test_dir("write_below_generation_floor");
+    let other = [0x77u8; 16];
+    // Incompressible, so the pack sizes are what the record sizes say.
+    let data = |seed: u64, len: usize| {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        NodeData::new(bytes::Bytes::from(bytes))
+    };
+    let open = |cap: u64| PackfileStorage::open_with_max_shard_bytes(dir.clone(), cap).unwrap();
+    {
+        let store = open(1 << 20);
+        store.put(&other, &[9u8; 16], &data(1, 64)).unwrap();
+        store
+            .put(&OTHER_COLLECTION, &[1u8; 16], &data(2, 64))
+            .unwrap();
+        store.sync_all().unwrap();
+        store.delete_collection(&OTHER_COLLECTION).unwrap();
+        for n in 0..16u8 {
+            store
+                .put(
+                    &OTHER_COLLECTION,
+                    &[0x10 + n; 16],
+                    &data(3 + u64::from(n), 1024),
+                )
+                .unwrap();
+        }
+        store.sync_all().unwrap();
+    }
+    // The newer pack is over this limit and the older one is not.
+    let late = [0x42u8; 16];
+    {
+        let store = open(8192);
+        store.put(&OTHER_COLLECTION, &late, &data(99, 64)).unwrap();
+        store.sync_all().unwrap();
+    }
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("index.")
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let store = open(8192);
+    assert!(store.get(&OTHER_COLLECTION, &late).unwrap().is_some());
+    assert!(store.get(&OTHER_COLLECTION, &[1u8; 16]).unwrap().is_none());
+}
+
+/// Other collections filling packs rotates the pool while a recreated
+/// collection is choosing its write target. None of its writes may land below
+/// its floor. This is a smoke test: rotation only moves to newer packs, so it
+/// passes without the append guard too.
+#[test]
+fn a_recreated_collection_stays_above_its_floor_during_rotation() {
+    let dir = test_dir("floor_during_rotation");
+    let other = [0x77u8; 16];
+    let id = |n: u32| {
+        let mut id = [0xA5u8; 16];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        id
+    };
+    let data = NodeData::new(bytes::Bytes::from(vec![7u8; 200]));
+    let open = || PackfileStorage::open_with_max_shard_bytes(dir.clone(), 8192).unwrap();
+    {
+        let store = open();
+        store.put(&OTHER_COLLECTION, &id(0), &data).unwrap();
+        store.sync_all().unwrap();
+        store.delete_collection(&OTHER_COLLECTION).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=100 {
+                    store.put(&OTHER_COLLECTION, &id(n), &data).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for n in 1..=100 {
+                    store.put(&other, &id(n), &data).unwrap();
+                }
+            });
+        });
+        store.sync_all().unwrap();
+    }
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("index.")
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let store = open();
+    for n in 1..=100 {
+        assert!(
+            store.get(&OTHER_COLLECTION, &id(n)).unwrap().is_some(),
+            "{n}"
+        );
+    }
+    assert!(store.get(&OTHER_COLLECTION, &id(0)).unwrap().is_none());
+}

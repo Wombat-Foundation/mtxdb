@@ -1081,6 +1081,9 @@ pub struct ShardPool {
     /// home until that shard fills, rather than following the global
     /// cursor wherever unrelated collections have since moved it.
     collection_home: RwLock<HashMap<[u8; 16], u16>>,
+    /// Lowest pack creation sequence each recreated collection may be written
+    /// to. Scans ignore its frames in older packs.
+    collection_floors: RwLock<HashMap<[u8; 16], u32>>,
     /// Unix-seconds timestamp of the currently-persisted stats snapshot,
     /// if one has ever been restored or written by this pool — restored
     /// at open time from an existing `shard_stats.bin`, and updated on
@@ -1735,6 +1738,7 @@ impl ShardPool {
             retired_count: AtomicU64::new(0),
             stats_snapshots: AtomicU64::new(0),
             collection_home: RwLock::new(HashMap::new()),
+            collection_floors: RwLock::new(HashMap::new()),
             stats_persisted_at: RwLock::new(stats_persisted_at),
             last_stats_flush: RwLock::new(None),
             last_sync_split: Mutex::new(None),
@@ -2184,15 +2188,55 @@ impl ShardPool {
     /// home (the pool's current active shard, the same fallback every collection
     /// used before per-collection routing existed).
     fn shard_for_collection(&self, collection_id: &[u8; 16]) -> io::Result<Arc<Shard>> {
-        if let Some(id) = self.collection_home.read().get(collection_id).copied() {
+        // Read the home in its own statement: a guard held into the body would
+        // deadlock against `at_or_above_floor`, which takes the write lock.
+        let home = self.collection_home.read().get(collection_id).copied();
+        if let Some(id) = home {
             if let Some(shard) = self.get_shard(id) {
-                return Ok(shard);
+                return self.at_or_above_floor(collection_id, shard);
             }
         }
         let shard = self.try_active_shard()?;
         self.collection_home
             .write()
             .insert(*collection_id, shard.slot);
+        self.at_or_above_floor(collection_id, shard)
+    }
+
+    /// Record that `collection_id`'s frames count only in packs whose creation
+    /// sequence is at least `floor`. New packs are numbered from there up, even
+    /// if the packs that once held higher numbers are gone.
+    pub(crate) fn set_collection_floor(&self, collection_id: &[u8; 16], floor: u32) {
+        self.collection_floors.write().insert(*collection_id, floor);
+        self.next_creation_seq.fetch_max(floor, Ordering::Relaxed);
+    }
+
+    /// Move `collection_id` off a pack below its floor, where an appended frame
+    /// would be ignored by the next pack scan. Open can leave an old pack
+    /// active when a newer one is full.
+    fn at_or_above_floor(
+        &self,
+        collection_id: &[u8; 16],
+        mut shard: Arc<Shard>,
+    ) -> io::Result<Arc<Shard>> {
+        let Some(floor) = self.collection_floors.read().get(collection_id).copied() else {
+            return Ok(shard);
+        };
+        while shard.creation_seq < floor {
+            let stale_slot = shard.slot;
+            let active = *self.active_write.lock();
+            if self
+                .get_shard(active)
+                .is_some_and(|active| active.creation_seq < floor)
+            {
+                self.rotate()?;
+            }
+            shard = self.try_active_shard()?;
+            self.collection_home
+                .write()
+                .insert(*collection_id, shard.slot);
+            self.maybe_seal_pack(stale_slot);
+        }
         Ok(shard)
     }
 
@@ -2216,7 +2260,7 @@ impl ShardPool {
             .write()
             .insert(*collection_id, shard.slot);
         self.maybe_seal_pack(full_slot);
-        Ok(shard)
+        self.at_or_above_floor(collection_id, shard)
     }
 
     /// Path to the persisted stats snapshot for a base directory.

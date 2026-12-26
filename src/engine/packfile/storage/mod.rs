@@ -3724,6 +3724,8 @@ impl PackfileStorage {
             }
             return Err(StorageError::Io(error));
         }
+        self.shards
+            .set_collection_floor(collection_id, creation_seq);
         Ok(())
     }
 
@@ -4650,6 +4652,9 @@ impl PackfileStorage {
         // Read-only workers may have been opened before a writer recreated
         // this collection. Refresh the durable fence before rescanning packs.
         let disk_fences = Self::load_collection_generation_fences(&self.base_dir)?;
+        for (fenced, floor) in &disk_fences {
+            self.shards.set_collection_floor(fenced, *floor);
+        }
         self.collection_generation_fences.lock().extend(disk_fences);
         // A refresh that publishes a *newly discovered* collection must be
         // excluded from a concurrent checkpoint's fingerprint→snapshot

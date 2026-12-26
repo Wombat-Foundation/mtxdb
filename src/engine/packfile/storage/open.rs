@@ -1077,6 +1077,9 @@ impl PackfileStorage {
         initial_durable_fp: u64,
         omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Self {
+        for (collection_id, floor) in &collection_generation_fences {
+            shards.set_collection_floor(collection_id, *floor);
+        }
         let initial_index_identity_reads = scan_out.index_identity_reads;
         let index_config = crate::index::IndexConfig {
             seed: shards.bucket_seed(),

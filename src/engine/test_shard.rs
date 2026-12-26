@@ -2138,3 +2138,15 @@ fn lock_holder_info_parses_markers_and_rejects_garbage() {
     fs::write(&path, format!("{} 12345", std::process::id())).unwrap();
     assert!(ShardPool::lock_holder_info(&path).unwrap().has_starttime);
 }
+
+/// A floor can outlive every pack that reached it. New packs must still be
+/// numbered from the floor, or a recreated collection's data would be ignored.
+#[test]
+fn a_collection_floor_above_every_pack_numbers_new_packs_from_it() {
+    let pool = ShardPool::open(test_dir("floor_above_packs")).unwrap();
+    let record = test_record(1, 1, b"payload");
+    pool.put_record(&record).unwrap();
+    pool.set_collection_floor(&record.collection_id, 100);
+    let (slot, _offset) = pool.put_record(&record).unwrap();
+    assert!(pool.get_shard(slot).unwrap().creation_seq >= 100);
+}
