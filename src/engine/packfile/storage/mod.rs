@@ -147,6 +147,22 @@ pub enum CheckpointReject {
     IndexUpdateFailed,
 }
 
+impl CheckpointReject {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::MissingOrMalformed => "checkpoint missing or malformed",
+            Self::DeltaLogMissing => "delta log missing or unreadable",
+            Self::DeltaFingerprintMismatch => "delta log does not match the packs",
+            Self::DeltaOperationInvalid => "delta log operation is invalid",
+            Self::DeltaGenerationMismatch => "delta log generation or record extent does not match",
+            Self::DeltaApplyFailed => "delta log replay failed",
+            Self::RedoLocatorUnverified => "redo record does not match its frame",
+            Self::SlotRemapFailed => "checkpoint slot could not be mapped",
+            Self::IndexUpdateFailed => "delta or redo update could not be applied",
+        }
+    }
+}
+
 /// How strictly `PackfileStorage::checkpoint_scan_out` validates the live pack
 /// set against a persisted checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1818,7 +1834,7 @@ impl Drop for Published {
                     format!("..{}", self.last_lsn)
                 }
             );
-            journal.fail_apply(cause.clone());
+            let _ = journal.fail_apply(cause.clone());
             crate::diagnostics::error!("{cause}; failing the database until it is reopened");
         }
     }
@@ -3727,9 +3743,25 @@ impl PackfileStorage {
 
     fn load_deleted_collections(base_dir: &std::path::Path) -> HashSet<[u8; 16]> {
         let path = Self::deleted_collections_path(base_dir);
-        let Ok(bytes) = fs::read(&path) else {
-            return HashSet::new();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    crate::diagnostics::error!(
+                        "could not read {}: {error}; deleted collections may reappear",
+                        path.display()
+                    );
+                }
+                return HashSet::new();
+            }
         };
+        if !bytes.len().is_multiple_of(16) {
+            crate::diagnostics::error!(
+                "{} is damaged ({} bytes); some deleted collections may reappear",
+                path.display(),
+                bytes.len()
+            );
+        }
         bytes
             .as_chunks::<16>()
             .0
@@ -5563,6 +5595,10 @@ impl PackfileStorage {
         }
 
         if progress.index_needs_rebuild {
+            crate::diagnostics::warn!(
+                "rebuilding the index of collection {} from the packs: it could not grow",
+                crate::storage::hex16(collection_id)
+            );
             let rebuilt = self.rebuild_index(collection_id)?;
             // rebuild_index automatically discovers all the records we just appended
             self.replace_collection_shard_counts(
@@ -5681,6 +5717,10 @@ impl PackfileStorage {
             index = grown;
             self.record_redo(collection_id, generation, id, locator, removed);
         } else {
+            crate::diagnostics::warn!(
+                "rebuilding the index of collection {} from the packs: it could not grow",
+                crate::storage::hex16(collection_id)
+            );
             self.invalidate_delta_log(collection_id);
             index = self.rebuild_index(collection_id)?;
             self.insert_index(collection_id, &index, id, slot, offset, removed)?
@@ -7719,6 +7759,8 @@ impl PackfileStorage {
         self.note_materialized_lsn(covered);
         let groups = self.journal_recovery.lock().clone();
         self.replaying.store(true, Ordering::SeqCst);
+        // `replayed` also counts entries the packs already hold.
+        let mut applied = 0u64;
         let result = (|| -> Result<u64, StorageError> {
             let mut replayed = 0u64;
             // On a shared journal, replay only this pool's frames; the other
@@ -7743,6 +7785,7 @@ impl PackfileStorage {
                     let binding = self.run_binding(&run_collection);
                     if entry.lsn > covered {
                         self.apply_pack_mutation(&entry.mutation, group.last_lsn)?;
+                        applied = applied.saturating_add(1);
                     }
                     if let Some(binding) = binding {
                         if !binding.is_degraded() {
@@ -7772,6 +7815,12 @@ impl PackfileStorage {
         let replayed = result?;
         if replayed > 0 {
             self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
+        }
+        if applied > 0 {
+            crate::diagnostics::info!(
+                "recovered {applied} changes from the WAL into {}",
+                self.base_dir.display()
+            );
         }
         Ok(replayed)
     }

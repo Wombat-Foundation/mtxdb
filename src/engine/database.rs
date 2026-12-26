@@ -1400,8 +1400,10 @@ impl Database {
     /// so later publications and versioned reads must fail until a reopen.
     fn note_materialization_failure(&self, error: &StorageError) {
         if !error.is_would_block() {
-            self.coordinator
-                .fail_apply(format!("transaction materialization failed: {error}"));
+            let cause = format!("transaction materialization failed: {error}");
+            if self.coordinator.fail_apply(cause.clone()) {
+                crate::diagnostics::error!("{cause}; failing the database until it is reopened");
+            }
         }
     }
 
@@ -1632,6 +1634,18 @@ fn finish_run_rebuild(
                 ),
             )));
         }
+    }
+    // A pool that was never written also starts without runs; that is not a
+    // rebuild.
+    if pack_covered > 0 {
+        crate::diagnostics::warn!(
+            "rebuilding the run index for collection {} in {shard:?} from the packs: {}",
+            crate::storage::hex16(&config.collection_id),
+            prior_covered.map_or_else(
+                || "no usable manifest".to_owned(),
+                |covered| format!("it covered LSN {covered}, the packs cover {pack_covered}")
+            )
+        );
     }
     let pool_dir = layout.pool_path(shard);
     let dir = runs::run_collection_dir(&pool_dir, config.collection_id);

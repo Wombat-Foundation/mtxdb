@@ -692,6 +692,33 @@ fn incomplete_final_group_is_truncated_on_open() {
     fs::remove_file(path).unwrap();
 }
 
+#[cfg(feature = "logging")]
+#[test]
+fn a_dropped_wal_tail_is_logged_once() {
+    let path = temp_path("torn_tail_logged");
+    let _ = fs::remove_file(&path);
+    let (mut journal, _) = Journal::open(&path).unwrap();
+    journal.commit_group(&[put(1, 1, b"complete")]).unwrap();
+    drop(journal);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"MWG1\x30\0")
+        .unwrap();
+
+    let ((), events) = crate::test_diagnostics::capture_events(|| {
+        drop(Journal::open(&path).unwrap());
+        drop(Journal::open(&path).unwrap());
+    });
+    crate::test_diagnostics::assert_logged_once(
+        &events,
+        tracing::Level::WARN,
+        "incomplete WAL tail",
+    );
+    fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn read_only_scan_keeps_complete_groups_and_leaves_torn_tail_untouched() {
     let path = temp_path("read_only_torn_tail");
@@ -967,6 +994,24 @@ fn an_injected_fsync_error_poisons_and_is_never_reported_durable() {
     *coordinator.fsync_hook.lock() = None;
     assert!(coordinator.sync().is_err());
     assert_eq!(coordinator.committed_lsn(), 0);
+    fs::remove_file(coordinator.path()).unwrap();
+}
+
+/// Later syncs fail because the journal is poisoned, so only the fsync that
+/// broke it is logged.
+#[cfg(feature = "logging")]
+#[test]
+fn a_failed_wal_fsync_is_logged_once() {
+    let coordinator = open_arc("failed_fsync_logged");
+    coordinator.publish_group(&[put(1, 1, b"first")]).unwrap();
+    *coordinator.fsync_hook.lock() = Some(Arc::new(|| Err(std::io::Error::other("injected"))));
+
+    let ((), events) = crate::test_diagnostics::capture_events(|| {
+        assert!(coordinator.sync().is_err());
+        assert!(coordinator.sync().is_err());
+    });
+    crate::test_diagnostics::assert_logged_once(&events, tracing::Level::ERROR, "WAL fsync failed");
+    assert!(events[0].message.contains("injected"), "{events:?}");
     fs::remove_file(coordinator.path()).unwrap();
 }
 
@@ -3540,6 +3585,26 @@ fn worker_failure_is_surfaced_and_cleared_by_restart() {
     assert!(coordinator.committed_lsn() >= lsn);
 
     coordinator.stop_background_committer().unwrap();
+    fs::remove_file(coordinator.path()).unwrap();
+}
+
+#[cfg(feature = "logging")]
+#[test]
+fn a_background_committer_failure_is_logged() {
+    let coordinator = open_arc("bg_failure_logged");
+    let ((), events) = crate::test_diagnostics::capture_events(|| {
+        coordinator.finish_background(None);
+        coordinator.finish_background(Some(BackgroundFailure {
+            kind: std::io::ErrorKind::Other,
+            message: "boom".to_owned(),
+        }));
+    });
+    assert_eq!(events.len(), 1, "a clean stop logs nothing: {events:?}");
+    crate::test_diagnostics::assert_logged_once(
+        &events,
+        tracing::Level::ERROR,
+        "background committer failed: boom",
+    );
     fs::remove_file(coordinator.path()).unwrap();
 }
 

@@ -2837,6 +2837,31 @@ fn failed_autocommit_apply_fails_fast_and_reopen_replays_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A transient failure is retried, so it is not logged. A permanent one stops
+/// the database and is logged once, however often a retry reports it again.
+#[cfg(feature = "logging")]
+#[test]
+fn a_permanent_transaction_apply_failure_is_logged_once() {
+    use crate::storage::StorageError;
+
+    let root = test_root("transaction_apply_logged");
+    let database = Database::open(root.clone()).unwrap();
+    let ((), events) = crate::test_diagnostics::capture_events(|| {
+        database.note_materialization_failure(&StorageError::WouldBlock("busy".to_owned()));
+        for _ in 0..2 {
+            database.note_materialization_failure(&StorageError::Internal("boom".to_owned()));
+        }
+    });
+    assert_eq!(events.len(), 1, "{events:?}");
+    crate::test_diagnostics::assert_logged_once(
+        &events,
+        tracing::Level::ERROR,
+        "transaction materialization failed",
+    );
+    drop(database);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Writers race while one publishes and fails to apply. Everything after the
 /// failure must error promptly (no hang), and after a reopen every write that
 /// did publish must be readable.
@@ -4794,6 +4819,43 @@ fn a_full_scan_open_leaves_a_checkpoint_for_the_next_open() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Only an open that rescans existing data is worth a warning. Creating a
+/// database, and reopening one that was never written, must stay quiet.
+#[cfg(feature = "logging")]
+#[test]
+fn a_full_scan_open_is_logged_but_an_empty_database_is_not() {
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    let root = test_root("full-scan-logged");
+    let open = || drop(Database::open(root.clone()).unwrap());
+    let ((), events) = capture_events(|| {
+        open();
+        open();
+    });
+    assert!(events.is_empty(), "an empty database warned: {events:?}");
+
+    {
+        let db = Database::open(root.clone()).unwrap();
+        db.pool(ShardType::State)
+            .put(&[0x56; 16], &node(1), &NodeData::from_slice(b"state-1"))
+            .unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    std::fs::remove_file(
+        root.join("mtpl-state")
+            .join(crate::index::checkpoint::INDEX_CHECKPOINT_FILE),
+    )
+    .unwrap();
+
+    // The first open rescans and writes a checkpoint, which the second loads.
+    let ((), events) = capture_events(|| {
+        open();
+        open();
+    });
+    assert_logged_once(&events, tracing::Level::WARN, "with a full scan");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn reclaim_trigger_config_reaches_the_journal_coordinator() {
     let root = test_root("config-reclaim-trigger");
@@ -6626,6 +6688,46 @@ fn degraded_derived_run_blocks_reads_but_packs_accept_writes_and_rebuild() {
         b"packonly"
     );
     drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "logging")]
+#[test]
+fn a_failed_run_index_and_its_rebuild_are_each_logged_once() {
+    use crate::storage::StorageError;
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    let root = test_root("run_failure_logged");
+    let collection = [0xD4; 16];
+    let open =
+        || Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+
+    let (db, events) = capture_events(open);
+    assert!(events.is_empty(), "a new database warned: {events:?}");
+    commit_run_puts(&db, collection, &[(1, b"11111111")]);
+    db.pool(ShardType::State).sync_all().unwrap();
+
+    let binding = db.pool(ShardType::State).run_binding(&collection).unwrap();
+    let ((), events) = capture_events(|| {
+        for _ in 0..2 {
+            binding.mark_degraded(&StorageError::Internal("injected failure".into()));
+        }
+    });
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_logged_once(
+        &events,
+        tracing::Level::ERROR,
+        "disabled until it is rebuilt",
+    );
+    drop(binding);
+    drop(db);
+
+    std::fs::remove_dir_all(run_dir_for(&root, collection)).unwrap();
+    let ((), events) = capture_events(|| {
+        drop(open());
+        drop(open());
+    });
+    assert_logged_once(&events, tracing::Level::WARN, "rebuilding the run index");
     let _ = std::fs::remove_dir_all(&root);
 }
 

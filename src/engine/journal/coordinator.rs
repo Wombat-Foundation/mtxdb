@@ -1400,12 +1400,13 @@ impl JournalCoordinator {
     /// index no longer matches the journal: new publications and versioned
     /// reads that would wait for the group fail with `cause` until the database
     /// is reopened and the WAL replayed. Only the first cause is kept.
-    pub(crate) fn fail_apply(&self, cause: String) {
+    pub(crate) fn fail_apply(&self, cause: String) -> bool {
         let publication = self.publication.lock();
-        let _ = self.apply_failure.set(cause);
+        let first = self.apply_failure.set(cause).is_ok();
         drop(publication);
         // Wake reads waiting for the group so they see the failure.
         self.notify_materialized();
+        first
     }
 
     /// The reason a published group failed to apply, if one did.
@@ -1476,6 +1477,10 @@ impl JournalCoordinator {
             Err(error) => {
                 self.poisoned.store(true, Ordering::Release);
                 journal.poisoned = true;
+                crate::diagnostics::error!(
+                    "could not clone the WAL handle for {}: {error}; journal is poisoned until reopened",
+                    journal.path.display()
+                );
                 return Err(error);
             }
         };
@@ -1534,6 +1539,10 @@ impl JournalCoordinator {
             // have dropped the dirty pages. Poison until reopen and rescan.
             self.poisoned.store(true, Ordering::Release);
             self.journal.lock().poisoned = true;
+            crate::diagnostics::error!(
+                "WAL fsync failed for {}: {error}; journal is poisoned until reopened",
+                capture.path.display()
+            );
             return Err(error);
         }
         timings.journal_fsync = fsync_started.elapsed();
@@ -2469,6 +2478,7 @@ impl JournalCoordinator {
     /// Mark the committer slot stopped, publish any terminal failure, and wake
     /// waiters. Called by the worker itself as it exits.
     pub(super) fn finish_background(&self, failure: Option<BackgroundFailure>) {
+        let failure_message = failure.as_ref().map(|failure| failure.message.clone());
         // Transition, publish the failure, and clear the wake threshold under a
         // single `background` lock. A concurrent `start_background_committer`
         // (which holds that lock to clear `background_failure` and set its own
@@ -2488,6 +2498,9 @@ impl JournalCoordinator {
             }
         }
         self.wake_durable_waiters();
+        if let Some(message) = failure_message {
+            crate::diagnostics::error!("background committer failed: {message}");
+        }
     }
 
     fn background_committer_loop(

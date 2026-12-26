@@ -89,3 +89,15 @@ pub(crate) fn capture_events<T>(f: impl FnOnce() -> T) -> (T, Vec<CapturedEvent>
     let result = tracing::subscriber::with_default(capture.clone(), f);
     (result, capture.events())
 }
+
+/// Asserts that exactly one captured event contains `text`, at `level` and
+/// with an mtxdb target.
+pub(crate) fn assert_logged_once(events: &[CapturedEvent], level: Level, text: &str) {
+    let found: Vec<_> = events
+        .iter()
+        .filter(|event| event.message.contains(text))
+        .collect();
+    assert_eq!(found.len(), 1, "expected one {text:?}, got {events:?}");
+    assert_eq!(found[0].level, level, "{events:?}");
+    assert!(found[0].target.starts_with("mtxdb"), "{events:?}");
+}

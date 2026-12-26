@@ -321,6 +321,14 @@ impl Journal {
             // every group, so a dropped tail cannot reappear.
             file.sync_all()?;
         }
+        if scan.truncated_tail {
+            crate::diagnostics::warn!(
+                "truncated an incomplete WAL tail in {}: kept {} of {} bytes",
+                path.display(),
+                scan.valid_len,
+                file_len
+            );
+        }
         let next_sequence = scan
             .groups
             .last()
@@ -536,6 +544,10 @@ impl Journal {
         };
         if let Err(error) = write_result {
             self.poisoned = true;
+            crate::diagnostics::error!(
+                "WAL append failed for {}: {error}; journal is poisoned until reopened",
+                self.path.display()
+            );
             return Err(error);
         }
         self.file_len = self.file_len.saturating_add(group_size);
@@ -571,6 +583,10 @@ impl Journal {
         let _trace = crate::test_trace::span("wal.make_durable", std::path::Path::new("wal"));
         if let Err(error) = self.file.sync_all() {
             self.poisoned = true;
+            crate::diagnostics::error!(
+                "WAL fsync failed for {}: {error}; journal is poisoned until reopened",
+                self.path.display()
+            );
             return Err(error);
         }
         // The fsync returned, so everything appended so far is durable: record
@@ -1070,6 +1086,10 @@ impl Journal {
             Ok(file) => file,
             Err(error) => {
                 self.poisoned = true;
+                crate::diagnostics::error!(
+                    "could not reopen the WAL after replacing {}: {error}; journal is poisoned until reopened",
+                    self.path.display()
+                );
                 return Err(error);
             }
         };
@@ -1080,10 +1100,18 @@ impl Journal {
         self.mark_generation = u64::from(rebuilt_mark.is_some());
         if let Err(error) = sync_parent_dir(&self.path) {
             self.poisoned = true;
+            crate::diagnostics::error!(
+                "could not sync the WAL directory for {}: {error}; journal is poisoned until reopened",
+                self.path.display()
+            );
             return Err(error);
         }
         if let Err(error) = self.file.seek(SeekFrom::End(0)) {
             self.poisoned = true;
+            crate::diagnostics::error!(
+                "could not seek the replaced WAL for {}: {error}; journal is poisoned until reopened",
+                self.path.display()
+            );
             return Err(error);
         }
         Ok(())

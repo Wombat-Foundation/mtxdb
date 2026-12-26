@@ -252,9 +252,15 @@ impl RunBinding {
     pub(crate) fn mark_degraded(&self, error: &StorageError) {
         self.degraded.store(true, Ordering::Release);
         let mut reason = self.degraded_reason.lock();
-        if reason.is_none() {
-            *reason = Some(error.to_string());
+        if reason.is_some() {
+            return;
         }
+        *reason = Some(error.to_string());
+        drop(reason);
+        crate::diagnostics::error!(
+            "run index for collection {} failed and is disabled until it is rebuilt: {error}",
+            crate::storage::hex16(&self.collection_id)
+        );
     }
 
     /// Fail a read or version check when the runs may no longer match packs.

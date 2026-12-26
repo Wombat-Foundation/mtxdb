@@ -1233,6 +1233,36 @@ fn test_drop_deletes_retired_shard_only_after_last_reference() {
     );
 }
 
+/// A pack that was never synced has no file under its final name, so retiring
+/// it is ordinary and must stay quiet. A file that cannot be deleted is logged.
+#[cfg(feature = "logging")]
+#[test]
+fn retiring_a_pack_is_logged_only_when_its_file_cannot_be_deleted() {
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    let dir = test_dir("retire_logged");
+    let pool = ShardPool::open(dir.clone()).unwrap();
+    let (slot, _offset) = pool
+        .put_record(&test_record(0x01, 0xAA, b"payload"))
+        .unwrap();
+    let pinned = pool.get_shard(slot).unwrap();
+    assert!(!pinned.path.exists(), "the pack must still be staged");
+    pinned.is_current.store(false, Ordering::Release);
+    drop(pool);
+    let ((), events) = capture_events(|| drop(pinned));
+    assert!(events.is_empty(), "{events:?}");
+
+    let blocked = dir.join("blocked.pack");
+    fs::create_dir(&blocked).unwrap();
+    let ((), events) = capture_events(|| super::remove_retired_pack(&blocked));
+    assert_logged_once(
+        &events,
+        tracing::Level::WARN,
+        "could not remove retired pack",
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Crash-recovery: multiple valid shard files are discovered and
 /// assigned to sequential slots in address order.
 #[test]
@@ -1758,6 +1788,46 @@ fn test_reopen_picks_most_recent_pack_not_highest_address() {
     }
     let pool = ShardPool::open(dir).unwrap();
     assert_eq!(pool.active_shard().path, newest_path);
+}
+
+/// Sealing an older recovered pack fails its fsync; the pack stays unsealed
+/// and the open succeeds, but the failure must not be lost.
+#[cfg(feature = "logging")]
+#[test]
+fn a_failed_recovered_pack_fsync_is_logged_once() {
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    let dir = test_dir("recovered_pack_seal_logged");
+    let old_path = {
+        let pool = ShardPool::open(dir.clone()).unwrap();
+        pool.put_record(&test_record(0x01, 0x01, b"older")).unwrap();
+        pool.sync_all().unwrap();
+        pool.rotate().unwrap();
+        pool.put_record(&test_record(0x01, 0x02, b"newer")).unwrap();
+        pool.sync_all().unwrap();
+        pool.get_shard(0).unwrap().path.clone()
+    };
+    fail_pack_fsync_after(&old_path, 0);
+    let (reopened, events) = capture_events(|| ShardPool::open(dir.clone()).unwrap());
+    assert_logged_once(
+        &events,
+        tracing::Level::WARN,
+        "could not seal recovered pack",
+    );
+    assert!(
+        events[0]
+            .message
+            .contains("injected pack file sync failure"),
+        "{events:?}"
+    );
+    assert!(!reopened
+        .get_shard(0)
+        .unwrap()
+        .sealed
+        .load(Ordering::Acquire));
+    clear_pack_fsync_failure(&old_path);
+    drop(reopened);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

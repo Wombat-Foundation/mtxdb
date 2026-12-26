@@ -13,11 +13,11 @@ use crate::shard::ShardPool;
 use crate::storage::StorageError;
 
 use super::{
-    pack_backing, persisted_collection_order, CollectionScanOutput, DeltaLogState, IndexTables,
-    OpenPath, OpenTimings, OperationTimings, PackfileStorage, ReadPlanPolicy, ReloadMode,
-    ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics, SyncTotals,
-    DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
-    DEFAULT_REPACK_THRESHOLD_ENTRIES,
+    pack_backing, persisted_collection_order, CheckpointReject, CollectionScanOutput,
+    DeltaLogState, IndexTables, OpenPath, OpenTimings, OperationTimings, PackfileStorage,
+    ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics,
+    SyncTotals, DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES,
+    DEFAULT_PACK_FSYNC_BUDGET_BYTES, DEFAULT_REPACK_THRESHOLD_ENTRIES,
 };
 
 impl PackfileStorage {
@@ -887,6 +887,15 @@ impl PackfileStorage {
             return Ok(store);
         }
         timings.path = OpenPath::FullScan;
+        let fresh_store = timings.checkpoint_reject == Some(CheckpointReject::MissingOrMalformed)
+            && !Self::index_checkpoint_path(&base_dir).exists()
+            && open_shards.is_empty();
+        if !fresh_store {
+            let reject = timings
+                .checkpoint_reject
+                .map_or("checkpoint unavailable", CheckpointReject::description);
+            crate::diagnostics::warn!("opening {} with a full scan: {reject}", base_dir.display());
+        }
         // The checkpoint/log gates rejected the persisted index state, but do
         // not sweep the delta epochs here: this open returns to the caller,
         // and a shared-WAL caller runs `enable_shared_journal` only afterwards.

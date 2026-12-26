@@ -4321,6 +4321,62 @@ fn a_failed_background_checkpoint_keeps_the_wal_and_is_retried() {
     }
 }
 
+#[cfg(feature = "logging")]
+#[test]
+fn changes_recovered_from_the_wal_are_logged_once() {
+    let dir = test_dir("wal_recovery_logged");
+    let journal_path = dir.join("wal.bin");
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    store.enable_journal(&journal_path).unwrap();
+    put_bytes(&store, 1);
+    put_bytes(&store, 2);
+    drop(store);
+
+    let ((), events) = crate::test_diagnostics::capture_events(|| {
+        for _ in 0..2 {
+            let reopened = PackfileStorage::open(dir.clone()).unwrap();
+            reopened.enable_journal(&journal_path).unwrap();
+            reopened.replay_journal().unwrap();
+            reopened.sync_all().unwrap();
+        }
+    });
+    crate::test_diagnostics::assert_logged_once(
+        &events,
+        tracing::Level::INFO,
+        "recovered 2 changes from the WAL",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Losing this file can bring deleted collections back, so only a missing one
+/// (nothing was ever deleted) is silent.
+#[cfg(feature = "logging")]
+#[test]
+fn an_unreadable_deleted_collections_file_is_logged() {
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    let dir = test_dir("deleted_collections_logged");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = PackfileStorage::deleted_collections_path(&dir);
+    let load = || PackfileStorage::load_deleted_collections(&dir);
+
+    let (loaded, events) = capture_events(load);
+    assert!(loaded.is_empty() && events.is_empty(), "{events:?}");
+
+    std::fs::write(&path, [7u8; 20]).unwrap();
+    let (loaded, events) = capture_events(load);
+    assert_eq!(loaded.len(), 1, "the complete entry is still used");
+    assert_logged_once(&events, tracing::Level::ERROR, "is damaged");
+
+    // A directory in its place fails to read with something other than
+    // `NotFound`.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let (_, events) = capture_events(load);
+    assert_logged_once(&events, tracing::Level::ERROR, "could not read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Near the WAL cap a sync waits for the tail instead of letting it run on
 /// with reclaim suppressed.
 #[test]

@@ -896,12 +896,22 @@ impl Shard {
 impl Drop for Shard {
     fn drop(&mut self) {
         if !self.is_current.load(Ordering::Acquire) {
-            let _ = fs::remove_file(&self.path);
+            remove_retired_pack(&self.path);
             // A pack retired before its first barrier exists only under its
             // staging name; remove that too so a discarded pack leaves nothing.
             if let PackPublication::Staged(staging) = &*self.publication.get_mut() {
-                let _ = fs::remove_file(staging);
+                remove_retired_pack(staging);
             }
+        }
+    }
+}
+
+/// Delete a retired pack's file. A missing file is normal: a pack that was
+/// never synced has no file under its final name.
+fn remove_retired_pack(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            crate::diagnostics::warn!("could not remove retired pack {}: {error}", path.display());
         }
     }
 }
@@ -1415,7 +1425,7 @@ impl ShardPool {
                 // Only the safety of appending matters here (every frame and CRC
                 // validated, a torn tail cut off); the records are indexed from
                 // the checkpoint, or rescanned on the fallback path.
-                packfile::recover_packfile(&path).map_err(|error| {
+                let recovery = packfile::recover_packfile(&path).map_err(|error| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -1424,6 +1434,13 @@ impl ShardPool {
                         ),
                     )
                 })?;
+                if recovery.truncated {
+                    crate::diagnostics::warn!(
+                        "truncated an incomplete pack tail in {}: kept {} bytes",
+                        path.display(),
+                        recovery.valid_len
+                    );
+                }
                 recovery_time = recovery_time.saturating_add(recovery_started.elapsed());
                 recovery_calls = recovery_calls.saturating_add(1);
             }
@@ -1489,9 +1506,14 @@ impl ShardPool {
                 continue;
             }
             let _append_guard = shard.append_lock.lock();
-            if shard.sealed.load(Ordering::Acquire)
-                || shard.fsync_advancing_watermark(false).is_err()
-            {
+            if shard.sealed.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Err(error) = shard.fsync_advancing_watermark(false) {
+                crate::diagnostics::warn!(
+                    "could not seal recovered pack {}: {error}",
+                    shard.path.display()
+                );
                 continue;
             }
             shard.sealed.store(true, Ordering::Release);
@@ -2709,11 +2731,13 @@ impl ShardPool {
                         Err(rollback_err) => {
                             drop(pending);
                             shard.poisoned.store(true, Ordering::Release);
-                            return Err(io::Error::other(format!(
+                            let message = format!(
                                 "flush failed ({e}) and rollback truncation also failed \
                                  ({rollback_err}); shard {} poisoned",
                                 shard.slot
-                            )));
+                            );
+                            crate::diagnostics::error!("{message}");
+                            return Err(io::Error::other(message));
                         }
                     }
                 }
@@ -3833,7 +3857,11 @@ impl ShardPool {
         // after their bytes are on disk, so a retire can never strand data
         // that an index still references.
         if let Some(shard) = self.get_shard(slot) {
-            if self.flush_shard(&shard).is_err() {
+            if let Err(error) = self.flush_shard(&shard) {
+                crate::diagnostics::warn!(
+                    "could not retire shard {}: flush failed: {error}",
+                    shard.slot
+                );
                 return;
             }
         }
