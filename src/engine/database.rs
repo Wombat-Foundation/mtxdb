@@ -1425,6 +1425,18 @@ impl Database {
             .published_receipt()
             .map_or(0, |receipt| receipt.last_lsn);
         let batches = stage.snapshot_mutations();
+        // Publishing does not fsync, and a collection delete syncs the deletion
+        // ledger as it is applied. The WAL must be durable first (see
+        // `PackfileStorage::delete_collection_locked`).
+        if batches
+            .iter()
+            .flatten()
+            .any(|mutation| matches!(mutation, crate::journal::Mutation::DeleteCollection { .. }))
+        {
+            self.coordinator
+                .sync_through(write_lsn)
+                .map_err(StorageError::Io)?;
+        }
         for pool in ShardType::ALL {
             for (index, mutation) in batches[pool.index()].iter().enumerate() {
                 if stage.mutation_applied(pool, index) {

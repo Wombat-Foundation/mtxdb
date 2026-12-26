@@ -670,7 +670,7 @@ impl Drop for SyncInFlightGuard<'_> {
 /// Test-only hook run between a sync's handle clone and its fsync; an `Err` it
 /// returns stands in for the fsync failing.
 #[cfg(test)]
-type FsyncHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+pub(crate) type FsyncHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 /// Work that must be durable before the WAL group covering a captured boundary
 /// is: run by every commit path (explicit sync, background committer, close)
@@ -1577,7 +1577,7 @@ pub struct JournalCoordinator {
     /// fsync, with `journal` released, so a test can park a sync mid-flight.
     /// An `Err` it returns is treated as the fsync failing.
     #[cfg(test)]
-    fsync_hook: Mutex<Option<FsyncHook>>,
+    pub(crate) fsync_hook: Mutex<Option<FsyncHook>>,
     /// Work to make durable before each WAL group's fsync. See
     /// [`PreSyncHook`].
     pre_sync_hook: Mutex<Option<PreSyncHook>>,

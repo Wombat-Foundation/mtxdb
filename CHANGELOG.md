@@ -20,6 +20,10 @@
   success and wrote files the writer owns, and a repack replaced pack files.
 - `refresh_collection` on a read-only handle now drops a collection the writer
   has deleted, instead of going on serving what it had loaded.
+- Deleting a collection now syncs the WAL before it writes the ledger, for both
+  direct and transactional deletes. Before, a power cut in between could bring
+  part of the deleted collection back. Each delete costs one WAL sync, unless
+  the WAL is already synced that far.
 - The reload of the ledger notices a same-length rewrite within one second.
 - `migrate-synapse` refuses a source pool with history and no ledger, and
   initializes every destination pool with a deletion ledger.

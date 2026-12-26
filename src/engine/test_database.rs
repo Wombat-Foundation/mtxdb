@@ -6905,7 +6905,12 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
-        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
     }
 }
 
@@ -7864,4 +7869,145 @@ fn a_worker_recovers_when_a_rebuilt_run_dir_restarts_at_generation_one() {
     assert_eq!(read(&worker).unwrap().unwrap(), b"11111111");
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Copy a database as a power cut would leave it: every other file as it is
+/// now, and the WAL as it was at its last completed fsync.
+fn power_cut_copy(root: &std::path::Path, durable_wal: &[u8], label: &str) -> PathBuf {
+    let copy = test_root(label);
+    copy_tree(root, &copy);
+    std::fs::write(copy.join("wal.bin"), durable_wal).unwrap();
+    copy
+}
+
+/// Which of records 1 to 3 a database holds after recovery.
+fn records_after_recovery(copy: PathBuf, collection: [u8; 16]) -> Vec<u8> {
+    let db = Database::open(copy.clone()).unwrap();
+    let live = (1..=3)
+        .filter(|id| live_get(&db, ShardType::EventDag, collection, node(*id)).is_some())
+        .collect();
+    drop(db);
+    let _ = std::fs::remove_dir_all(copy);
+    live
+}
+
+/// Cut the power at each step of a delete. The deletion ledger is synced as it
+/// is written, so if it got ahead of the WAL, replaying an older put on top of
+/// it would count as recreating the collection and bring part of it back.
+fn check_power_cuts_around_a_delete(name: &str, delete: fn(&Database, [u8; 16])) {
+    let root = test_root(name);
+    let wal = root.join("wal.bin");
+    let collection = [0x73_u8; 16];
+    let db = Database::open(root.clone()).unwrap();
+    let put = |id: u8| {
+        let txn = db.begin_transaction();
+        txn.put(ShardType::EventDag, collection, node(id), &data(b"record"))
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    let sync_wal = || {
+        let target = db.coordinator().capture_sync_target();
+        db.coordinator().sync_through(target).unwrap();
+    };
+    // Record 1 is covered by the checkpoint. Record 2 is only in the WAL.
+    put(1);
+    db.pool(ShardType::EventDag).sync_all().unwrap();
+    put(2);
+    sync_wal();
+
+    let durable = Arc::new(parking_lot::Mutex::new(std::fs::read(&wal).unwrap()));
+    let before_sync = Arc::new(parking_lot::Mutex::new(None));
+    *db.coordinator().fsync_hook.lock() = Some({
+        let (durable, before_sync) = (Arc::clone(&durable), Arc::clone(&before_sync));
+        let (root, wal, label) = (root.clone(), wal.clone(), format!("{name}_before"));
+        Arc::new(move || {
+            let mut durable = durable.lock();
+            before_sync
+                .lock()
+                .get_or_insert_with(|| power_cut_copy(&root, &durable, &label));
+            *durable = std::fs::read(&wal)?;
+            Ok(())
+        })
+    });
+    let cut = |label: &str| power_cut_copy(&root, &durable.lock(), &format!("{name}_{label}"));
+
+    delete(&db, collection);
+    let after_delete = cut("after");
+    put(3);
+    let after_recreate = cut("recreated");
+    sync_wal();
+    let after_recreate_sync = cut("recreated_synced");
+    *db.coordinator().fsync_hook.lock() = None;
+    drop(db);
+
+    let recovered = |copy| records_after_recovery(copy, collection);
+    assert_eq!(
+        recovered(after_delete),
+        [0_u8; 0],
+        "a finished delete must stay whole"
+    );
+    let before_sync = before_sync.lock().take().unwrap();
+    assert_eq!(
+        recovered(before_sync),
+        [1, 2],
+        "nothing may be deleted before the WAL holds the delete"
+    );
+    assert_eq!(recovered(after_recreate), [0_u8; 0]);
+    assert_eq!(recovered(after_recreate_sync), [3]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn delete_directly(db: &Database, collection: [u8; 16]) {
+    db.pool(ShardType::EventDag)
+        .delete_collection(&collection)
+        .unwrap();
+}
+
+fn delete_in_a_transaction(db: &Database, collection: [u8; 16]) {
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::EventDag, collection)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+#[test]
+fn a_power_cut_never_splits_a_direct_delete() {
+    check_power_cuts_around_a_delete("power_cut_direct_delete", delete_directly);
+}
+
+#[test]
+fn a_power_cut_never_splits_a_transactional_delete() {
+    check_power_cuts_around_a_delete("power_cut_txn_delete", delete_in_a_transaction);
+}
+
+/// If the WAL cannot be synced, the delete fails without touching the ledger.
+#[test]
+fn a_delete_whose_wal_sync_fails_leaves_the_ledger_alone() {
+    for transactional in [false, true] {
+        let root = test_root("delete_wal_sync_fails");
+        let ledger = root.join("mtpl-event/deleted.collections");
+        let collection = [0x73_u8; 16];
+        let db = Database::open(root.clone()).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::EventDag, collection, node(1), &data(b"record"))
+            .unwrap();
+        txn.commit().unwrap();
+        let before = std::fs::read(&ledger).unwrap();
+
+        *db.coordinator().fsync_hook.lock() =
+            Some(Arc::new(|| Err(std::io::Error::other("injected"))));
+        if transactional {
+            let txn = db.begin_transaction();
+            txn.delete_collection(ShardType::EventDag, collection)
+                .unwrap();
+            assert!(txn.commit().is_err());
+        } else {
+            let pool = db.pool(ShardType::EventDag);
+            assert!(pool.delete_collection(&collection).is_err());
+        }
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        *db.coordinator().fsync_hook.lock() = None;
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

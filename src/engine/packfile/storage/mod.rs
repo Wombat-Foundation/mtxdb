@@ -8235,8 +8235,28 @@ impl PackfileStorage {
     }
 
     /// Delete a collection with the snapshot gate and its put mutex already
-    /// held. Publication is suppressed by the caller.
+    /// held.
+    ///
+    /// The WAL must hold the delete durably before the deletion ledger does.
+    /// Otherwise a power cut can keep the ledger entry and lose the delete, and
+    /// replaying an older put then counts as recreating the collection. A caller
+    /// that suppresses publication must have synced the WAL itself; replay
+    /// needs no sync, since opening the journal syncs what it keeps.
+    ///
+    /// The loaded index is dropped last, after everything that can fail.
     fn delete_collection_locked(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
+            collection_id: *collection_id,
+        })?;
+        if let Some(Published {
+            last_lsn,
+            journal: Some(journal),
+            ..
+        }) = &published
+        {
+            journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
+        }
+        self.persist_deleted_collection(collection_id)?;
         self.collections_write().remove(collection_id);
         self.live_roots.write().remove(collection_id);
         // A deletion changes the collection directory the same way a refill
@@ -8249,10 +8269,6 @@ impl PackfileStorage {
         // a caller still owns its Arc permits a later put to obtain a second
         // mutex and bypass this deletion's serialization.
         self.remove_collection_shard_counts(collection_id);
-        self.persist_deleted_collection(collection_id)?;
-        let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
-            collection_id: *collection_id,
-        })?;
         self.note_published_materialized(published);
         Ok(())
     }

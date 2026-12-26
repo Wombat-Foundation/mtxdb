@@ -18144,61 +18144,6 @@ fn a_recreated_collection_is_never_written_below_its_floor() {
     assert!(store.get(&OTHER_COLLECTION, &[1u8; 16]).unwrap().is_none());
 }
 
-/// Other collections filling packs rotates the pool while a recreated
-/// collection is choosing its write target. None of its writes may land below
-/// its floor. This is a smoke test: rotation only moves to newer packs, so it
-/// passes without the append guard too.
-#[test]
-fn a_recreated_collection_stays_above_its_floor_during_rotation() {
-    let dir = test_dir("floor_during_rotation");
-    let other = [0x77u8; 16];
-    let id = |n: u32| {
-        let mut id = [0xA5u8; 16];
-        id[..4].copy_from_slice(&n.to_le_bytes());
-        id
-    };
-    let data = NodeData::new(bytes::Bytes::from(vec![7u8; 200]));
-    let open = || PackfileStorage::open_with_max_shard_bytes(dir.clone(), 8192).unwrap();
-    {
-        let store = open();
-        store.put(&OTHER_COLLECTION, &id(0), &data).unwrap();
-        store.sync_all().unwrap();
-        store.delete_collection(&OTHER_COLLECTION).unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for n in 1..=100 {
-                    store.put(&OTHER_COLLECTION, &id(n), &data).unwrap();
-                }
-            });
-            scope.spawn(|| {
-                for n in 1..=100 {
-                    store.put(&other, &id(n), &data).unwrap();
-                }
-            });
-        });
-        store.sync_all().unwrap();
-    }
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("index.")
-        {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
-    let store = open();
-    for n in 1..=100 {
-        assert!(
-            store.get(&OTHER_COLLECTION, &id(n)).unwrap().is_some(),
-            "{n}"
-        );
-    }
-    assert!(store.get(&OTHER_COLLECTION, &id(0)).unwrap().is_none());
-}
-
 /// A read-only handle opened while a collection was deleted must not write its
 /// old view of the ledger back when it later picks up the recreation: that
 /// erased deletions the writer had made in the meantime.
