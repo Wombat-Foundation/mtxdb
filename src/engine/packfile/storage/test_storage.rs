@@ -18246,3 +18246,96 @@ fn a_reader_refresh_never_rewrites_the_deletion_ledger() {
     assert_eq!(value(&rescanned, &b), None);
     assert_eq!(value(&rescanned, &a).as_deref(), Some(&b"a-new"[..]));
 }
+
+#[test]
+fn a_read_only_handle_refuses_every_write() {
+    use crate::template::{
+        derive_collection_id, CollectionMetadata, FrameIdPolicy, PayloadPolicy, RecordIdentityRule,
+    };
+    let dir = test_dir("read_only_refuses_writes");
+    let (gone, live, new) = ([0xA1u8; 16], [0xB2u8; 16], [0xC3u8; 16]);
+    let id = [7u8; 16];
+    let data = |s: &'static str| NodeData::new(bytes::Bytes::from_static(s.as_bytes()));
+    let writer = PackfileStorage::open(dir.clone()).unwrap();
+    writer.put(&gone, &id, &data("gone")).unwrap();
+    writer.put(&live, &id, &data("live")).unwrap();
+    writer.sync().unwrap();
+    writer.delete_collection(&gone).unwrap();
+    writer.sync().unwrap();
+    let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), entry.metadata().unwrap().len())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let established = derive_collection_id(Some(*b"EVNT"), b"!room:matrix.org");
+    for collection in [gone, live, new, established] {
+        let metadata = CollectionMetadata {
+            member_namespace: Some(*b"EVNT"),
+            collection_canonical_id: b"!room:matrix.org".to_vec(),
+            record_id_rule: RecordIdentityRule {
+                policy: FrameIdPolicy::Pointer {
+                    pointer: "/event_id".into(),
+                },
+                digest_algorithm: DigestAlgorithm::Sha256,
+            },
+            payload: PayloadPolicy::Source,
+            extension: None,
+            role: None,
+            schema: None,
+        };
+        assert!(reader.put(&collection, &id, &data("x")).is_err());
+        assert!(reader.put_many(&collection, &[(id, data("x"))]).is_err());
+        assert!(reader.remove(&collection, &id).is_err());
+        assert!(reader.delete_collection(&collection).is_err());
+        assert!(reader
+            .create_or_put_established(&collection, &metadata, &[(id, data("x"))])
+            .is_err());
+        assert!(reader
+            .create_or_upsert_established_validated(
+                &collection,
+                &metadata,
+                &id,
+                &data("x"),
+                &mut |_| Ok(()),
+            )
+            .is_err());
+    }
+    assert_eq!(files(), before);
+    reader.sync().unwrap();
+    reader.compact_runs().unwrap_or(());
+    let slot_repack = reader.repack_shard(0, |_, _| Vec::new());
+    assert!(slot_repack.is_err(), "repack: {slot_repack:?}");
+    assert_eq!(files(), before, "maintenance on a read-only handle wrote");
+}
+
+#[test]
+fn a_reader_refresh_drops_a_collection_the_writer_deleted() {
+    let dir = test_dir("reader_refresh_drops_deleted");
+    let (room, id) = ([0xB2u8; 16], [7u8; 16]);
+    let data = |s: &'static str| NodeData::new(bytes::Bytes::from_static(s.as_bytes()));
+    let writer = PackfileStorage::open(dir.clone()).unwrap();
+    writer.put(&room, &id, &data("old")).unwrap();
+    writer.sync().unwrap();
+    let reader = PackfileStorage::open_read_only(dir).unwrap();
+    let value = || reader.get(&room, &id).unwrap().map(|d| d.bytes);
+    assert_eq!(value().as_deref(), Some(&b"old"[..]));
+
+    writer.delete_collection(&room).unwrap();
+    writer.sync().unwrap();
+    reader.refresh_collection(&room).unwrap();
+    assert_eq!(value(), None);
+    assert!(!reader.try_collection_exists(&room).unwrap());
+
+    writer.put(&room, &id, &data("new")).unwrap();
+    writer.sync().unwrap();
+    reader.refresh_collection(&room).unwrap();
+    assert_eq!(value().as_deref(), Some(&b"new"[..]));
+}

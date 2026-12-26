@@ -718,6 +718,7 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         extract_edges: impl Fn(&[u8; 16], &[u8]) -> Vec<[u8; 16]>,
     ) -> Result<(usize, usize), StorageError> {
+        self.ensure_writable()?;
         let collection_arc = self.put_mutex(collection_id);
         let collection_guard = collection_arc.lock();
 
@@ -1151,6 +1152,7 @@ impl PackfileStorage {
         extract_edges: impl Fn(&[u8; 16], &[u8]) -> Vec<[u8; 16]>,
         mut output_progress: impl FnMut(Option<[u8; 16]>, u16, u16, usize, bool),
     ) -> Result<Vec<([u8; 16], usize, usize)>, StorageError> {
+        self.ensure_writable()?;
         let mut collection_ids = collection_ids.to_vec();
         collection_ids.sort_unstable();
         collection_ids.dedup();

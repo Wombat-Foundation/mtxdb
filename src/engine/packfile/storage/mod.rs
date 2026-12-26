@@ -2890,6 +2890,7 @@ impl PackfileStorage {
     /// conditional commit holding it would overwrite the new data. Repacking
     /// changes no logical content and does not pass through here.
     fn reject_direct_write(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.ensure_writable()?;
         if self.requires_journal && self.journal().is_none() {
             return Err(StorageError::Unsupported(
                 "this store is configured for journaled writes; enable its journal before writing"
@@ -3601,7 +3602,7 @@ impl PackfileStorage {
     }
 
     fn write_deleted_collections_atomic(&self, bytes: &[u8]) -> Result<(), StorageError> {
-        self.ensure_ledger_writable()?;
+        self.ensure_writable()?;
         Self::write_deleted_collections_atomic_at(&self.base_dir, bytes)?;
         // Invalidate the cache on write so the next read picks up the change.
         *self.deleted_collections_cache.lock() = None;
@@ -3837,16 +3838,16 @@ impl PackfileStorage {
         Ok(ids.iter().copied().collect())
     }
 
-    /// Only the handle holding the pool's writer lock may change the ledger. A
-    /// read-only handle's set dates from its open, so writing it back would
-    /// erase deletions made since.
-    fn ensure_ledger_writable(&self) -> Result<(), StorageError> {
+    /// Only the handle holding the pool's writer lock may write. A read-only
+    /// handle's state dates from its open, so writing it back would undo what
+    /// the writer has done since.
+    fn ensure_writable(&self) -> Result<(), StorageError> {
         if self.shards.is_writable() {
             return Ok(());
         }
         Err(StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "a read-only pool cannot change the deletion ledger",
+            "this pool was opened read-only",
         )))
     }
 
@@ -4665,6 +4666,14 @@ impl PackfileStorage {
             .load_deleted_collections_cached()?
             .contains(collection_id)
         {
+            // Drop what this reader loaded before the delete. Its own deleted
+            // set is left alone: the checkpoint reload filters on it, and a
+            // later recreation would stay hidden.
+            if !self.shards.is_writable() {
+                self.collections_write().remove(collection_id);
+                self.live_roots.write().remove(collection_id);
+                self.remove_collection_shard_counts(collection_id);
+            }
             return Ok(());
         }
         // Read-only workers may have been opened before a writer recreated
@@ -6642,6 +6651,7 @@ impl StorageEngine for PackfileStorage {
         data: &NodeData,
         validate: &mut dyn FnMut(Option<&NodeData>) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
+        self.ensure_writable()?;
         validate_established_upsert_inputs(collection_id, metadata, node_id)?;
 
         let _snapshot_gate = self.read_snapshot_gate.lock();
@@ -6917,8 +6927,6 @@ impl StorageEngine for PackfileStorage {
 
     fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         self.reject_direct_write(collection_id)?;
-        // Refused before any in-memory state is dropped.
-        self.ensure_ledger_writable()?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         // Acquire the collection's put mutex to serialize with any in-flight put,
         // preventing a concurrent put from resurrecting the collection after we

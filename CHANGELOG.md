@@ -15,6 +15,11 @@
 - Read-only handles no longer write the ledger. Refreshing a recreated
   collection could rewrite it from the reader's older view and erase deletions
   the writer had made since. This does not restore deletions already lost.
+- A read-only handle now refuses `put`, `put_many`, `remove`, the established
+  writes and repack. Before, a `put` to a deleted or new collection reported
+  success and wrote files the writer owns, and a repack replaced pack files.
+- `refresh_collection` on a read-only handle now drops a collection the writer
+  has deleted, instead of going on serving what it had loaded.
 - The reload of the ledger notices a same-length rewrite within one second.
 - `migrate-synapse` refuses a source pool with history and no ledger, and
   initializes every destination pool with a deletion ledger.
