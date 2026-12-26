@@ -141,7 +141,7 @@ pub(crate) fn write(base_dir: &Path, backing: &PackBacking) -> io::Result<()> {
     let crc = crc32fast::hash(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
 
-    crate::shard::create_dir_all_durable(base_dir)?;
+    crate::shard::create_pool_dir(base_dir)?;
     let temp = base_dir.join(TEMP_NAME);
     let mut file = fs::OpenOptions::new()
         .write(true)

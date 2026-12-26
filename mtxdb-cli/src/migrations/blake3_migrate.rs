@@ -1699,6 +1699,11 @@ pub(crate) fn migrate(
 
         let db = Database::open_with_policies(temp.clone(), homeserver_pool_policies())
             .map_err(|error| anyhow!("creating destination {}: {error}", temp.display()))?;
+        for pool in ShardType::ALL {
+            db.pool(pool)
+                .initialize_deletion_ledger()
+                .map_err(|error| anyhow!("initializing destination {pool:?} pool: {error}"))?;
+        }
         write_writes(&db, ShardType::State, &state_writes)?;
         steps.done("write the state pool");
         rebuild_csr(&db, &events)?;

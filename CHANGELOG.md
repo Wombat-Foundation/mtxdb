@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Deletion ledger
+
+- Pools now require a `deleted.collections` ledger once they hold any history.
+  A pristine writable pool creates an empty ledger at initialization, and a
+  lazy shared pool creates it on first write. Opening an initialized pool whose
+  ledger is missing is refused instead of treating it as having no deletions,
+  which would make deleted collections visible again. The runtime reload and
+  repack paths apply the same rule. The error text now says to restore the
+  ledger from a matched backup; only an operator who has verified the pool
+  never deleted a collection should create an empty file.
+- `migrate-synapse` refuses a source pool with history and no ledger, and
+  initializes every destination pool with a deletion ledger.
+
 ### Logging
 
 - Library diagnostics now go through `tracing` when the `logging` feature is
@@ -19,10 +32,12 @@
   scan at open, an index or run index being rebuilt from the packs, and a pack
   that cannot be sealed (including at startup) or retired. At info level, the
   library reports how many changes were recovered from the WAL at open.
-- Opening a pool now fails with an actionable error when
-  `deleted.collections` is unreadable or has an invalid length, instead of
-  treating it as empty and risking resurrection of deleted collections. A
-  missing file remains valid.
+- Every pool that holds data now requires its `deleted.collections` ledger. A new
+  pool gets an empty one with its first write. Opening fails when the ledger is
+  missing, unreadable or has an invalid length, instead of treating it as empty
+  and risking resurrection of deleted collections. Restore it from a matched
+  backup; create an empty file only for a pool known never to have deleted a
+  collection. This includes stores written before this change.
 
 ### Added: content-addressed HAMTs
 

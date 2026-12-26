@@ -1999,8 +1999,7 @@ fn an_unusable_deleted_collections_file_stops_the_open() {
             .expect("the open must be refused")
             .to_string();
         assert!(error.contains(&path.display().to_string()), "{error}");
-        assert!(error.contains("move it aside"), "{error}");
-        assert!(error.contains("may reappear"), "{error}");
+        assert!(error.contains("matched backup"), "{error}");
         error
     };
 
@@ -2017,8 +2016,12 @@ fn an_unusable_deleted_collections_file_stops_the_open() {
     assert!(open_error().contains("cannot read"));
     std::fs::remove_dir(&path).unwrap();
 
-    // Both ways out work: moving the file aside, and restoring it.
-    drop(PackfileStorage::open(dir.clone()).unwrap());
+    // A missing ledger is refused, for readers too, and is not recreated.
+    assert!(open_error().contains("is missing"));
+    assert!(PackfileStorage::open_read_only(dir.clone()).is_err());
+    assert!(!path.exists(), "the open must not create the ledger");
+
+    // Restoring the real ledger keeps the deletion.
     std::fs::write(&path, &good).unwrap();
     let store = PackfileStorage::open(dir.clone()).unwrap();
     assert!(store.get(&OTHER_COLLECTION, &id).unwrap().is_none());
@@ -6790,6 +6793,7 @@ fn test_scan_existing_skips_malformed_filenames() {
     )
     .unwrap();
     std::fs::write(&valid_path, &buf).unwrap();
+    std::fs::write(PackfileStorage::deleted_collections_path(&dir), []).unwrap();
 
     let store = PackfileStorage::open(dir).unwrap();
     let gen = store.generation(&[0x01u8; 16]).unwrap();
@@ -14960,6 +14964,7 @@ fn retiring_a_delta_epoch_never_unlinks_the_live_log() {
 fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
     let dir = test_dir("checkpoint_tail_delta_sweep");
     let _cleanup = RemoveDirOnDrop(dir.clone());
+    fs::write(dir.join("deleted.collections"), []).unwrap();
     let live_fingerprint = 0x22;
     let rejected_fingerprint = 0x11;
     let live_path = PackfileStorage::delta_path(&dir, live_fingerprint);
@@ -16118,6 +16123,7 @@ fn resident_checkpoint_refreshes_a_stale_versions_file() {
     let wal = wal_dir.join("shared.wal");
 
     fs::create_dir_all(&store_dir).unwrap();
+    fs::write(PackfileStorage::deleted_collections_path(&store_dir), []).unwrap();
     crate::index::versions::write_versions(
         &PackfileStorage::index_versions_path(&store_dir),
         &[],

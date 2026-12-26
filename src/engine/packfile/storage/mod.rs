@@ -3562,14 +3562,41 @@ impl PackfileStorage {
         base_dir.join("deleted.collections")
     }
 
-    fn write_deleted_collections_atomic(&self, bytes: &[u8]) -> Result<(), StorageError> {
-        let path = Self::deleted_collections_path(&self.base_dir);
+    /// The refusal shown when an initialized pool has lost its deletion ledger.
+    /// Recreating it empty is never automatic: an empty ledger would bring
+    /// deleted collections back, so only an operator who has verified the pool
+    /// never deleted anything may create one.
+    fn missing_deletion_ledger_message(path: &std::path::Path) -> String {
+        format!(
+            "{} is missing. This pool holds data, so its deletion ledger must exist: restore it \
+             from a matched backup. Only if you have verified that this pool never deleted a \
+             collection may you create an empty file at that path; an empty ledger would make \
+             deleted collections visible again",
+            path.display()
+        )
+    }
+
+    /// Durably write the deletion ledger: temp file, `sync_data`, rename over
+    /// the target, then `sync_directory`. A crash leaves either the previous
+    /// ledger or the new one, never a partial file. Used both for deletions and
+    /// to create the empty ledger when a pristine pool is first initialized.
+    fn write_deleted_collections_atomic_at(
+        base_dir: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        crate::shard::create_dir_all_durable(base_dir).map_err(StorageError::Io)?;
+        let path = Self::deleted_collections_path(base_dir);
         let temp_path = path.with_extension("tmp");
         let mut temp = fs::File::create(&temp_path).map_err(StorageError::Io)?;
         std::io::Write::write_all(&mut temp, bytes).map_err(StorageError::Io)?;
         temp.sync_data().map_err(StorageError::Io)?;
         fs::rename(&temp_path, &path).map_err(StorageError::Io)?;
-        crate::shard::sync_directory(&self.base_dir).map_err(StorageError::Io)?;
+        crate::shard::sync_directory(base_dir).map_err(StorageError::Io)?;
+        Ok(())
+    }
+
+    fn write_deleted_collections_atomic(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        Self::write_deleted_collections_atomic_at(&self.base_dir, bytes)?;
         // Invalidate the cache on write so the next read picks up the change.
         *self.deleted_collections_cache.lock() = None;
         Ok(())
@@ -3700,15 +3727,48 @@ impl PackfileStorage {
         Ok(())
     }
 
+    /// Give a writable pool with no history its empty deletion ledger. A pool
+    /// with history but no ledger is refused, and a read-only handle cannot
+    /// create one. Used when creating a store that must initialize every pool.
+    ///
+    /// # Errors
+    /// Returns an error for a read-only pool, or a pool that has history but
+    /// has lost its deletion ledger.
+    pub fn initialize_deletion_ledger(&self) -> Result<(), StorageError> {
+        if !self.shards.is_writable() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot create a deletion ledger for a read-only pool",
+            )));
+        }
+        crate::shard::create_pool_dir(&self.base_dir).map_err(StorageError::Io)
+    }
+
     fn load_deleted_collections_cached(&self) -> Result<HashSet<[u8; 16]>, StorageError> {
         let path = Self::deleted_collections_path(&self.base_dir);
-        let metadata = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                *self.deleted_collections_cache.lock() = None;
-                return Ok(HashSet::new());
+        let mut retried = false;
+        let metadata = loop {
+            match std::fs::metadata(&path) {
+                Ok(m) => break m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    *self.deleted_collections_cache.lock() = None;
+                    // A reader can be attached to a pool nothing has written yet.
+                    // With history, a missing ledger was lost. A writer racing
+                    // initialization may create it just before its first history
+                    // file, so re-check once before refusing.
+                    if !crate::shard::pool_has_history(&self.base_dir).map_err(StorageError::Io)? {
+                        return Ok(HashSet::new());
+                    }
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(StorageError::Corrupt(
+                        Self::missing_deletion_ledger_message(&path),
+                    ));
+                }
+                Err(e) => return Err(StorageError::Io(e)),
             }
-            Err(e) => return Err(StorageError::Io(e)),
         };
         let key = (
             metadata.len(),
@@ -3732,23 +3792,23 @@ impl PackfileStorage {
         Ok(set)
     }
 
-    /// The collections deleted from this pool. A missing file means none were.
-    ///
-    /// Any other problem fails the open. Carrying on with an empty set could
-    /// bring deleted collections back, and the next delete would overwrite the
-    /// file without the old entries.
+    /// Load the collections deleted from this pool. `Ok(None)` means the ledger
+    /// file is absent; the open path decides whether that is a pristine pool
+    /// (create an empty ledger) or an initialized pool that lost a required
+    /// ledger (refuse). Any other problem fails the open: carrying on with an
+    /// empty set could bring deleted collections back, and the next delete
+    /// would overwrite the file without the old entries.
     fn load_deleted_collections(
         base_dir: &std::path::Path,
-    ) -> Result<HashSet<[u8; 16]>, StorageError> {
+    ) -> Result<Option<HashSet<[u8; 16]>>, StorageError> {
         let path = Self::deleted_collections_path(base_dir);
         match fs::read(&path) {
-            Ok(bytes) => Self::parse_deleted_collections(&path, &bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Ok(bytes) => Ok(Some(Self::parse_deleted_collections(&path, &bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(StorageError::Io(std::io::Error::new(
                 error.kind(),
                 format!(
-                    "cannot read {}: {error}. Fix access to the file or restore it. To start \
-                     without it, move it aside; deleted collections may reappear",
+                    "cannot read {}: {error}. Restore it from a matched backup",
                     path.display()
                 ),
             ))),
@@ -3763,9 +3823,8 @@ impl PackfileStorage {
         let (ids, partial) = bytes.as_chunks::<16>();
         if !partial.is_empty() {
             return Err(StorageError::Corrupt(format!(
-                "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it, or \
-                 trim the incomplete last entry. To start without it, move it aside; deleted \
-                 collections may reappear",
+                "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it from a \
+                 matched backup, or trim the incomplete last entry",
                 path.display(),
                 bytes.len()
             )));
@@ -7713,7 +7772,7 @@ impl PackfileStorage {
         if self.journal_marker_durable.load(Ordering::Acquire) {
             return Ok(());
         }
-        crate::shard::create_dir_all_durable(&self.base_dir)?;
+        crate::shard::create_pool_dir(&self.base_dir)?;
         fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -9620,7 +9679,7 @@ impl CheckpointTail {
         let mut done = CheckpointBreakdown::default();
         // An idle pool of a shared database has no directory until it has
         // something to persist; a checkpoint reporting WAL coverage is one.
-        fs::create_dir_all(&self.base_dir).map_err(StorageError::Io)?;
+        crate::shard::create_pool_dir(&self.base_dir).map_err(StorageError::Io)?;
         let path = PackfileStorage::index_checkpoint_path(&self.base_dir);
         let write_started = std::time::Instant::now();
         // The body was streamed and checksummed under the capture locks. Only

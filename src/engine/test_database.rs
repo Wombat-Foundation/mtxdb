@@ -3257,6 +3257,7 @@ fn a_missing_wal_is_seeded_above_the_pools_recorded_coverage() {
     let root = test_root("seed_missing_wal");
     drop(crate::layout::DatabaseLayout::open(root.clone()).unwrap());
     std::fs::create_dir_all(root.join("mtpl-state")).unwrap();
+    std::fs::write(root.join("mtpl-state/deleted.collections"), []).unwrap();
     std::fs::write(root.join("mtpl-state/journal.lsn"), 7u64.to_le_bytes()).unwrap();
     assert!(!root.join("wal.bin").exists());
 
@@ -4250,6 +4251,10 @@ fn pools_are_created_by_their_first_write() {
         .put(&[9; 16], &node(1), &data(b"info"))
         .unwrap();
     assert_eq!(pool_dirs(&root), vec!["mtpl-srvinfo".to_owned()]);
+    assert!(
+        root.join("mtpl-srvinfo/deleted.collections").is_file(),
+        "the first write leaves an empty deletion ledger"
+    );
     database.coordinator().sync().unwrap();
     drop(database);
 
@@ -4263,6 +4268,58 @@ fn pools_are_created_by_their_first_write() {
             .map(|d| d.bytes.to_vec()),
         Some(b"info".to_vec())
     );
+}
+
+/// A shared store where only one pool was ever written reopens both writable
+/// and read-only. The unwritten pools stay absent and gain their ledger only
+/// when they are first written.
+#[test]
+fn a_shared_store_with_an_unwritten_pool_reopens_writable_and_read_only() {
+    let root = test_root("shared-unwritten-pool");
+    let collection = [4u8; 16];
+    {
+        let db = Database::open(root.clone()).unwrap();
+        db.pool(ShardType::State)
+            .put(&collection, &node(1), &data(b"state"))
+            .unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    let layout = crate::layout::DatabaseLayout::open_read_only(root.clone()).unwrap();
+    assert!(
+        layout
+            .pool_path(ShardType::State)
+            .join("deleted.collections")
+            .is_file(),
+        "the written pool has its deletion ledger"
+    );
+    for shard in [ShardType::EventDag, ShardType::ServerInfo] {
+        let pool_dir = layout.pool_path(shard);
+        assert!(!pool_dir.exists(), "{shard:?} must stay absent");
+        let reader = PackfileStorage::open_read_only(pool_dir.clone()).unwrap();
+        assert!(reader.get(&collection, &node(1)).unwrap().is_none());
+        assert!(
+            !pool_dir.exists(),
+            "a read-only open of {shard:?} must create nothing"
+        );
+    }
+
+    let db = Database::open(root.clone()).unwrap();
+    assert_eq!(
+        db.pool(ShardType::State)
+            .get(&collection, &node(1))
+            .unwrap()
+            .map(|d| d.bytes.to_vec()),
+        Some(b"state".to_vec())
+    );
+    for shard in [ShardType::EventDag, ShardType::ServerInfo] {
+        assert!(db.pool(shard).get(&collection, &node(1)).unwrap().is_none());
+        assert!(
+            !layout.pool_path(shard).exists(),
+            "a writable open must not create an unused {shard:?} pool"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A read-only open of a pool that does not exist yet is an empty pool and

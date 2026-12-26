@@ -15151,26 +15151,32 @@ fn matrix_create_collections_on_disk(dir: &Path) -> anyhow::Result<HashSet<[u8; 
         return Ok(established);
     }
     let deleted_path = dir.join("deleted.collections");
-    // Only a missing file means nothing was deleted.
+    // Packs exist (the caller returned early otherwise), so this pool is
+    // initialized and its deletion ledger is required. A missing ledger is a
+    // loss, not proof that nothing was deleted; refuse rather than resurrect.
     let deleted_bytes = match fs::read(&deleted_path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "{} is missing. This pool holds data, so its deletion ledger must exist: restore \
+                 it from a matched backup. Only if you have verified that this pool never deleted \
+                 a collection may you create an empty file at that path; an empty ledger would \
+                 make deleted collections visible again",
+                deleted_path.display()
+            );
+        }
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "cannot read {}. Fix access to the file or restore it. To start without \
-                     it, move it aside; deleted collections may reappear",
-                    deleted_path.display()
-                )
-            });
+            bail!(
+                "cannot read {}: {error}. Restore it from a matched backup",
+                deleted_path.display()
+            );
         }
     };
     let (deleted_ids, partial) = deleted_bytes.as_chunks::<16>();
     if !partial.is_empty() {
         bail!(
-            "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it, or trim \
-             the incomplete last entry. To start without it, move it aside; deleted collections \
-             may reappear",
+            "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it from a \
+             matched backup, or trim the incomplete last entry",
             deleted_path.display(),
             deleted_bytes.len()
         );

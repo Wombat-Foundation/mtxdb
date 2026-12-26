@@ -88,6 +88,78 @@ pub(crate) fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// File name of a pool's deletion ledger.
+pub(crate) const DELETION_LEDGER_FILE: &str = "deleted.collections";
+
+/// Whether a pool directory holds anything that records past writes. Such a
+/// pool must already have its deletion ledger.
+pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let history = matches!(
+            name,
+            "journal.required"
+                | "journal.lsn"
+                | "index.versions"
+                | "index.checkpoint"
+                | "index.omitted"
+                | "pack.backing"
+                | "collection.generations"
+                | "index.delta"
+        ) || name.starts_with("index.delta.")
+            || Path::new(name).extension().is_some_and(|ext| ext == "pack")
+            || (name.starts_with("pack_") && name.contains(".tmp."))
+            || (name == "runs" && fs::read_dir(entry.path())?.next().is_some());
+        if history {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Create a pool directory, giving a pool with no history its empty deletion
+/// ledger. Everything that may be the first to write into a pool goes through
+/// here, so no history can exist without a ledger.
+///
+/// A ledger is never replaced, and a pool that has history but no ledger is
+/// refused: that ledger was lost.
+pub(crate) fn create_pool_dir(dir: &Path) -> io::Result<()> {
+    create_dir_all_durable(dir)?;
+    let ledger = dir.join(DELETION_LEDGER_FILE);
+    if ledger.try_exists()? {
+        return Ok(());
+    }
+    if pool_has_history(dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is missing. This pool holds data, so its deletion ledger must exist: restore \
+                 it from a matched backup. Only if you have verified that this pool never deleted \
+                 a collection may you create an empty file at that path; an empty ledger would \
+                 make deleted collections visible again",
+                ledger.display()
+            ),
+        ));
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ledger)
+    {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    sync_directory(dir)
+}
+
 /// Flush a directory's entries to stable storage.
 ///
 /// Unix can fsync a directory descriptor directly. Windows has no std API for
@@ -2534,7 +2606,7 @@ impl ShardPool {
             return Ok(shard);
         }
         let slot = *self.active_write.lock();
-        create_dir_all_durable(&self.base_dir)?;
+        create_pool_dir(&self.base_dir)?;
         let creation_seq = self.next_creation_seq()?;
         let (file, path, staging_path, pack_id) =
             Self::create_packfile_atomically(&self.base_dir, &[], creation_seq)?;

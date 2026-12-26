@@ -1,11 +1,13 @@
 //! Choosing where `room check --auth` reads auth edges from.
 //!
-//! Once a room has a CSR event counter, the check prefers the CSR auth rows.
-//! The homeserver and the edge rebuild write those rows with empty auth lists
-//! and keep the real auth edges in the legacy AUTH collection, so after a
-//! rebuild or any later homeserver write the CSR rows describe nothing useful.
-//! `--legacy-auth` forces the legacy AUTH collection, which is the only
-//! meaningful auth check from that point on.
+//! A store produced by `migrate-synapse` has no legacy AUTH collection: every
+//! event's auth edges are in the CSR adjacency, so the default CSR check is the
+//! meaningful one there.
+//!
+//! Older stores (before `migrate-synapse`) may have homeserver or edge-rebuild
+//! writes that placed empty auth lists in the CSR rows and kept the real edges
+//! only in the legacy AUTH collection. For those, `--legacy-auth` is the
+//! meaningful check.
 
 use std::collections::HashMap;
 

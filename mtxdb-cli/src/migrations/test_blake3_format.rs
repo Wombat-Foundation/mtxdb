@@ -1577,3 +1577,41 @@ fn statuses_are_worked_out_from_the_store() {
     drop(db);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// `migrate-synapse` must refuse a source whose initialized pool lost its
+/// deletion ledger, succeed once the ledger is restored, and create a ledger
+/// in every destination pool.
+#[test]
+fn migration_requires_a_source_deletion_ledger_and_initializes_every_destination_pool() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    write_old_store(&source);
+
+    let source_ledger = source.join("mtpl-event/deleted.collections");
+    assert!(
+        source_ledger.is_file(),
+        "writing the source pool creates its ledger"
+    );
+    std::fs::remove_file(&source_ledger).unwrap();
+
+    let dest = root.join("dest");
+    let error = migrate(&source, &dest, SERVER, SERVER).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("deleted.collections") && error.contains("matched backup"),
+        "{error}"
+    );
+
+    // The source never deleted a collection, so an operator-reviewed empty
+    // ledger lets the migration proceed.
+    std::fs::write(&source_ledger, []).unwrap();
+    migrate(&source, &dest, SERVER, SERVER).unwrap();
+
+    let layout = DatabaseLayout::open_read_only(dest).unwrap();
+    for pool in ShardType::ALL {
+        let ledger = layout.pool_path(pool).join("deleted.collections");
+        assert!(ledger.is_file(), "{pool:?} destination pool lacks a ledger");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

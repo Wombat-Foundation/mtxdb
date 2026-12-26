@@ -524,7 +524,7 @@ impl PackfileStorage {
         let path = base_dir.join("index.omitted");
         let mut ids: Vec<_> = configured.iter().copied().collect();
         ids.sort_unstable();
-        crate::shard::create_dir_all_durable(base_dir)?;
+        crate::shard::create_pool_dir(base_dir)?;
         let temp = path.with_extension("omitted.tmp");
         fs::write(&temp, ids.concat())?;
         fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
@@ -771,15 +771,9 @@ impl PackfileStorage {
         // A checkpoint from the previous session's last sync lets us skip the
         // rescan and index rebuild entirely. It is only trusted when every
         // pack on disk still matches the fingerprint it was written against.
-        let deleted_collections = Self::load_deleted_collections(&base_dir)?;
+        let deleted_collections_ledger = Self::load_deleted_collections(&base_dir)?;
+        let mut deleted_collections = deleted_collections_ledger.clone().unwrap_or_default();
         let collection_generation_fences = Self::load_collection_generation_fences(&base_dir)?;
-        // Every writable open that can delete a delta log (the pack-set and
-        // fingerprint gates, and the rescan below) must first make the log's
-        // version table durable elsewhere. Do it once, up front, so no
-        // deletion site can run ahead of it.
-        if writable {
-            Self::promote_delta_versions(&base_dir)?;
-        }
         // Capture the journal coverage *before* loading the index, so the bound
         // can never be newer than the index this handle builds. A writer writes
         // `journal.lsn` only after its covering checkpoint, so reading it first
@@ -812,10 +806,44 @@ impl PackfileStorage {
             && !Self::index_versions_path(&base_dir).exists()
             && !Self::index_checkpoint_path(&base_dir).exists()
             && !base_dir.join("index.omitted").exists()
-            && !base_dir.join("deleted.collections").exists()
+            && !base_dir.join("pack.backing").exists()
             && !base_dir.join("collection.generations").exists()
             && !has_delta_history
             && runs_empty;
+        // A deletion ledger is required for any initialized pool. Decide this
+        // before `promote_delta_versions`, which can write. A pristine writable
+        // pool whose directory already exists gets an empty ledger now; a lazy
+        // shared pool gets one in `create_pool_dir` on its first write. An
+        // initialized pool that lost its ledger is refused, never silently
+        // treated as empty. Re-read once first, in case a writer is finishing
+        // initialization concurrently.
+        if deleted_collections_ledger.is_none() {
+            if !pool_empty {
+                if let Some(ledger) = Self::load_deleted_collections(&base_dir)? {
+                    deleted_collections = ledger;
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        Self::missing_deletion_ledger_message(&Self::deleted_collections_path(
+                            &base_dir,
+                        )),
+                    ));
+                }
+            } else if writable && base_dir.is_dir() {
+                crate::shard::create_pool_dir(&base_dir)?;
+            }
+        }
+        // Every writable open that can delete a delta log (the pack-set and
+        // fingerprint gates, and the rescan below) must first make the log's
+        // version table durable elsewhere. Do it once, up front, so no
+        // deletion site can run ahead of it.
+        if writable {
+            Self::promote_delta_versions(&base_dir)?;
+        }
+        // Re-read durable state after the promotion: a promoted versions file
+        // carries coverage the later replay and index load must see.
+        let durable_state = Self::durable_index_state(&base_dir);
+        let read_covered = Self::journal_lsn_with(&base_dir, durable_state.covered_lsn);
         Self::require_pack_backing(
             &base_dir,
             &omitted_index_collections,

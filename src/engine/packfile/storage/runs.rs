@@ -626,6 +626,8 @@ impl PackfileStorage {
         dest: &Path,
         chunk_budget_bytes: usize,
     ) -> Result<RunStore, StorageError> {
+        // Runs are history: the pool needs its deletion ledger before them.
+        crate::shard::create_pool_dir(&self.base_dir).map_err(StorageError::Io)?;
         let plan = self.plan_rebuild(collection_id, value_len, dest, chunk_budget_bytes)?;
         let result = RunStore::replace_with_stream(
             dest,

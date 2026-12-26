@@ -13305,14 +13305,14 @@ fn matrix_create_validation_rejects_an_unusable_deleted_collections_file() {
     let error = super::matrix_create_collections_on_disk(&dir).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("is damaged"), "{message}");
-    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains("matched backup"), "{message}");
 
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     let error = super::matrix_create_collections_on_disk(&dir).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("cannot read"), "{message}");
-    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains("matched backup"), "{message}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
