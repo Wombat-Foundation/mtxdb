@@ -180,6 +180,18 @@ pub enum Mutation {
     },
 }
 
+impl Mutation {
+    /// The collection this mutation changes.
+    #[must_use]
+    pub const fn collection_id(&self) -> &[u8; 16] {
+        match self {
+            Self::Put { collection_id, .. }
+            | Self::RemoveRecord { collection_id, .. }
+            | Self::DeleteCollection { collection_id } => collection_id,
+        }
+    }
+}
+
 /// Per-record write LSNs for one collection's live published suffix.
 ///
 /// Authoritative for optimistic concurrency while the process runs, but

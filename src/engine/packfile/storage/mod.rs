@@ -7806,11 +7806,7 @@ impl PackfileStorage {
                     if pool.is_some_and(|pool| entry.pool != pool) {
                         continue;
                     }
-                    let run_collection = match &entry.mutation {
-                        JournalMutation::Put { collection_id, .. }
-                        | JournalMutation::RemoveRecord { collection_id, .. }
-                        | JournalMutation::DeleteCollection { collection_id } => *collection_id,
-                    };
+                    let run_collection = *entry.mutation.collection_id();
                     let binding = self.run_binding(&run_collection);
                     if entry.lsn > covered {
                         self.apply_pack_mutation(&entry.mutation, group.last_lsn)?;
@@ -8044,44 +8040,11 @@ impl PackfileStorage {
         &self,
         mutation: impl FnOnce() -> JournalMutation,
     ) -> Result<Option<Published>, StorageError> {
-        let started = std::time::Instant::now();
-        if JOURNAL_SUPPRESSED.with(Cell::get) {
-            return Ok(None);
+        if self.journaling_active() {
+            self.publish_mutations(&[mutation()])
+        } else {
+            Ok(None)
         }
-        let Some(journal) = self.journal() else {
-            self.record_published_mutation(started);
-            return Ok(None);
-        };
-        // Replayed mutations are already durable in the journal; never
-        // re-publish them.
-        if self.replaying.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        // The live index is already updated synchronously on the write path.
-        // Append this autocommit mutation as its own complete, visible group;
-        // durability remains separate so the background committer can batch
-        // several such groups into one fsync. On a shared journal, tag the
-        // frame with this store's pool so recovery can route it.
-        let batch = [mutation()];
-        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
-        if pool.is_some() {
-            self.require_shared_journal().map_err(StorageError::Io)?;
-        }
-        let result = match pool {
-            Some(pool) => journal
-                .publish_group_tagged(pool, &batch)
-                .map(|receipt| receipt.last_lsn),
-            None => journal
-                .publish_group(&batch)
-                .map(|receipt| receipt.last_lsn),
-        }
-        .map_err(StorageError::Io)?;
-        self.record_published_mutation(started);
-        Ok(Some(Published {
-            first_lsn: result,
-            last_lsn: result,
-            journal: Some(journal),
-        }))
     }
 
     /// Publish several mutations as one visible journal group.
@@ -8138,31 +8101,19 @@ impl PackfileStorage {
         }
     }
 
-    /// Apply a mutation staged by a database transaction without publishing
-    /// it to the per-write journal queue. The transaction coordinator
-    /// publishes the complete batch after every pool has applied successfully.
     pub(crate) fn apply_transaction_mutation(
         &self,
         mutation: &JournalMutation,
         write_lsn: u64,
     ) -> Result<(), StorageError> {
-        let collection_id = match mutation {
-            JournalMutation::Put { collection_id, .. }
-            | JournalMutation::RemoveRecord { collection_id, .. }
-            | JournalMutation::DeleteCollection { collection_id } => collection_id,
-        };
         // Packs are authoritative. Hold the collection lock across the pack
         // write and the run update so two commits cannot apply in opposite
         // order in the two stores.
         let _snapshot_gate = self.read_snapshot_gate.lock();
+        let collection_id = mutation.collection_id();
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
-        JOURNAL_SUPPRESSED.with(|suppressed| {
-            let previous = suppressed.replace(true);
-            let result = self.apply_pack_mutation_locked(mutation, write_lsn);
-            suppressed.set(previous);
-            result
-        })?;
+        self.apply_pack_mutation_locked(mutation, write_lsn)?;
         if let Some(binding) = self.run_binding(collection_id) {
             if !binding.is_degraded() {
                 if let Err(error) = binding.apply(write_lsn, mutation) {
@@ -8219,94 +8170,54 @@ impl PackfileStorage {
         mutation: &JournalMutation,
         write_lsn: u64,
     ) -> Result<(), StorageError> {
-        let collection_id = match mutation {
-            JournalMutation::Put { collection_id, .. }
-            | JournalMutation::RemoveRecord { collection_id, .. }
-            | JournalMutation::DeleteCollection { collection_id } => collection_id,
-        };
         let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
+        let collection_arc = self.put_mutex(mutation.collection_id());
         let _collection_guard = collection_arc.lock();
-        JOURNAL_SUPPRESSED.with(|suppressed| {
-            let previous = suppressed.replace(true);
-            let result = self.apply_pack_mutation_locked(mutation, write_lsn);
-            suppressed.set(previous);
-            result
-        })
+        self.apply_pack_mutation_locked(mutation, write_lsn)
     }
 
-    /// Apply a mutation to the authoritative packs with the snapshot gate and
-    /// the collection's put mutex already held. Journal publication must be
-    /// suppressed.
-    fn apply_pack_mutation_locked(
+    /// Apply an already-published mutation to the authoritative packs, with the
+    /// snapshot gate and the collection's put mutex already held. Nothing is
+    /// published again.
+    pub(super) fn apply_pack_mutation_locked(
         &self,
         mutation: &JournalMutation,
         write_lsn: u64,
     ) -> Result<(), StorageError> {
-        match mutation {
-            JournalMutation::Put {
-                collection_id,
-                node_id,
-                payload,
-            } => {
-                let metadata = FrameMetadata {
-                    last_write_lsn: Some(write_lsn),
-                    ..FrameMetadata::default()
-                };
-                self.put_internal_locked(
-                    collection_id,
-                    node_id,
-                    &NodeData::new(bytes::Bytes::from(payload.clone())),
-                    Some(metadata),
-                )
-            }
-            JournalMutation::RemoveRecord {
-                collection_id,
-                node_id,
-            } => {
-                let metadata = FrameMetadata {
-                    last_write_lsn: Some(write_lsn),
-                    removed: true,
-                    ..FrameMetadata::default()
-                };
-                self.put_internal_locked(
-                    collection_id,
-                    node_id,
-                    &NodeData::new(bytes::Bytes::new()),
-                    Some(metadata),
-                )
-            }
-            JournalMutation::DeleteCollection { collection_id } => {
-                self.delete_collection_locked(collection_id)
-            }
-        }
-    }
-
-    /// Apply an already-published `RemoveRecord` under a collection lock the
-    /// caller already holds, writing the removal marker through
-    /// [`Self::put_internal_locked`] (which assumes the snapshot gate and the
-    /// collection lock are held, so it does not re-acquire them). Publication
-    /// is suppressed because the caller published the mutation to the journal
-    /// itself before applying it.
-    fn apply_remove_record_locked(
-        &self,
-        collection_id: &[u8; 16],
-        node_id: &NodeId,
-        write_lsn: u64,
-    ) -> Result<(), StorageError> {
-        JOURNAL_SUPPRESSED.with(|suppressed| {
-            let previous = suppressed.replace(true);
+        let put = |collection_id, node_id, payload, removed| {
             let metadata = FrameMetadata {
                 last_write_lsn: Some(write_lsn),
-                removed: true,
+                removed,
                 ..FrameMetadata::default()
             };
-            let result = self.put_internal_locked(
+            self.put_internal_locked(
                 collection_id,
                 node_id,
-                &NodeData::new(bytes::Bytes::new()),
+                &NodeData::new(payload),
                 Some(metadata),
-            );
+            )
+        };
+        JOURNAL_SUPPRESSED.with(|suppressed| {
+            let previous = suppressed.replace(true);
+            let result = match mutation {
+                JournalMutation::Put {
+                    collection_id,
+                    node_id,
+                    payload,
+                } => put(
+                    collection_id,
+                    node_id,
+                    bytes::Bytes::from(payload.clone()),
+                    false,
+                ),
+                JournalMutation::RemoveRecord {
+                    collection_id,
+                    node_id,
+                } => put(collection_id, node_id, bytes::Bytes::new(), true),
+                JournalMutation::DeleteCollection { collection_id } => {
+                    self.delete_collection_locked(collection_id)
+                }
+            };
             suppressed.set(previous);
             result
         })
