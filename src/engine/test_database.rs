@@ -2226,6 +2226,58 @@ fn versioned_transaction_read_rejects_stale_commit_and_retries() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `get_for_update` checks exactly the records it read: present or absent, but
+/// not other records in the collection, and not ones this transaction staged.
+#[test]
+fn get_for_update_checks_only_the_records_it_read() {
+    let root = test_root("get_for_update");
+    let db = Database::open(root.clone()).unwrap();
+    let pool = ShardType::ServerInfo;
+    let collection = [0x76; 16];
+    let write = |key: u8, bytes: &'static [u8]| {
+        let txn = db.begin_transaction();
+        txn.put(pool, collection, node(key), &data(bytes)).unwrap();
+        txn.commit().unwrap();
+    };
+    write(1, b"one");
+
+    // Node 1 is present and node 2 absent; `changed` is written meanwhile.
+    let commit_after = |changed: u8| {
+        let txn = db.begin_transaction();
+        let read = txn
+            .get_for_update(pool, &collection, &[node(1), node(2)])
+            .unwrap();
+        assert!(read[0].is_some() && read[1].is_none());
+        txn.put(pool, collection, node(9), &data(b"result"))
+            .unwrap();
+        write(changed, b"concurrent");
+        txn.commit()
+    };
+    commit_after(3).unwrap();
+    assert!(commit_after(1).unwrap_err().is_stale_read());
+    assert!(commit_after(2).unwrap_err().is_stale_read());
+
+    // The check holds even for a transaction that writes nothing.
+    let reader = db.begin_transaction();
+    reader
+        .get_for_update(pool, &collection, &[node(1)])
+        .unwrap();
+    write(1, b"changed");
+    assert!(reader.commit().unwrap_err().is_stale_read());
+
+    // A staged value has no published version, so reading it back adds no
+    // check, even when an older version of the record is live.
+    let txn = db.begin_transaction();
+    txn.put(pool, collection, node(1), &data(b"staged"))
+        .unwrap();
+    let read = txn.get_for_update(pool, &collection, &[node(1)]).unwrap();
+    assert_eq!(read[0].as_ref().unwrap().bytes.as_ref(), b"staged");
+    txn.commit().unwrap();
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn versioned_read_retries_when_publication_is_not_materialized() {
     let root = test_root("versioned_read_unmaterialized");

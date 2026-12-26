@@ -915,24 +915,22 @@ impl ShortIdIndex {
         keys: &[&[u8]],
         owners: &HashMap<&[u8], &[u8]>,
     ) -> Result<Allocation, StorageError> {
-        // Read the counter and every forward record together, before staging
-        // anything: staged records report token 0, and the tokens must match
-        // the data they guard.
+        // Read the counter and every forward record together, and make the
+        // commit depend on all of them.
         let mut read_ids: Vec<NodeId> = Vec::with_capacity(keys.len().saturating_add(1));
         read_ids.push(COUNTER_ID);
         read_ids.extend(keys.iter().map(|key| forward_id(key)));
-        let (records, tokens) =
-            txn.get_with_record_versions(self.pool, &self.collection_id, &read_ids)?;
-        let (mut counters, counter_token) = match &records[0] {
-            Some(record) => (decode_counter(&record.bytes)?, tokens[0]),
-            None => (ScopeCounters::default(), tokens[0]),
+        let records = txn.get_for_update(self.pool, &self.collection_id, &read_ids)?;
+        let mut counters = match &records[0] {
+            Some(record) => decode_counter(&record.bytes)?,
+            None => ScopeCounters::default(),
         };
         let mut allocation = Allocation {
             ids: Vec::with_capacity(keys.len()),
             fresh: Vec::new(),
             staged: Vec::new(),
             owner_log: Vec::new(),
-            counter: (counter_token, counters),
+            counters,
         };
         let mut seen: HashMap<&[u8], u32> = HashMap::new();
         // Keys whose owner bit this attempt has already set, so a key that
@@ -962,11 +960,9 @@ impl ShortIdIndex {
                             forward.short_id,
                             payload,
                         )?;
-                        allocation.staged.push((
-                            forward_id(key),
-                            encode_forward(forward.short_id, true, key),
-                            Some(tokens[slot]),
-                        ));
+                        allocation
+                            .staged
+                            .push((forward_id(key), encode_forward(forward.short_id, true, key)));
                     }
                 }
             } else if let Some(short_id) = seen.get(key) {
@@ -988,16 +984,13 @@ impl ShortIdIndex {
                 allocation.staged.push((
                     forward_id(key),
                     encode_forward(short_id, payload.is_some(), key),
-                    Some(tokens[slot]),
                 ));
-                allocation.staged.push((
-                    indexed_id(REVERSE_PREFIX, short_id),
-                    encode_reverse(key),
-                    None,
-                ));
+                allocation
+                    .staged
+                    .push((indexed_id(REVERSE_PREFIX, short_id), encode_reverse(key)));
             }
         }
-        allocation.counter.1 = counters;
+        allocation.counters = counters;
         Ok(allocation)
     }
 
@@ -1029,8 +1022,7 @@ impl ShortIdIndex {
         allocation: Allocation,
     ) -> Result<(), StorageError> {
         if !allocation.fresh.is_empty() || !allocation.owner_log.is_empty() {
-            let (token, counters) = allocation.counter;
-            txn.expect_record_version(self.pool, self.collection_id, COUNTER_ID, token)?;
+            let counters = allocation.counters;
             txn.put(
                 self.pool,
                 self.collection_id,
@@ -1047,10 +1039,7 @@ impl ShortIdIndex {
                 )?;
             }
         }
-        for (id, payload, token) in allocation.staged {
-            if let Some(token) = token {
-                txn.expect_record_version(self.pool, self.collection_id, id, token)?;
-            }
+        for (id, payload) in allocation.staged {
             txn.put(
                 self.pool,
                 self.collection_id,
@@ -1084,12 +1073,12 @@ struct Allocation {
     ids: Vec<u32>,
     /// Ids allocated by this attempt.
     fresh: Vec<u32>,
-    /// `(record id, payload, CAS token)`; a `None` token means a fresh record.
-    staged: Vec<(NodeId, Vec<u8>, Option<u64>)>,
+    /// Forward and reverse records to write, by record id.
+    staged: Vec<(NodeId, Vec<u8>)>,
     /// Owner-log entries `(seq, payload)` to write into the current generation.
     owner_log: Vec<(u32, Vec<u8>)>,
-    /// `(counter token, counters after this attempt)`.
-    counter: (u64, ScopeCounters),
+    /// The counters after this attempt.
+    counters: ScopeCounters,
 }
 
 #[cfg(test)]

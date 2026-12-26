@@ -455,7 +455,55 @@ impl DatabaseTransaction<'_> {
         collection_id: [u8; 16],
         node_ids: &[NodeId],
     ) -> io::Result<()> {
-        self.remove_many_inner(pool, collection_id, node_ids, None)
+        let _lifecycle = self.lifecycle.lock();
+        if self.stage.state() != TxnStageState::Active {
+            return Err(io::Error::other("transaction stage is not active"));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(node_ids.len());
+        let unique: Vec<NodeId> = node_ids
+            .iter()
+            .copied()
+            .filter(|node_id| seen.insert(*node_id))
+            .collect();
+        if unique.is_empty() {
+            return Ok(());
+        }
+
+        // Keys this transaction already removed (or whose collection it
+        // deleted) need no further work.
+        let staged = self.stage.lookup_many(pool, &collection_id, &unique);
+        let pending: Vec<NodeId> = unique
+            .iter()
+            .copied()
+            .zip(staged)
+            .filter(|(_, lookup)| !matches!(lookup, StagedLookup::Deleted))
+            .map(|(node_id, _)| node_id)
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Read the live values and their versions together. The version
+        // preconditions close the race between this existence check and WAL
+        // publication; a concurrent writer makes this transaction stale.
+        let (live, versions) = self
+            .database
+            .pool(pool)
+            .get_with_record_versions(&collection_id, &pending)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        // Normalize any earlier staged put for these keys. A key that was
+        // absent live becomes a genuine no-op after put-then-remove; a live
+        // key gets the removal marker directly. The budget is checked before
+        // anything changes, so a refused batch leaves the transaction as it was.
+        let live_ids: Vec<NodeId> = pending
+            .iter()
+            .zip(&live)
+            .filter(|(_, value)| value.is_some())
+            .map(|(node_id, _)| *node_id)
+            .collect();
+        let preconditions: Vec<(NodeId, u64)> = pending.iter().copied().zip(versions).collect();
+        self.stage
+            .stage_removals_normalized(pool, collection_id, &preconditions, &live_ids)
     }
 
     /// Stage removals for IDs obtained from a consistent metadata-only
@@ -481,106 +529,6 @@ impl DatabaseTransaction<'_> {
             .stage_expectation(pool, collection_id, expected_collection_version)?;
         self.stage
             .stage_remove_records(pool, collection_id, node_ids)
-    }
-
-    /// Stage removals with versions observed alongside a transaction-view
-    /// read. Synthetic version zero for a staged put is replaced by a live
-    /// version read here, as staged writes have no published version.
-    pub(crate) fn remove_many_with_record_versions(
-        &self,
-        pool: ShardType,
-        collection_id: [u8; 16],
-        node_ids: &[NodeId],
-        observed_versions: &[u64],
-    ) -> io::Result<()> {
-        if node_ids.len() != observed_versions.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "record version count does not match removal key count",
-            ));
-        }
-        self.remove_many_inner(pool, collection_id, node_ids, Some(observed_versions))
-    }
-
-    fn remove_many_inner(
-        &self,
-        pool: ShardType,
-        collection_id: [u8; 16],
-        node_ids: &[NodeId],
-        observed_versions: Option<&[u64]>,
-    ) -> io::Result<()> {
-        let _lifecycle = self.lifecycle.lock();
-        if self.stage.state() != TxnStageState::Active {
-            return Err(io::Error::other("transaction stage is not active"));
-        }
-        let mut seen = std::collections::HashSet::with_capacity(node_ids.len());
-        let unique: Vec<NodeId> = node_ids
-            .iter()
-            .copied()
-            .filter(|node_id| seen.insert(*node_id))
-            .collect();
-        if unique.is_empty() {
-            return Ok(());
-        }
-
-        // Keys this transaction already removed (or whose collection it
-        // deleted) need no further work.
-        let staged = self.stage.lookup_many(pool, &collection_id, &unique);
-        // Keep only whether nothing is staged; a staged put's payload is not
-        // needed here and would otherwise stay alive for the whole call.
-        let pending: Vec<(NodeId, bool)> = unique
-            .iter()
-            .copied()
-            .zip(staged)
-            .filter(|(_, lookup)| !matches!(lookup, StagedLookup::Deleted))
-            .map(|(node_id, lookup)| (node_id, matches!(lookup, StagedLookup::Absent)))
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        let observed_by_id: std::collections::HashMap<NodeId, u64> = observed_versions
-            .map(|versions| {
-                node_ids
-                    .iter()
-                    .copied()
-                    .zip(versions.iter().copied())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pending_ids: Vec<NodeId> = pending.iter().map(|(node_id, _)| *node_id).collect();
-
-        // Read the live values and their versions together. The version
-        // preconditions close the race between this existence check and WAL
-        // publication; a concurrent writer makes this transaction stale.
-        let (live, versions) = self
-            .database
-            .pool(pool)
-            .get_with_record_versions(&collection_id, &pending_ids)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        // Normalize any earlier staged put for these keys. A key that was
-        // absent live becomes a genuine no-op after put-then-remove; a live
-        // key gets the removal marker directly. The budget is checked before
-        // anything changes, so a refused batch leaves the transaction as it was.
-        let live_ids: Vec<NodeId> = pending_ids
-            .iter()
-            .zip(&live)
-            .filter(|(_, value)| value.is_some())
-            .map(|(node_id, _)| *node_id)
-            .collect();
-        let preconditions: Vec<(NodeId, u64)> = pending
-            .iter()
-            .zip(versions)
-            .map(|((node_id, unstaged), live_version)| {
-                let expected = match (observed_versions, unstaged) {
-                    (Some(_), true) => observed_by_id.get(node_id).copied().unwrap_or(live_version),
-                    _ => live_version,
-                };
-                (*node_id, expected)
-            })
-            .collect();
-        self.stage
-            .stage_removals_normalized(pool, collection_id, &preconditions, &live_ids)
     }
 
     /// Stage a collection-version precondition. [`Self::commit`] rejects the
@@ -721,14 +669,46 @@ impl DatabaseTransaction<'_> {
         Ok((view.records, version))
     }
 
+    /// Read records, and make the commit depend on them: it fails with
+    /// [`StorageError::StaleRead`] if any of them, present or absent, has
+    /// changed since. A record this transaction already staged needs no check
+    /// of its own and is returned as staged.
+    ///
+    /// # Errors
+    /// Returns an error if the live pool cannot be read or the transaction is
+    /// no longer active.
+    pub fn get_for_update(
+        &self,
+        pool: ShardType,
+        collection_id: &[u8; 16],
+        node_ids: &[NodeId],
+    ) -> Result<Vec<Option<crate::storage::NodeData>>, StorageError> {
+        let lifecycle = self.lifecycle.lock();
+        let mut view = self.staged_view(pool, collection_id, node_ids);
+        if !view.live_ids.is_empty() {
+            let (live, versions) = self
+                .database
+                .pool(pool)
+                .get_with_record_versions(collection_id, &view.live_ids)?;
+            // Staging each expectation takes the lock itself.
+            drop(lifecycle);
+            for (node_id, version) in view.live_ids.iter().zip(versions) {
+                self.expect_record_version(pool, *collection_id, *node_id, version)?;
+            }
+            view.fill(live);
+        }
+        Ok(view.records)
+    }
+
     /// Read records through the transaction's own staged writes first, then
     /// the live store, returning each record's write LSN alongside them.
     ///
     /// Pass a token to [`Self::expect_record_version`] to make the commit
     /// conditional on that exact record not having changed since this read.
-    /// This transaction's own staged writes are uncommitted and have no
-    /// published version, so their token is `0`; read before staging writes
-    /// when using the tokens as preconditions.
+    /// Only needed to carry a version into another transaction, or to compare
+    /// two versions; to guard this transaction, use [`Self::get_for_update`].
+    /// This transaction's own staged writes have no published version, so their
+    /// token is `0`.
     ///
     /// # Errors
     /// Returns an error if the live pool cannot be read.
@@ -738,30 +718,9 @@ impl DatabaseTransaction<'_> {
         collection_id: &[u8; 16],
         node_ids: &[NodeId],
     ) -> Result<(Vec<Option<crate::storage::NodeData>>, Vec<u64>), StorageError> {
-        let (records, versions, _) =
-            self.get_with_record_versions_and_staged(pool, collection_id, node_ids)?;
-        Ok((records, versions))
-    }
-
-    /// As [`Self::get_with_record_versions`], also reporting which values came
-    /// from this transaction's staged mutations rather than the live store.
-    ///
-    /// A staged value has no version to pass to
-    /// [`Self::expect_record_version`]: its token is `0`, which would never
-    /// match a record that is already published.
-    ///
-    /// # Errors
-    /// Returns an error if the live pool cannot be read.
-    pub fn get_with_record_versions_and_staged(
-        &self,
-        pool: ShardType,
-        collection_id: &[u8; 16],
-        node_ids: &[NodeId],
-    ) -> Result<VersionedStagedRecords, StorageError> {
         let _lifecycle = self.lifecycle.lock();
         let mut view = self.staged_view(pool, collection_id, node_ids);
         let mut versions = vec![0u64; node_ids.len()];
-        let mut is_staged = vec![true; node_ids.len()];
         if !view.live_ids.is_empty() {
             let (live, live_versions) = self
                 .database
@@ -769,11 +728,10 @@ impl DatabaseTransaction<'_> {
                 .get_with_record_versions(collection_id, &view.live_ids)?;
             for (&slot, version) in view.live_slots.iter().zip(live_versions) {
                 versions[slot] = version;
-                is_staged[slot] = false;
             }
             view.fill(live);
         }
-        Ok((view.records, versions, is_staged))
+        Ok((view.records, versions))
     }
 
     /// Commit the transaction.

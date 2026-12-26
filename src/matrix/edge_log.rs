@@ -406,8 +406,7 @@ impl EdgeLog {
     pub fn raise_head_to(&self, db: &Database, target: u64) -> Result<(), StorageError> {
         let _serial = PRUNE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_transaction();
-        let (records, versions) =
-            txn.get_with_record_versions(self.pool, &self.collection, &[COUNTER_ID, PRUNED_ID])?;
+        let records = txn.get_for_update(self.pool, &self.collection, &[COUNTER_ID, PRUNED_ID])?;
         let read = |record: Option<&NodeData>| -> Result<u64, StorageError> {
             let Some(record) = record else { return Ok(0) };
             let raw: [u8; 8] = record
@@ -426,10 +425,6 @@ impl EdgeLog {
         }
         let delta = i64::try_from(target.saturating_sub(head))
             .map_err(|_| StorageError::Corrupt("edge log raise range".to_owned()))?;
-        for (id, version) in [COUNTER_ID, PRUNED_ID].into_iter().zip(&versions) {
-            txn.expect_record_version(self.pool, self.collection, id, *version)
-                .map_err(StorageError::Io)?;
-        }
         txn.increment_counters(
             self.pool,
             self.collection,
@@ -458,12 +453,11 @@ impl EdgeLog {
         let mut done = self.pruned(db)?;
         while done < through {
             let txn = db.begin_transaction();
-            // Re-read the marker inside this transaction and keep its version
-            // as a commit precondition. The process mutex handles local
-            // callers; the record-version check also prevents two processes
-            // from applying deltas computed from stale marker values.
-            let (records, versions) =
-                txn.get_with_record_versions(self.pool, &self.collection, &[PRUNED_ID])?;
+            // Re-read the marker inside this transaction and make the commit
+            // depend on it. The process mutex handles local callers; the
+            // record-version check also prevents two processes from applying
+            // deltas computed from stale marker values.
+            let records = txn.get_for_update(self.pool, &self.collection, &[PRUNED_ID])?;
             let current = match records.into_iter().next().flatten() {
                 None => 0,
                 Some(record) => {
@@ -482,8 +476,6 @@ impl EdgeLog {
             let first = current.saturating_add(1);
             let stop = through.min(first.saturating_add(PRUNE_BATCH - 1));
             let ids: Vec<NodeId> = (first..=stop).map(entry_id).collect();
-            txn.expect_record_version(self.pool, self.collection, PRUNED_ID, versions[0])
-                .map_err(StorageError::Io)?;
             txn.remove_many(self.pool, self.collection, &ids)
                 .map_err(StorageError::Io)?;
             txn.increment_counters(

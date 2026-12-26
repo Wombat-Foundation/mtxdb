@@ -812,26 +812,12 @@ pub fn set_verified_observations(
                 for (offset, (origin, key_id, observation)) in batch.iter().enumerate() {
                     let collection = origin_keys_collection_id(origin);
                     let id = origin_key_record_id(key_id);
-                    let (records, versions, staged) = tx.get_with_record_versions_and_staged(
-                        SERVER_INFO_POOL,
-                        &collection,
-                        &[id],
-                    )?;
+                    let records = tx.get_for_update(SERVER_INFO_POOL, &collection, &[id])?;
                     let Some(data) = records.into_iter().next().flatten() else {
                         batch_missing.push(first_index.saturating_add(offset));
                         continue;
                     };
                     let mut key = decode_at(origin, Some(key_id), &id, &data.bytes)?;
-                    // Only a value staged earlier in this same transaction has
-                    // no published version to fence; a live token-0 record does.
-                    if !staged.first().copied().unwrap_or(false) {
-                        tx.expect_record_version(
-                            SERVER_INFO_POOL,
-                            collection,
-                            id,
-                            versions.first().copied().unwrap_or(0),
-                        )?;
-                    }
                     if let Some((first_seen_ms, last_active_ms)) = observation {
                         key.first_seen_ms = *first_seen_ms;
                         key.last_active_ms = *last_active_ms;
@@ -1193,9 +1179,8 @@ fn load(
     ids: &[[u8; 16]],
     current: &mut BTreeMap<[u8; 16], ServerKey>,
 ) -> Result<(), StorageError> {
-    let (records, versions) = tx.get_with_record_versions(SERVER_INFO_POOL, &collection, ids)?;
-    for ((id, record), version) in ids.iter().zip(&records).zip(&versions) {
-        tx.expect_record_version(SERVER_INFO_POOL, collection, *id, *version)?;
+    let records = tx.get_for_update(SERVER_INFO_POOL, &collection, ids)?;
+    for (id, record) in ids.iter().zip(&records) {
         if let Some(data) = record {
             let key = decode_at(origin, None, id, &data.bytes)?;
             current.insert(*id, key);

@@ -330,10 +330,9 @@ impl<'a, S: StorageEngine + ?Sized> AuxiliaryIndex<'a, S> {
             return Ok(0);
         }
 
-        // Validate the transaction's view and retain the matching versions
-        // for the removal preconditions.
-        let (existing, versions) =
-            transaction.get_with_record_versions(pool, &self.collection_id, &ids)?;
+        // Validate the transaction's view; the removal depends on what was
+        // validated here.
+        let existing = transaction.get_for_update(pool, &self.collection_id, &ids)?;
         let mut present = 0usize;
         for (id, record) in ids.iter().zip(&existing) {
             if let Some(record) = record {
@@ -349,7 +348,7 @@ impl<'a, S: StorageEngine + ?Sized> AuxiliaryIndex<'a, S> {
             }
         }
         transaction
-            .remove_many_with_record_versions(pool, self.collection_id, &ids, &versions)
+            .remove_many(pool, self.collection_id, &ids)
             .map_err(StorageError::Io)?;
         Ok(present)
     }

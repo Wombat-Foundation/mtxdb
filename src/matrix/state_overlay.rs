@@ -478,12 +478,10 @@ pub fn commit_state_overlay_snapshot(
     let snapshot_bytes = crate::encode_state_group_record(instance);
     for _ in 0..8 {
         let txn = db.begin_transaction();
-        let (existing, versions) =
-            txn.get_with_record_versions(ShardType::State, &stgp_collection, &[snapshot_id])?;
+        let existing = txn.get_for_update(ShardType::State, &stgp_collection, &[snapshot_id])?;
         if existing[0].is_some() {
             return Ok(snapshot_id);
         }
-        txn.expect_record_version(ShardType::State, stgp_collection, snapshot_id, versions[0])?;
         for (record_id, bytes) in &prepared.records {
             txn.put(
                 ShardType::State,

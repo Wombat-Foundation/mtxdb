@@ -989,8 +989,7 @@ impl ClosureStore {
         let mut last = None;
         for _ in 0..MAX_ATTEMPTS {
             let txn = db.begin_transaction();
-            let (records, tokens) =
-                txn.get_with_record_versions(self.pool, &self.head_collection(), &[COUNTER_ID])?;
+            let records = txn.get_for_update(self.pool, &self.head_collection(), &[COUNTER_ID])?;
             let counter = match records.into_iter().next().flatten() {
                 Some(record) => decode_counter(&record.bytes)?,
                 None => GenerationCounter {
@@ -1005,7 +1004,6 @@ impl ClosureStore {
             // Capture the head token before reserving, so a publish from a
             // builder that started earlier invalidates this one.
             let (base, head_token) = self.read_head(&txn)?;
-            txn.expect_record_version(self.pool, self.head_collection(), COUNTER_ID, tokens[0])?;
             txn.put(
                 self.pool,
                 self.head_collection(),
@@ -1111,8 +1109,7 @@ impl ClosureStore {
     pub fn retire_superseded(&self, db: &Database) -> Result<u64, StorageError> {
         let txn = db.begin_transaction();
         let (head, _) = self.read_head(&txn)?;
-        let (records, tokens) =
-            txn.get_with_record_versions(self.pool, &self.head_collection(), &[COUNTER_ID])?;
+        let records = txn.get_for_update(self.pool, &self.head_collection(), &[COUNTER_ID])?;
         let Some(record) = records.into_iter().next().flatten() else {
             return Ok(0);
         };
@@ -1159,7 +1156,6 @@ impl ClosureStore {
         }
         let retired_through =
             predecessor.map_or(end, |previous| if previous == 0 { end } else { previous });
-        txn.expect_record_version(self.pool, self.head_collection(), COUNTER_ID, tokens[0])?;
         txn.put(
             self.pool,
             self.head_collection(),

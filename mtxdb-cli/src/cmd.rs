@@ -7521,8 +7521,7 @@ fn write_state_group_snapshot(
     let snapshot_bytes = bytes::Bytes::from(mtxdb::encode_state_group_record(record));
     for _ in 0..8 {
         let txn = db.begin_transaction();
-        let (existing, versions) =
-            txn.get_with_record_versions(ShardType::State, stgp_collection, &[instance_id])?;
+        let existing = txn.get_for_update(ShardType::State, stgp_collection, &[instance_id])?;
         if let Some(existing) = &existing[0] {
             let _ = check_existing_state_group_identity(
                 &existing.bytes,
@@ -7533,7 +7532,6 @@ fn write_state_group_snapshot(
             )?;
             return Ok(0);
         }
-        txn.expect_record_version(ShardType::State, *stgp_collection, instance_id, versions[0])?;
         txn.put(
             ShardType::State,
             *stgp_collection,

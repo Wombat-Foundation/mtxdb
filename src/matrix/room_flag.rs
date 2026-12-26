@@ -437,11 +437,11 @@ impl RoomFlagIndex {
 
         for ((flag, chunk_idx), chunk_changes) in grouped {
             let chunk_id = flag_chunk_node_id(flag, chunk_idx);
-            let (existing_nodes, versions, staged) =
-                tx.get_with_record_versions_and_staged(self.pool, &chunk_col, &[chunk_id])?;
-            let token = versions.first().copied().unwrap_or(0);
-            let was_staged = staged.first().copied().unwrap_or(false);
-            let existing_data = existing_nodes.into_iter().next().flatten();
+            let existing_data = tx
+                .get_for_update(self.pool, &chunk_col, &[chunk_id])?
+                .into_iter()
+                .next()
+                .flatten();
 
             let mut bitmap = match existing_data.as_ref() {
                 Some(data) => BitmapSet::decode_in_domain(&data.bytes, self.domain)?,
@@ -471,12 +471,6 @@ impl RoomFlagIndex {
                 &NodeData::new(Bytes::from(encoded)),
             )?;
             mutated = true;
-            // Staged records have no published version token. Live records can
-            // legitimately have token 0 (journal-less frames), so retain that
-            // CAS expectation when the value came from the live store.
-            if !was_staged {
-                tx.expect_record_version(self.pool, chunk_col, chunk_id, token)?;
-            }
         }
 
         Ok((max_short_seen, mutated))
@@ -500,11 +494,13 @@ impl RoomFlagIndex {
             return Ok(());
         }
 
-        let (meta_nodes, meta_versions, meta_staged) =
-            tx.get_with_record_versions_and_staged(self.pool, &self.collection, &[FLAG_META_ID])?;
-        let meta_token = meta_versions.first().copied().unwrap_or(0);
-        let meta_was_staged = meta_staged.first().copied().unwrap_or(false);
-        let meta_raw = meta_nodes.into_iter().next().flatten();
+        // The commit depends on the metadata even when no flag changes, so a
+        // rebuild that publishes after this read aborts the transaction.
+        let meta_raw = tx
+            .get_for_update(self.pool, &self.collection, &[FLAG_META_ID])?
+            .into_iter()
+            .next()
+            .flatten();
         let current_meta = match meta_raw.as_ref() {
             Some(data) => decode_meta(&data.bytes)?,
             None => FlagMeta {
@@ -516,20 +512,9 @@ impl RoomFlagIndex {
         let chunk_col = self.chunk_collection(current_meta.generation);
         let (max_short_seen, mutated) = self.stage_into_collection_inner(tx, chunk_col, changes)?;
         if !mutated {
-            // No records are written, but keep the metadata CAS check so a
-            // rebuild that published after our read aborts this transaction.
-            if !meta_was_staged {
-                tx.expect_record_version(self.pool, self.collection, FLAG_META_ID, meta_token)?;
-            }
             return Ok(());
         }
 
-        // A live record with token 0 (journal-less frame, or an absent record)
-        // still needs a fence; only a value staged in this transaction is
-        // uncommitted and has no published version to compare against.
-        if !meta_was_staged {
-            tx.expect_record_version(self.pool, self.collection, FLAG_META_ID, meta_token)?;
-        }
         // Every writer updates this CAS record, including changes that do not
         // increase max_short_id. Rebuild publication checks the same record,
         // so a flag update to an existing event cannot race the generation swap.
@@ -801,15 +786,11 @@ impl RoomFlagIndex {
                 },
             };
 
-            let (counter_nodes, counter_versions, counter_staged) = tx
-                .get_with_record_versions_and_staged(
-                    self.pool,
-                    &self.collection,
-                    &[FLAG_COUNTER_ID],
-                )?;
-            let counter_token = counter_versions.first().copied().unwrap_or(0);
-            let counter_was_staged = counter_staged.first().copied().unwrap_or(false);
-            let counter_raw = counter_nodes.into_iter().next().flatten();
+            let counter_raw = tx
+                .get_for_update(self.pool, &self.collection, &[FLAG_COUNTER_ID])?
+                .into_iter()
+                .next()
+                .flatten();
             let next_alloc = match counter_raw.as_ref() {
                 Some(data) => decode_counter(&data.bytes)?,
                 None => current_meta.generation.saturating_add(1).max(2),
@@ -826,14 +807,6 @@ impl RoomFlagIndex {
                 FLAG_COUNTER_ID,
                 &NodeData::new(Bytes::from(encode_counter(next_counter).to_vec())),
             )?;
-            if !counter_was_staged {
-                tx.expect_record_version(
-                    self.pool,
-                    self.collection,
-                    FLAG_COUNTER_ID,
-                    counter_token,
-                )?;
-            }
 
             match tx.commit() {
                 Ok(()) => return Ok((current_meta, new_gen, meta_token)),
@@ -1108,10 +1081,9 @@ impl RoomFlagIndex {
     ) -> Result<(), StorageError> {
         // Atomically publish new generation via CAS
         let publish_tx = db.begin_transaction();
-        let (meta_nodes, meta_versions, meta_staged) = publish_tx
-            .get_with_record_versions_and_staged(self.pool, &self.collection, &[FLAG_META_ID])?;
+        let (meta_nodes, meta_versions) =
+            publish_tx.get_with_record_versions(self.pool, &self.collection, &[FLAG_META_ID])?;
         let live_meta_token = meta_versions.first().copied().unwrap_or(0);
-        let live_meta_was_staged = meta_staged.first().copied().unwrap_or(false);
         let live_meta_raw = meta_nodes.into_iter().next().flatten();
         let live_meta = match live_meta_raw.as_ref() {
             Some(data) => decode_meta(&data.bytes)?,
@@ -1144,14 +1116,12 @@ impl RoomFlagIndex {
             FLAG_META_ID,
             &NodeData::new(Bytes::from(meta_encoded.to_vec())),
         )?;
-        if !live_meta_was_staged {
-            publish_tx.expect_record_version(
-                self.pool,
-                self.collection,
-                FLAG_META_ID,
-                inputs.meta_token,
-            )?;
-        }
+        publish_tx.expect_record_version(
+            self.pool,
+            self.collection,
+            FLAG_META_ID,
+            inputs.meta_token,
+        )?;
         publish_tx.commit()?;
 
         // Keep the old generation available to readers that fetched its meta

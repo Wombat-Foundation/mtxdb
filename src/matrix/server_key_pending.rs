@@ -152,13 +152,7 @@ fn read_versioned(
     collection: [u8; 16],
     node: [u8; 16],
 ) -> Result<Option<Bytes>, StorageError> {
-    let (records, versions) =
-        tx.get_with_record_versions(SERVER_INFO_POOL, &collection, &[node])?;
-    let version = versions
-        .first()
-        .copied()
-        .ok_or_else(|| corrupt("record version"))?;
-    tx.expect_record_version(SERVER_INFO_POOL, collection, node, version)?;
+    let records = tx.get_for_update(SERVER_INFO_POOL, &collection, &[node])?;
     Ok(records.into_iter().next().flatten().map(|data| data.bytes))
 }
 

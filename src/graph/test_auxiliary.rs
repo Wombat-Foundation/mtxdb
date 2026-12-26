@@ -199,8 +199,8 @@ fn staged_remove_many_uses_the_version_from_envelope_validation() {
 
     let id = physical_id(&auxiliary_key_digest(b"key"));
     let remover = db.begin_transaction();
-    let (records, versions) = remover
-        .get_with_record_versions(ShardType::EventDag, &index.collection_id(), &[id])
+    let records = remover
+        .get_for_update(ShardType::EventDag, &index.collection_id(), &[id])
         .unwrap();
     decode_value(
         &auxiliary_key_digest(b"key"),
@@ -212,12 +212,7 @@ fn staged_remove_many_uses_the_version_from_envelope_validation() {
     // replacement's newer version as its commit precondition.
     index.put(b"key", b"v2").unwrap();
     remover
-        .remove_many_with_record_versions(
-            ShardType::EventDag,
-            index.collection_id(),
-            &[id],
-            &versions,
-        )
+        .remove_many(ShardType::EventDag, index.collection_id(), &[id])
         .unwrap();
 
     assert!(matches!(
