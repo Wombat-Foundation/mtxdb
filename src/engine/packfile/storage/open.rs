@@ -771,7 +771,7 @@ impl PackfileStorage {
         // A checkpoint from the previous session's last sync lets us skip the
         // rescan and index rebuild entirely. It is only trusted when every
         // pack on disk still matches the fingerprint it was written against.
-        let deleted_collections = Self::load_deleted_collections(&base_dir);
+        let deleted_collections = Self::load_deleted_collections(&base_dir)?;
         let collection_generation_fences = Self::load_collection_generation_fences(&base_dir)?;
         // Every writable open that can delete a delta log (the pack-set and
         // fingerprint gates, and the rescan below) must first make the log's

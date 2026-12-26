@@ -3727,51 +3727,50 @@ impl PackfileStorage {
             }
         }
         let bytes = fs::read(&path).map_err(StorageError::Io)?;
-        let set: HashSet<[u8; 16]> = bytes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|chunk| {
-                let mut id = [0u8; 16];
-                id.copy_from_slice(chunk);
-                id
-            })
-            .collect();
+        let set = Self::parse_deleted_collections(&path, &bytes)?;
         *self.deleted_collections_cache.lock() = Some((key.0, key.1, set.clone()));
         Ok(set)
     }
 
-    fn load_deleted_collections(base_dir: &std::path::Path) -> HashSet<[u8; 16]> {
+    /// The collections deleted from this pool. A missing file means none were.
+    ///
+    /// Any other problem fails the open. Carrying on with an empty set could
+    /// bring deleted collections back, and the next delete would overwrite the
+    /// file without the old entries.
+    fn load_deleted_collections(
+        base_dir: &std::path::Path,
+    ) -> Result<HashSet<[u8; 16]>, StorageError> {
         let path = Self::deleted_collections_path(base_dir);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    crate::diagnostics::error!(
-                        "could not read {}: {error}; deleted collections may reappear",
-                        path.display()
-                    );
-                }
-                return HashSet::new();
-            }
-        };
-        if !bytes.len().is_multiple_of(16) {
-            crate::diagnostics::error!(
-                "{} is damaged ({} bytes); some deleted collections may reappear",
+        match fs::read(&path) {
+            Ok(bytes) => Self::parse_deleted_collections(&path, &bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => Err(StorageError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot read {}: {error}. Fix access to the file or restore it. To start \
+                     without it, move it aside; deleted collections may reappear",
+                    path.display()
+                ),
+            ))),
+        }
+    }
+
+    /// Decode `deleted.collections`: 16-byte collection ids, back to back.
+    fn parse_deleted_collections(
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<HashSet<[u8; 16]>, StorageError> {
+        let (ids, partial) = bytes.as_chunks::<16>();
+        if !partial.is_empty() {
+            return Err(StorageError::Corrupt(format!(
+                "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it, or \
+                 trim the incomplete last entry. To start without it, move it aside; deleted \
+                 collections may reappear",
                 path.display(),
                 bytes.len()
-            );
+            )));
         }
-        bytes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|chunk| {
-                let mut id = [0u8; 16];
-                id.copy_from_slice(chunk);
-                id
-            })
-            .collect()
+        Ok(ids.iter().copied().collect())
     }
 
     fn persist_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {

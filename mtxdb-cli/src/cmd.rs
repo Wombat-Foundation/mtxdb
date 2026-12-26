@@ -15151,17 +15151,31 @@ fn matrix_create_collections_on_disk(dir: &Path) -> anyhow::Result<HashSet<[u8; 
         return Ok(established);
     }
     let deleted_path = dir.join("deleted.collections");
-    let deleted_bytes = fs::read(&deleted_path).unwrap_or_default();
-    let deleted: HashSet<[u8; 16]> = deleted_bytes
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let mut id = [0u8; 16];
-            id.copy_from_slice(chunk);
-            id
-        })
-        .collect();
+    // Only a missing file means nothing was deleted.
+    let deleted_bytes = match fs::read(&deleted_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "cannot read {}. Fix access to the file or restore it. To start without \
+                     it, move it aside; deleted collections may reappear",
+                    deleted_path.display()
+                )
+            });
+        }
+    };
+    let (deleted_ids, partial) = deleted_bytes.as_chunks::<16>();
+    if !partial.is_empty() {
+        bail!(
+            "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it, or trim \
+             the incomplete last entry. To start without it, move it aside; deleted collections \
+             may reappear",
+            deleted_path.display(),
+            deleted_bytes.len()
+        );
+    }
+    let deleted: HashSet<[u8; 16]> = deleted_ids.iter().copied().collect();
     let pool = ShardPool::open_read_only(dir.into())
         .context("opening shard store for Matrix create validation")?;
     for (_, shard) in pool.all_shards() {

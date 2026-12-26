@@ -13285,6 +13285,38 @@ fn cli_snapshot_publication_uses_record_version_cas() {
     let _ = std::fs::remove_dir_all(scratch);
 }
 
+#[test]
+fn matrix_create_validation_rejects_an_unusable_deleted_collections_file() {
+    let dir = unique_temp_dir();
+    {
+        let store = PackfileStorage::open(dir.clone()).unwrap();
+        store
+            .put(
+                &[0xAB; 16],
+                &[0xCD; 16],
+                &NodeData::new(Bytes::from_static(b"record")),
+            )
+            .unwrap();
+        store.sync_all().unwrap();
+    }
+    let path = dir.join("deleted.collections");
+
+    std::fs::write(&path, [0x11; 20]).unwrap();
+    let error = super::matrix_create_collections_on_disk(&dir).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("is damaged"), "{message}");
+    assert!(message.contains("move it aside"), "{message}");
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let error = super::matrix_create_collections_on_disk(&dir).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("cannot read"), "{message}");
+    assert!(message.contains("move it aside"), "{message}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[path = "migrations/test_blake3_format.rs"]
 mod blake3_format;
 #[path = "migrations/test_legacy_auth.rs"]

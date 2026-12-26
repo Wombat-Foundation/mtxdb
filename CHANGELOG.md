@@ -14,12 +14,15 @@
 - `logging::init()` now writes to stderr, as documented, instead of stdout.
 - Failures and repairs that were previously silent now log a message. Errors
   report the WAL being disabled until a reopen, a failed background committer, a
-  committed transaction that cannot be applied, a disabled shard or run index,
-  and an unreadable or damaged `deleted.collections`. Warnings report an
-  incomplete WAL or pack tail being cut off, a full scan at open, an index or
-  run index being rebuilt from the packs, and a pack that cannot be sealed
-  (including at startup) or retired. At info level, the library reports how many
-  changes were recovered from the WAL at open.
+  committed transaction that cannot be applied, and a disabled shard or run
+  index. Warnings report an incomplete WAL or pack tail being cut off, a full
+  scan at open, an index or run index being rebuilt from the packs, and a pack
+  that cannot be sealed (including at startup) or retired. At info level, the
+  library reports how many changes were recovered from the WAL at open.
+- Opening a pool now fails with an actionable error when
+  `deleted.collections` is unreadable or has an invalid length, instead of
+  treating it as empty and risking resurrection of deleted collections. A
+  missing file remains valid.
 
 ### Added: content-addressed HAMTs
 

@@ -1977,6 +1977,55 @@ fn test_delete_collection_does_not_resurrect_on_reopen() {
     assert!(store.generation(&OTHER_COLLECTION).is_none());
 }
 
+/// Opening with an unusable `deleted.collections` as if it were empty could
+/// bring deleted collections back, so it must fail, leave the file alone, and
+/// say how to recover.
+#[test]
+fn an_unusable_deleted_collections_file_stops_the_open() {
+    let dir = test_dir("deleted_collections_unusable");
+    let id = [0x01u8; 16];
+    {
+        let store = PackfileStorage::open(dir.clone()).unwrap();
+        let data = NodeData::new(bytes::Bytes::from_static(b"collection data"));
+        store.put(&OTHER_COLLECTION, &id, &data).unwrap();
+        store.delete_collection(&OTHER_COLLECTION).unwrap();
+        store.sync_all().unwrap();
+    }
+    let path = PackfileStorage::deleted_collections_path(&dir);
+    let good = std::fs::read(&path).unwrap();
+    let open_error = || {
+        let error = PackfileStorage::open(dir.clone())
+            .err()
+            .expect("the open must be refused")
+            .to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("move it aside"), "{error}");
+        assert!(error.contains("may reappear"), "{error}");
+        error
+    };
+
+    let mut damaged = good.clone();
+    damaged.extend_from_slice(&[7; 4]);
+    std::fs::write(&path, &damaged).unwrap();
+    assert!(open_error().contains("is damaged"));
+    assert_eq!(std::fs::read(&path).unwrap(), damaged, "file was changed");
+
+    // A directory in its place fails to read with something other than
+    // `NotFound`.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(open_error().contains("cannot read"));
+    std::fs::remove_dir(&path).unwrap();
+
+    // Both ways out work: moving the file aside, and restoring it.
+    drop(PackfileStorage::open(dir.clone()).unwrap());
+    std::fs::write(&path, &good).unwrap();
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    assert!(store.get(&OTHER_COLLECTION, &id).unwrap().is_none());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_delete_collection_clears_live_roots() {
     let dir = test_dir("delete_live_roots");
@@ -4345,35 +4394,6 @@ fn changes_recovered_from_the_wal_are_logged_once() {
         tracing::Level::INFO,
         "recovered 2 changes from the WAL",
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Losing this file can bring deleted collections back, so only a missing one
-/// (nothing was ever deleted) is silent.
-#[cfg(feature = "logging")]
-#[test]
-fn an_unreadable_deleted_collections_file_is_logged() {
-    use crate::test_diagnostics::{assert_logged_once, capture_events};
-
-    let dir = test_dir("deleted_collections_logged");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = PackfileStorage::deleted_collections_path(&dir);
-    let load = || PackfileStorage::load_deleted_collections(&dir);
-
-    let (loaded, events) = capture_events(load);
-    assert!(loaded.is_empty() && events.is_empty(), "{events:?}");
-
-    std::fs::write(&path, [7u8; 20]).unwrap();
-    let (loaded, events) = capture_events(load);
-    assert_eq!(loaded.len(), 1, "the complete entry is still used");
-    assert_logged_once(&events, tracing::Level::ERROR, "is damaged");
-
-    // A directory in its place fails to read with something other than
-    // `NotFound`.
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    let (_, events) = capture_events(load);
-    assert_logged_once(&events, tracing::Level::ERROR, "could not read");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
