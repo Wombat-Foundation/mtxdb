@@ -684,6 +684,10 @@ pub(crate) type FsyncHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// being made durable and is covered by the next one. An `Err` fails the sync
 /// without poisoning the journal: it says the hook's own work failed, not that
 /// the kernel dropped WAL pages.
+///
+/// A collection delete syncs the WAL while it holds the pool's snapshot gate and
+/// the collection's write lock, or the commit lock for a transaction. The hook
+/// must not write to a pool or commit a transaction, or it would deadlock.
 pub type PreSyncHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 /// What a sync captured under the journal lock so it can flush without it.
