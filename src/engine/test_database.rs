@@ -2252,6 +2252,44 @@ fn versioned_read_retries_when_publication_is_not_materialized() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Applying a large write can take much longer than a few short retries.
+#[test]
+fn versioned_reads_wait_for_a_slow_write_to_be_applied() {
+    let root = test_root("versioned_read_slow_write");
+    let db = Database::open(root.clone()).unwrap();
+    let pool = ShardType::State;
+    let collection = [0x77; 16];
+    let key = node(1);
+    let (published, wait_for_publish) = std::sync::mpsc::channel();
+    *db.materialize_pause_hook.lock() = Some(Arc::new(move || {
+        published.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }));
+
+    for (value, by_record) in [(&b"first"[..], true), (&b"second"[..], false)] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let write = db.begin_transaction();
+                write.put(pool, collection, key, &data(value)).unwrap();
+                write.commit().unwrap();
+            });
+            wait_for_publish.recv().unwrap();
+            let read = db.begin_transaction();
+            let records = if by_record {
+                read.get_with_record_versions(pool, &collection, &[key])
+                    .map(|(records, _)| records)
+            } else {
+                read.get_with_collection_version(pool, &collection, &[key])
+                    .map(|(records, _)| records)
+            };
+            assert_eq!(records.unwrap()[0].as_ref().unwrap().bytes, value);
+        });
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn versioned_read_after_a_journaled_removal_is_not_left_pending() {
     let root = test_root("versioned_read_after_removal");

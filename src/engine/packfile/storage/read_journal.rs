@@ -1562,7 +1562,7 @@ impl PackfileStorage {
             // is published and its materialization is what lifts the boundary.
             let version = journal.collection_version(pool, collection_id);
             let mut boundary = 0u64;
-            for attempt in 0..ATTEMPTS {
+            for _ in 0..ATTEMPTS {
                 let (data, read_boundary) =
                     self.get_read_committed_bounded(collection_id, ids, true)?;
                 boundary = read_boundary;
@@ -1574,19 +1574,14 @@ impl PackfileStorage {
                     return Ok((data, version));
                 }
                 // The boundary lags by an in-flight group whose materialization
-                // runs on another thread. Yield first, then block on the
-                // materialization signal so the read wakes as soon as that
-                // thread finishes instead of polling; the timeout bounds a
-                // missed wake.
+                // runs on another thread, so wait for that to finish.
                 // A published group that failed to apply never materializes, so
                 // waiting for it would block until the caller times out.
                 if let Some(error) = apply_failed_error(&journal) {
                     return Err(error);
                 }
-                if attempt < 2 {
-                    std::thread::yield_now();
-                } else {
-                    journal.wait_for_materialized(std::time::Duration::from_micros(50));
+                if !journal.wait_for_materialized() {
+                    break;
                 }
             }
             Err(StorageError::WouldBlock(stalled_boundary_message(
@@ -1644,7 +1639,7 @@ impl PackfileStorage {
             };
             let version = journal.collection_version(pool, collection_id);
             let mut boundary = 0u64;
-            for attempt in 0..ATTEMPTS {
+            for _ in 0..ATTEMPTS {
                 let (data, read_boundary) =
                     self.get_read_committed_bounded(collection_id, ids, true)?;
                 boundary = read_boundary;
@@ -1665,10 +1660,8 @@ impl PackfileStorage {
                 if let Some(error) = apply_failed_error(&journal) {
                     return Err(error);
                 }
-                if attempt < 2 {
-                    std::thread::yield_now();
-                } else {
-                    journal.wait_for_materialized(std::time::Duration::from_micros(50));
+                if !journal.wait_for_materialized() {
+                    break;
                 }
             }
             Err(StorageError::WouldBlock(stalled_boundary_message(

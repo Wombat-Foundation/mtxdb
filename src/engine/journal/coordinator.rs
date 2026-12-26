@@ -476,17 +476,33 @@ impl JournalCoordinator {
 
     /// Wake versioned reads waiting for a pending group to lift the read
     /// boundary. Called when a pool's materialized watermark or the pending
-    /// set changes.
+    /// set changes, or a group fails to apply.
     pub(crate) fn notify_materialized(&self) {
+        // Taking the lock means that a reader is either already waiting or has
+        // yet to check, so it cannot miss this.
+        let _guard = self.materialized_lock.lock();
         self.materialized_cv.notify_all();
     }
 
-    /// Block until a materialization may have advanced the read boundary, or
-    /// `timeout` elapses. A spurious wake is fine: callers re-check the
-    /// boundary and wait again.
-    pub(crate) fn wait_for_materialized(&self, timeout: std::time::Duration) {
+    /// Block until the earliest pending group is in the packs or has failed to
+    /// apply. Returns `false` if it is still pending after five seconds, which
+    /// only stops a stuck write from hanging its readers.
+    pub(crate) fn wait_for_materialized(&self) -> bool {
         let mut guard = self.materialized_lock.lock();
-        self.materialized_cv.wait_for(&mut guard, timeout);
+        let floor = self.unmaterialized_floor();
+        if floor == u64::MAX {
+            // Nothing is pending, so the boundary is about to catch up.
+            let pause = std::time::Duration::from_micros(50);
+            self.materialized_cv.wait_for(&mut guard, pause);
+            return true;
+        }
+        let pending =
+            |(): &mut ()| self.unmaterialized_floor() == floor && self.apply_failure().is_none();
+        let timeout = std::time::Duration::from_secs(5);
+        !self
+            .materialized_cv
+            .wait_while_for(&mut guard, pending, timeout)
+            .timed_out()
     }
 
     /// Highest LSN a reader may treat as applied by every pool's index: one
