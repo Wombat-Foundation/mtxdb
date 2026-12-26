@@ -2227,31 +2227,6 @@ fn versioned_transaction_read_rejects_stale_commit_and_retries() {
 }
 
 #[test]
-fn versioned_transaction_byte_read_preserves_payload_without_reencoding() {
-    let root = test_root("versioned_transaction_bytes");
-    let db = Database::open(root.clone()).unwrap();
-    let pool = ShardType::ServerInfo;
-    let collection = [0x74; 16];
-    let key = node(1);
-
-    let writer = db.begin_transaction();
-    writer
-        .put(pool, collection, key, &data(b"zero-copy-payload"))
-        .unwrap();
-    writer.commit().unwrap();
-
-    let reader = db.begin_transaction();
-    let (records, _version) = reader
-        .get_with_collection_version_bytes(pool, &collection, &[key])
-        .unwrap();
-    assert_eq!(records[0].as_deref(), Some(&b"zero-copy-payload"[..]));
-
-    drop(reader);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
 fn versioned_read_retries_when_publication_is_not_materialized() {
     let root = test_root("versioned_read_unmaterialized");
     let db = Database::open(root.clone()).unwrap();

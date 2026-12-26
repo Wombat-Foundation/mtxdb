@@ -272,6 +272,24 @@ pub struct DatabaseTransaction<'a> {
     lifecycle: parking_lot::Mutex<()>,
 }
 
+/// Records resolved from a transaction's stage, with the slots left for the
+/// live store.
+#[derive(Default)]
+struct StagedView {
+    records: Vec<Option<crate::storage::NodeData>>,
+    live_slots: Vec<usize>,
+    live_ids: Vec<NodeId>,
+}
+
+impl StagedView {
+    /// Put the live store's answers for `live_ids` in their slots.
+    fn fill(&mut self, live: Vec<Option<crate::storage::NodeData>>) {
+        for (&slot, value) in self.live_slots.iter().zip(live) {
+            self.records[slot] = value;
+        }
+    }
+}
+
 impl DatabaseTransaction<'_> {
     /// Return the address identity of a pool used by this transaction.
     ///
@@ -617,6 +635,32 @@ impl DatabaseTransaction<'_> {
             .stage_record_expectation(pool, collection_id, node_id, expected)
     }
 
+    /// What this transaction's staged writes say about `node_ids`, and which
+    /// of them only the live store can answer.
+    fn staged_view(
+        &self,
+        pool: ShardType,
+        collection_id: &[u8; 16],
+        node_ids: &[NodeId],
+    ) -> StagedView {
+        let staged = self.stage.lookup_many(pool, collection_id, node_ids);
+        let mut view = StagedView::default();
+        for (slot, (node_id, lookup)) in node_ids.iter().zip(staged).enumerate() {
+            view.records.push(match lookup {
+                StagedLookup::Put(payload) => {
+                    Some(crate::storage::NodeData::new(bytes::Bytes::from(payload)))
+                }
+                StagedLookup::Deleted => None,
+                StagedLookup::Absent => {
+                    view.live_slots.push(slot);
+                    view.live_ids.push(*node_id);
+                    None
+                }
+            });
+        }
+        view
+    }
+
     /// Read records through this transaction: its own staged writes first,
     /// then the live pool. Results are in the order of `node_ids`.
     ///
@@ -632,43 +676,20 @@ impl DatabaseTransaction<'_> {
         collection_id: &[u8; 16],
         node_ids: &[NodeId],
     ) -> Result<Vec<Option<crate::storage::NodeData>>, StorageError> {
-        // Resolve against the stage under the lifecycle lock, which is what
-        // keeps that answer consistent with a concurrent commit or abort. The
-        // live read below is only for records the stage says nothing about, so
-        // it needs no lock and must not hold up a commit behind a large read.
-        // Keep this transaction's stage fixed until the live records and
-        // version token have been sampled; otherwise a concurrent commit on
-        // this handle could make staged values pair with a post-commit token.
-        let staged = {
+        // The live read is only for records the stage says nothing about, so it
+        // needs no lock and must not hold up a commit behind a large read.
+        let mut view = {
             let _lifecycle = self.lifecycle.lock();
-            self.stage.lookup_many(pool, collection_id, node_ids)
+            self.staged_view(pool, collection_id, node_ids)
         };
-        let mut results = Vec::with_capacity(node_ids.len());
-        let mut live_slots = Vec::new();
-        let mut live_ids = Vec::new();
-        for (slot, (node_id, lookup)) in node_ids.iter().zip(staged).enumerate() {
-            match lookup {
-                StagedLookup::Put(payload) => results.push(Some(crate::storage::NodeData::new(
-                    bytes::Bytes::from(payload),
-                ))),
-                StagedLookup::Deleted => results.push(None),
-                StagedLookup::Absent => {
-                    results.push(None);
-                    live_slots.push(slot);
-                    live_ids.push(*node_id);
-                }
-            }
-        }
-        if !live_ids.is_empty() {
+        if !view.live_ids.is_empty() {
             let live = self
                 .database
                 .pool(pool)
-                .get_many(collection_id, &live_ids)?;
-            for (slot, value) in live_slots.into_iter().zip(live) {
-                results[slot] = value;
-            }
+                .get_many(collection_id, &view.live_ids)?;
+            view.fill(live);
         }
-        Ok(results)
+        Ok(view.records)
     }
 
     /// Read records through the transaction's own staged writes first, then the
@@ -691,33 +712,13 @@ impl DatabaseTransaction<'_> {
         // completes; otherwise this transaction could commit between stage
         // lookup and the live token sample.
         let _lifecycle = self.lifecycle.lock();
-        let staged = self.stage.lookup_many(pool, collection_id, node_ids);
-        let mut results = Vec::with_capacity(node_ids.len());
-        let mut live_slots = Vec::new();
-        let mut live_ids = Vec::new();
-        for (slot, (node_id, lookup)) in node_ids.iter().zip(staged).enumerate() {
-            match lookup {
-                StagedLookup::Put(payload) => {
-                    results.push(Some(crate::storage::NodeData::new(bytes::Bytes::from(
-                        payload,
-                    ))));
-                }
-                StagedLookup::Deleted => results.push(None),
-                StagedLookup::Absent => {
-                    results.push(None);
-                    live_slots.push(slot);
-                    live_ids.push(*node_id);
-                }
-            }
-        }
+        let mut view = self.staged_view(pool, collection_id, node_ids);
         let (live, version) = self
             .database
             .pool(pool)
-            .get_with_collection_version(collection_id, &live_ids)?;
-        for (slot, value) in live_slots.into_iter().zip(live) {
-            results[slot] = value;
-        }
-        Ok((results, version))
+            .get_with_collection_version(collection_id, &view.live_ids)?;
+        view.fill(live);
+        Ok((view.records, version))
     }
 
     /// Read records through the transaction's own staged writes first, then
@@ -758,69 +759,21 @@ impl DatabaseTransaction<'_> {
         node_ids: &[NodeId],
     ) -> Result<VersionedStagedRecords, StorageError> {
         let _lifecycle = self.lifecycle.lock();
-        let staged = self.stage.lookup_many(pool, collection_id, node_ids);
-        let mut results = Vec::with_capacity(node_ids.len());
+        let mut view = self.staged_view(pool, collection_id, node_ids);
         let mut versions = vec![0u64; node_ids.len()];
-        let mut is_staged = Vec::with_capacity(node_ids.len());
-        let mut live_slots = Vec::new();
-        let mut live_ids = Vec::new();
-        for (slot, (node_id, lookup)) in node_ids.iter().zip(staged).enumerate() {
-            match lookup {
-                StagedLookup::Put(payload) => {
-                    is_staged.push(true);
-                    results.push(Some(crate::storage::NodeData::new(bytes::Bytes::from(
-                        payload,
-                    ))));
-                }
-                StagedLookup::Deleted => {
-                    is_staged.push(true);
-                    results.push(None);
-                }
-                StagedLookup::Absent => {
-                    is_staged.push(false);
-                    results.push(None);
-                    live_slots.push(slot);
-                    live_ids.push(*node_id);
-                }
-            }
-        }
-        if !live_ids.is_empty() {
+        let mut is_staged = vec![true; node_ids.len()];
+        if !view.live_ids.is_empty() {
             let (live, live_versions) = self
                 .database
                 .pool(pool)
-                .get_with_record_versions(collection_id, &live_ids)?;
-            for ((slot, value), version) in live_slots.into_iter().zip(live).zip(live_versions) {
-                results[slot] = value;
+                .get_with_record_versions(collection_id, &view.live_ids)?;
+            for (&slot, version) in view.live_slots.iter().zip(live_versions) {
                 versions[slot] = version;
+                is_staged[slot] = false;
             }
+            view.fill(live);
         }
-        Ok((results, versions, is_staged))
-    }
-
-    /// Read node payloads and the collection version without copying the
-    /// payload bytes. The returned [`bytes::Bytes`] handles share the storage
-    /// buffers owned by the underlying read; only the small result containers
-    /// are newly allocated.
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage errors from the versioned read.
-    pub fn get_with_collection_version_bytes(
-        &self,
-        pool: ShardType,
-        collection_id: &[u8; 16],
-        node_ids: &[NodeId],
-    ) -> Result<(Vec<Option<bytes::Bytes>>, u64), StorageError> {
-        self.get_with_collection_version(pool, collection_id, node_ids)
-            .map(|(records, version)| {
-                (
-                    records
-                        .into_iter()
-                        .map(|record| record.map(|data| data.bytes))
-                        .collect(),
-                    version,
-                )
-            })
+        Ok((view.records, versions, is_staged))
     }
 
     /// Commit the transaction.

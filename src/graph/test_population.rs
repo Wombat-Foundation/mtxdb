@@ -365,8 +365,8 @@ fn purge_after_compaction_drops_every_run_and_queued_generation() {
     // The old run collections are empty, not just unreferenced.
     let txn = db.begin_transaction();
     for (collection, _) in &before {
-        let (records, _) = txn
-            .get_with_record_versions(
+        let records = txn
+            .get(
                 ShardType::ServerInfo,
                 collection,
                 &[run_chunk_id_for_test(0)],
@@ -376,8 +376,8 @@ fn purge_after_compaction_drops_every_run_and_queued_generation() {
         assert!(records[0].is_none());
     }
     for epoch in 0..3 {
-        let (records, _) = txn
-            .get_with_record_versions(
+        let records = txn
+            .get(
                 ShardType::ServerInfo,
                 &index().owner_log_collection(epoch),
                 &[crate::short_id::owner_log_record_id_for_test(1)],

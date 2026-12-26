@@ -340,8 +340,7 @@ impl GraphReader for Database {
         ids: &[NodeId],
     ) -> Result<Vec<Option<NodeData>>, StorageError> {
         let txn = self.begin_transaction();
-        txn.get_with_record_versions(pool, collection, ids)
-            .map(|(records, _)| records)
+        txn.get(pool, collection, ids)
     }
 }
 
@@ -524,8 +523,7 @@ impl ShortIdIndex {
             ));
         }
         let ids: Vec<NodeId> = (from..to).map(owner_log_record_id).collect();
-        let (records, _) =
-            txn.get_with_record_versions(self.log_pool, &self.owner_log_collection(epoch), &ids)?;
+        let records = txn.get(self.log_pool, &self.owner_log_collection(epoch), &ids)?;
         (from..to)
             .zip(records)
             .map(|(seq, record)| {
@@ -541,8 +539,7 @@ impl ShortIdIndex {
     /// As [`Self::lookup`].
     pub fn is_owner(&self, db: &Database, key: &[u8]) -> Result<Option<bool>, StorageError> {
         let txn = db.begin_transaction();
-        let (records, _) =
-            txn.get_with_record_versions(self.pool, &self.collection_id, &[forward_id(key)])?;
+        let records = txn.get(self.pool, &self.collection_id, &[forward_id(key)])?;
         match records.into_iter().next().flatten() {
             None => Ok(None),
             Some(record) => {
@@ -789,8 +786,7 @@ impl ShortIdIndex {
         let next = counters.next_id;
         let mut owner_bits = 0_u32;
         let get = |id: NodeId| -> Result<Option<NodeData>, StorageError> {
-            let (records, _) =
-                txn.get_with_record_versions(self.pool, &self.collection_id, &[id])?;
+            let records = txn.get(self.pool, &self.collection_id, &[id])?;
             Ok(records.into_iter().next().flatten())
         };
         for short_id in 1..next {
@@ -842,8 +838,7 @@ impl ShortIdIndex {
         report: &mut ShortIdVerifyReport,
     ) -> Result<(), StorageError> {
         let get = |id: NodeId| -> Result<Option<NodeData>, StorageError> {
-            let (records, _) =
-                txn.get_with_record_versions(self.pool, &self.collection_id, &[id])?;
+            let records = txn.get(self.pool, &self.collection_id, &[id])?;
             Ok(records.into_iter().next().flatten())
         };
         match self.owner_log_in(

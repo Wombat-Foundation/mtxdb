@@ -1522,6 +1522,66 @@ impl PackfileStorage {
         }
     }
 
+    /// Read records once the read boundary covers the collection's version,
+    /// and resolve the caller's token from them. `token` returns `None` when
+    /// the data does not cover it yet, which retries the read. Without a shared
+    /// journal there are no versions, and the token is `unversioned`.
+    ///
+    /// The version is sampled once. `boundary` is a true lower bound on the
+    /// data's coverage, so `boundary >= version` proves the data reflects every
+    /// write at or below `version`; a caller's conditional commit still rejects
+    /// a collection that has moved on. Sampling again inside the loop would
+    /// chase a target that continuous publication always moves.
+    ///
+    /// The collection's `put_mutex` must not be held here: materialization
+    /// takes it, and materialization is what lifts the boundary.
+    fn read_certified<T>(
+        &self,
+        collection_id: &[u8; 16],
+        ids: &[NodeId],
+        unversioned: T,
+        token: impl Fn(
+            &crate::journal::JournalCoordinator,
+            crate::layout::ShardType,
+            &[Option<NodeData>],
+            u64,
+            u64,
+        ) -> Result<Option<T>, StorageError>,
+    ) -> Result<(Vec<Option<NodeData>>, T), StorageError> {
+        const ATTEMPTS: usize = 64;
+        let pool = crate::journal::pool_from_tag(self.journal_pool.load(Ordering::Acquire));
+        let Some((pool, journal)) = pool.zip(self.journal()) else {
+            return Ok((self.get_read_committed(collection_id, ids)?, unversioned));
+        };
+        let version = journal.collection_version(pool, collection_id);
+        let mut boundary = 0u64;
+        for _ in 0..ATTEMPTS {
+            let (data, read_boundary) =
+                self.get_read_committed_bounded(collection_id, ids, true)?;
+            boundary = read_boundary;
+            if boundary >= version {
+                debug_assert!(
+                    boundary <= self.durable_read_boundary(),
+                    "certified read boundary {boundary} exceeds the materialized coverage"
+                );
+                if let Some(token) = token(&journal, pool, &data, version, boundary)? {
+                    return Ok((data, token));
+                }
+            }
+            // A published group that failed to apply never materializes, so
+            // waiting for it would block until the caller times out.
+            if let Some(error) = apply_failed_error(&journal) {
+                return Err(error);
+            }
+            if !journal.wait_for_materialized() {
+                break;
+            }
+        }
+        Err(StorageError::WouldBlock(stalled_boundary_message(
+            &journal, version, boundary,
+        )))
+    }
+
     /// Read records with the logical collection version sampled at the same
     /// visibility boundary. Publication advances the version before packfile
     /// materialization, so a token newer than the overlay boundary forces a
@@ -1539,59 +1599,9 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         ids: &[NodeId],
     ) -> Result<(Vec<Option<NodeData>>, u64), StorageError> {
-        {
-            const ATTEMPTS: usize = 64;
-            let Some(pool) =
-                crate::journal::pool_from_tag(self.journal_pool.load(Ordering::Acquire))
-            else {
-                return Ok((self.get_read_committed(collection_id, ids)?, 0));
-            };
-            let Some(journal) = self.journal() else {
-                return Ok((self.get_read_committed(collection_id, ids)?, 0));
-            };
-            // Do not hold the collection's put_mutex across this wait: a
-            // transaction's materialization applies its mutation through that
-            // same mutex, so holding it would block the very materialization
-            // that lifts the boundary. A direct put racing the read is still
-            // caught by the version gate, which rejects a collection that has
-            // moved on.
-            // Sample the version once and wait for the read boundary to cover
-            // it. `boundary` is a true lower bound on the data's coverage, so
-            // `boundary >= version` proves the data reflects every write at or
-            // below `version` and the token names exactly that state; the
-            // caller's conditional commit still rejects a collection that has
-            // moved on. Re-sampling the version inside the loop would chase a
-            // goalpost that continuous publication always moves; holding it
-            // fixed converges, because the group that advanced the collection
-            // is published and its materialization is what lifts the boundary.
-            let version = journal.collection_version(pool, collection_id);
-            let mut boundary = 0u64;
-            for _ in 0..ATTEMPTS {
-                let (data, read_boundary) =
-                    self.get_read_committed_bounded(collection_id, ids, true)?;
-                boundary = read_boundary;
-                if boundary >= version {
-                    debug_assert!(
-                        boundary <= self.durable_read_boundary(),
-                        "certified read boundary {boundary} exceeds the materialized coverage"
-                    );
-                    return Ok((data, version));
-                }
-                // The boundary lags by an in-flight group whose materialization
-                // runs on another thread, so wait for that to finish.
-                // A published group that failed to apply never materializes, so
-                // waiting for it would block until the caller times out.
-                if let Some(error) = apply_failed_error(&journal) {
-                    return Err(error);
-                }
-                if !journal.wait_for_materialized() {
-                    break;
-                }
-            }
-            Err(StorageError::WouldBlock(stalled_boundary_message(
-                &journal, version, boundary,
-            )))
-        }
+        self.read_certified(collection_id, ids, 0, |_, _, _, version, _| {
+            Ok(Some(version))
+        })
     }
 
     /// Read records with the token a conditional write should expect, sampled
@@ -1622,56 +1632,14 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         ids: &[NodeId],
     ) -> Result<(Vec<Option<NodeData>>, Vec<u64>), StorageError> {
-        if let Some(binding) = self.run_binding(collection_id) {
-            binding.check_healthy()?;
-        }
-        {
-            const ATTEMPTS: usize = 64;
-            let Some(pool) =
-                crate::journal::pool_from_tag(self.journal_pool.load(Ordering::Acquire))
-            else {
-                return Ok((
-                    self.get_read_committed(collection_id, ids)?,
-                    vec![0; ids.len()],
-                ));
-            };
-            let Some(journal) = self.journal() else {
-                return Ok((
-                    self.get_read_committed(collection_id, ids)?,
-                    vec![0; ids.len()],
-                ));
-            };
-            let version = journal.collection_version(pool, collection_id);
-            let mut boundary = 0u64;
-            for _ in 0..ATTEMPTS {
-                let (data, read_boundary) =
-                    self.get_read_committed_bounded(collection_id, ids, true)?;
-                boundary = read_boundary;
-                if boundary >= version {
-                    if let Some(versions) = self.record_versions_for_read(
-                        &journal,
-                        pool,
-                        collection_id,
-                        ids,
-                        &data,
-                        boundary,
-                    )? {
-                        return Ok((data, versions));
-                    }
-                }
-                // A published group that failed to apply never materializes, so
-                // waiting for it would block until the caller times out.
-                if let Some(error) = apply_failed_error(&journal) {
-                    return Err(error);
-                }
-                if !journal.wait_for_materialized() {
-                    break;
-                }
-            }
-            Err(StorageError::WouldBlock(stalled_boundary_message(
-                &journal, version, boundary,
-            )))
-        }
+        self.read_certified(
+            collection_id,
+            ids,
+            vec![0; ids.len()],
+            |journal, pool, data, _, boundary| {
+                self.record_versions_for_read(journal, pool, collection_id, ids, data, boundary)
+            },
+        )
     }
 
     /// Resolve each requested record's version against the coordinator map,

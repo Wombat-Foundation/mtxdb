@@ -816,7 +816,7 @@ impl ClosureStore {
         txn: &DatabaseTransaction<'_>,
         generation: u64,
     ) -> Result<ClosureCoverageSet, StorageError> {
-        let (records, _) = txn.get_with_record_versions(
+        let records = txn.get(
             self.pool,
             &self.generation_collection(generation),
             &[coverage_id()],
@@ -884,7 +884,7 @@ impl ClosureStore {
             }
             let txn = db.begin_transaction();
             let ids: Vec<NodeId> = wanted.iter().map(|(_, id)| record_id(*id)).collect();
-            let (records, _) = txn.get_with_record_versions(
+            let records = txn.get(
                 self.pool,
                 &self.generation_collection(head.generation),
                 &ids,
@@ -948,8 +948,7 @@ impl ClosureStore {
         let generation = snapshot.head.generation;
         let txn = db.begin_transaction();
         let ids: Vec<NodeId> = short_ids.iter().map(|id| record_id(*id)).collect();
-        let (records, _) =
-            txn.get_with_record_versions(self.pool, &self.generation_collection(generation), &ids)?;
+        let records = txn.get(self.pool, &self.generation_collection(generation), &ids)?;
         let mut blobs = Vec::with_capacity(records.len());
         for (short_id, record) in short_ids.iter().copied().zip(records) {
             match record {
@@ -1072,8 +1071,7 @@ impl ClosureStore {
             }
         }
         for short_id in 1..head.source_next {
-            let (records, _) =
-                txn.get_with_record_versions(self.pool, &collection, &[record_id(short_id)])?;
+            let records = txn.get(self.pool, &collection, &[record_id(short_id)])?;
             match (
                 snapshot.skipped.contains(short_id),
                 records.into_iter().next().flatten(),
@@ -1184,8 +1182,8 @@ impl ClosureStore {
     #[cfg(test)]
     pub(crate) fn raw_coverage_record(&self, db: &Database, generation: u64) -> Option<Vec<u8>> {
         let txn = db.begin_transaction();
-        let (records, _) = txn
-            .get_with_record_versions(
+        let records = txn
+            .get(
                 self.pool,
                 &self.generation_collection(generation),
                 &[coverage_id()],
@@ -1206,8 +1204,8 @@ impl ClosureStore {
         short_id: u32,
     ) -> Option<Vec<u8>> {
         let txn = db.begin_transaction();
-        let (records, _) = txn
-            .get_with_record_versions(
+        let records = txn
+            .get(
                 self.pool,
                 &self.generation_collection(generation),
                 &[record_id(short_id)],
@@ -1228,8 +1226,7 @@ impl ClosureStore {
     /// Returns an error if the counter cannot be read or a delete cannot be
     /// staged.
     pub fn stage_purge(&self, txn: &DatabaseTransaction<'_>) -> Result<(), StorageError> {
-        let (records, _) =
-            txn.get_with_record_versions(self.pool, &self.head_collection(), &[COUNTER_ID])?;
+        let records = txn.get(self.pool, &self.head_collection(), &[COUNTER_ID])?;
         if let Some(record) = records.into_iter().next().flatten() {
             for generation in 1..decode_counter(&record.bytes)?.next {
                 txn.delete_collection(self.pool, self.generation_collection(generation))?;
@@ -1460,11 +1457,7 @@ pub(crate) mod test {
         let mut ids: Vec<super::NodeId> =
             short_ids.iter().map(|id| super::record_id(*id)).collect();
         ids.push(super::coverage_id());
-        let (records, _) = txn.get_with_record_versions(
-            store.pool,
-            &store.generation_collection(generation),
-            &ids,
-        )?;
+        let records = txn.get(store.pool, &store.generation_collection(generation), &ids)?;
         Ok(records.into_iter().any(|record| record.is_some()))
     }
 
@@ -1475,7 +1468,7 @@ pub(crate) mod test {
         short_id: u32,
     ) -> Result<Option<Vec<u8>>, super::StorageError> {
         let txn = db.begin_transaction();
-        let (records, _) = txn.get_with_record_versions(
+        let records = txn.get(
             store.pool,
             &store.generation_collection(generation),
             &[super::record_id(short_id)],

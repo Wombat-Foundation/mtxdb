@@ -641,7 +641,7 @@ impl ShortIdIndex {
             let ids: Vec<NodeId> = (chunk..end)
                 .map(|i| derived_id(RUN_CHUNK_PREFIX, i, 0))
                 .collect();
-            let (records, _) = txn.get_with_record_versions(self.log_pool, &collection, &ids)?;
+            let records = txn.get(self.log_pool, &collection, &ids)?;
             for record in records {
                 let record = record.ok_or(StorageError::StaleGeneration {
                     generation: u64::from(run.version),
