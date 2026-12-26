@@ -1083,7 +1083,7 @@ impl Drop for RewritePhaseGuard {
     }
 }
 
-/// An fsync at least this slow is reported on stderr when it happens.
+/// An fsync at least this slow is reported when it happens.
 const SLOW_FSYNC_WARN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Cross-pool coverage bookkeeping for reclaiming a shared segment.

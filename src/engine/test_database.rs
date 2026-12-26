@@ -1564,46 +1564,75 @@ fn a_healthy_sequential_sync_is_not_reported_as_a_stall() {
 /// same.
 #[test]
 fn a_silent_contributor_is_reported_after_the_grace_period() {
-    let (db, root) = small_segment_database("stall_grace");
-    db.coordinator().set_blocker_remediation(|_| {});
-    db.coordinator().set_reclaim_trigger_len(16 << 10);
-    let pools = [ShardType::State, ShardType::EventDag];
-    let coordinator = db.coordinator();
-    let grace = coordinator.reclaim_trigger_len() / 8;
-    let mut next = 0u64;
-    let mut first_len = None;
-    let mut reported_at = None;
-    let mut rounds_after_report = 0;
-    for _ in 0..60 {
-        if commit_batch(&db, &pools, &mut next, 1).is_err() {
-            break;
-        }
-        db.pool(ShardType::EventDag).sync_all().unwrap();
-        if first_len.is_none() && coordinator.is_reclaim_stalled() {
-            first_len = Some(coordinator.segment_len());
-            assert_eq!(coordinator.reclaim_stalls(), 0, "reported with no grace");
-        }
-        if reported_at.is_none() && coordinator.reclaim_stalls() > 0 {
-            reported_at = Some(coordinator.segment_len());
-        }
-        if reported_at.is_some() {
-            // Keep going a little: a stall that repeats would show here.
-            rounds_after_report += 1;
-            if rounds_after_report >= 6 {
+    let run = || {
+        let (db, root) = small_segment_database("stall_grace");
+        db.coordinator().set_blocker_remediation(|_| {});
+        db.coordinator().set_reclaim_trigger_len(16 << 10);
+        let pools = [ShardType::State, ShardType::EventDag];
+        let coordinator = db.coordinator();
+        let grace = coordinator.reclaim_trigger_len() / 8;
+        let mut next = 0u64;
+        let mut first_len = None;
+        let mut reported_at = None;
+        let mut rounds_after_report = 0;
+        for _ in 0..60 {
+            if commit_batch(&db, &pools, &mut next, 1).is_err() {
                 break;
             }
+            db.pool(ShardType::EventDag).sync_all().unwrap();
+            if first_len.is_none() && coordinator.is_reclaim_stalled() {
+                first_len = Some(coordinator.segment_len());
+                assert_eq!(coordinator.reclaim_stalls(), 0, "reported with no grace");
+            }
+            if reported_at.is_none() && coordinator.reclaim_stalls() > 0 {
+                reported_at = Some(coordinator.segment_len());
+            }
+            if reported_at.is_some() {
+                // Keep going a little: a stall that repeats would show here.
+                rounds_after_report += 1;
+                if rounds_after_report >= 6 {
+                    break;
+                }
+            }
         }
+        let first_len = first_len.expect("the pending stall was never seen");
+        let reported_at = reported_at.expect("a silent pool was never reported");
+        assert!(
+            reported_at >= first_len + grace,
+            "reported at {reported_at}, only {} past the first failure",
+            reported_at - first_len
+        );
+        assert_eq!(coordinator.reclaim_stalls(), 1, "one stall, reported once");
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    };
+    #[cfg(feature = "logging")]
+    let events = {
+        let ((), events) = crate::test_diagnostics::capture_events(run);
+        events
+    };
+    #[cfg(not(feature = "logging"))]
+    run();
+    #[cfg(feature = "logging")]
+    {
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.level == tracing::Level::WARN
+                    && event.message.contains("shared WAL reclaim is stalled")
+            })
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one stall warning, got {events:?}"
+        );
+        assert!(
+            warnings[0].target.starts_with("mtxdb"),
+            "{}",
+            warnings[0].target
+        );
     }
-    let first_len = first_len.expect("the pending stall was never seen");
-    let reported_at = reported_at.expect("a silent pool was never reported");
-    assert!(
-        reported_at >= first_len + grace,
-        "reported at {reported_at}, only {} past the first failure",
-        reported_at - first_len
-    );
-    assert_eq!(coordinator.reclaim_stalls(), 1, "one stall, reported once");
-    drop(db);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Measurement, not policy: with a pool that never reports, count what the
@@ -2759,7 +2788,19 @@ fn failed_autocommit_apply_fails_fast_and_reopen_replays_it() {
             .unwrap();
         assert!(published.is_some());
         // The apply "fails": the guard is dropped without completing.
+        #[cfg(not(feature = "logging"))]
         drop(published);
+        #[cfg(feature = "logging")]
+        {
+            let ((), events) = crate::test_diagnostics::capture_events(|| drop(published));
+            assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+            assert_eq!(events[0].level, tracing::Level::ERROR);
+            assert!(events[0].target.starts_with("mtxdb"), "{events:?}");
+            assert!(
+                events[0].message.contains("failing the database"),
+                "{events:?}"
+            );
+        }
 
         let error = store
             .get_with_collection_version(&collection, &[node(9)])

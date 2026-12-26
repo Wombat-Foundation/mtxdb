@@ -103,8 +103,12 @@ default = ["zstd"]
 # not carry zstd. A build without it always
 # writes raw frames and refuses to read compressed ones.
 zstd = ["dep:zstd", "dep:zstd-sys"]
-# mtxdb's tracing events and opt-in stderr subscriber.
-logging = ["dep:tracing", "dep:tracing-subscriber"]
+# mtxdb's tracing events. Without this feature the same diagnostics are printed
+# straight to stderr.
+logging = ["dep:tracing"]
+# Also enables the bundled stderr subscriber (`logging::init`). Embedding hosts
+# should install their own subscriber and leave this feature off.
+logging-stderr = ["logging", "dep:tracing-subscriber"]
 
 # Exposes `JournalCoordinator::set_segment_cap` so downstream tests can reach the
 # journal's hard limit without writing hundreds of MiB. Not for production use.

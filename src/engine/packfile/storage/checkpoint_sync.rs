@@ -708,12 +708,12 @@ impl PackfileStorage {
         match worker.handle.join() {
             Ok(Ok(done)) => self.record_checkpoint(worker.breakdown, &done),
             Ok(Err(error)) => {
-                eprintln!("mtxdb: background checkpoint failed: {error}");
                 self.abandon_checkpoint();
+                crate::diagnostics::error!("background checkpoint failed: {error}");
             }
             Err(_) => {
-                eprintln!("mtxdb: background checkpoint panicked");
                 self.abandon_checkpoint();
+                crate::diagnostics::error!("background checkpoint panicked");
             }
         }
         true
@@ -750,7 +750,7 @@ impl PackfileStorage {
             match self.append_index_delta() {
                 Ok(()) => self.shard_collections_stale.store(true, Ordering::Relaxed),
                 Err(error) => {
-                    eprintln!("mtxdb: delta append during a checkpoint failed: {error}");
+                    crate::diagnostics::error!("delta append during a checkpoint failed: {error}");
                 }
             }
         }
@@ -808,7 +808,7 @@ impl PackfileStorage {
             return;
         }
         if let Err(error) = self.start_checkpoint_worker() {
-            eprintln!("mtxdb: failed to persist index checkpoint: {error}");
+            crate::diagnostics::error!("failed to persist index checkpoint: {error}");
         }
     }
 
@@ -1303,7 +1303,9 @@ impl PackfileStorage {
                     .and_then(|file| file.sync_data())
                 {
                     Ok(()) => state.log_synced_bytes = state.log_bytes,
-                    Err(error) => eprintln!("mtxdb: delta log fsync failed: {error}"),
+                    Err(error) => {
+                        crate::diagnostics::error!("delta log fsync failed: {error}");
+                    }
                 }
             }
         }
@@ -1491,7 +1493,7 @@ impl PackfileStorage {
     /// checkpoint/delta decision.
     pub(super) fn persist_index_checkpoint_best_effort(&self) {
         if let Err(e) = self.persist_index_checkpoint() {
-            eprintln!("mtxdb: failed to persist index checkpoint: {e}");
+            crate::diagnostics::error!("failed to persist index checkpoint: {e}");
         }
     }
 }

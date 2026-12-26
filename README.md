@@ -23,6 +23,15 @@ reference policy is [`templates/matrix-event-v1.json`](templates/matrix-event-v1
 see [`templates/README.md`](templates/README.md) for the generic format and why
 Matrix uses `event_id` as its logical identity.
 
+## Logging
+
+With the `logging` feature, library diagnostics are emitted as `tracing` events
+with targets starting with `mtxdb`. The library never installs a subscriber;
+embedding hosts own that and should leave `logging-stderr` off. The bundled
+stderr subscriber (`logging::init`, filtered by `RUST_LOG`) is enabled by
+`logging-stderr`, which the CLI exposes as its `logging` feature. Without
+`logging`, the same diagnostics print straight to stderr.
+
 ## On-disk diagnostics
 
 The CLI's read-only metadata inspector reports physical storage and durability

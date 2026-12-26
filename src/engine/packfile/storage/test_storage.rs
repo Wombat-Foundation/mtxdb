@@ -4266,32 +4266,59 @@ fn a_collection_created_during_a_background_checkpoint_is_not_lost() {
 /// rewrites the checkpoint instead of appending to the orphaned epoch.
 #[test]
 fn a_failed_background_checkpoint_keeps_the_wal_and_is_retried() {
-    let dir = test_dir("bg_checkpoint_fails");
-    let journal_path = dir.join("wal.bin");
-    let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&journal_path).unwrap();
-    store.set_background_checkpoint(true);
-    put_bytes(&store, 1);
-    let release = hold_next_checkpoint_tail(&store, true);
-    store.sync().unwrap();
-    assert!(store.checkpoint_in_flight());
-    drop(release);
-    store.wait_for_checkpoint();
-    assert!(!store.checkpoint_in_flight());
-    assert_eq!(store.durable_coverage(), 0, "a failed tail claims nothing");
-    assert!(
-        store.delta_state.lock().base_fingerprint.is_none(),
-        "the orphaned epoch is forgotten"
-    );
-    put_bytes(&store, 2);
-    store.sync().unwrap();
-    store.wait_for_checkpoint();
-    assert!(store.durable_coverage() > 0, "the retry installed an image");
-    drop(store);
-    let reopened = PackfileStorage::open(dir.clone()).unwrap();
-    reopened.enable_journal(&journal_path).unwrap();
-    reopened.replay_journal().unwrap();
-    assert_all_present(&reopened, &[1, 2]);
+    let run = || {
+        let dir = test_dir("bg_checkpoint_fails");
+        let journal_path = dir.join("wal.bin");
+        let store = PackfileStorage::open(dir.clone()).unwrap();
+        store.enable_journal(&journal_path).unwrap();
+        store.set_background_checkpoint(true);
+        put_bytes(&store, 1);
+        let release = hold_next_checkpoint_tail(&store, true);
+        store.sync().unwrap();
+        assert!(store.checkpoint_in_flight());
+        drop(release);
+        store.wait_for_checkpoint();
+        assert!(!store.checkpoint_in_flight());
+        assert_eq!(store.durable_coverage(), 0, "a failed tail claims nothing");
+        assert!(
+            store.delta_state.lock().base_fingerprint.is_none(),
+            "the orphaned epoch is forgotten"
+        );
+        put_bytes(&store, 2);
+        store.sync().unwrap();
+        store.wait_for_checkpoint();
+        assert!(store.durable_coverage() > 0, "the retry installed an image");
+        drop(store);
+        let reopened = PackfileStorage::open(dir.clone()).unwrap();
+        reopened.enable_journal(&journal_path).unwrap();
+        reopened.replay_journal().unwrap();
+        assert_all_present(&reopened, &[1, 2]);
+    };
+    #[cfg(feature = "logging")]
+    let events = {
+        let ((), events) = crate::test_diagnostics::capture_events(run);
+        events
+    };
+    #[cfg(not(feature = "logging"))]
+    run();
+    #[cfg(feature = "logging")]
+    {
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|event| event.level == tracing::Level::ERROR)
+            .collect();
+        assert_eq!(errors.len(), 1, "expected one error, got {events:?}");
+        assert!(
+            errors[0].message.contains("background checkpoint failed"),
+            "{}",
+            errors[0].message
+        );
+        assert!(
+            errors[0].target.starts_with("mtxdb"),
+            "{}",
+            errors[0].target
+        );
+    }
 }
 
 /// Near the WAL cap a sync waits for the tail instead of letting it run on

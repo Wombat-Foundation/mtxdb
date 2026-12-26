@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Logging
+
+- Library diagnostics now go through `tracing` when the `logging` feature is
+  enabled. Events use targets starting with `mtxdb`, and the library installs
+  no subscriber. Without the feature the same messages still print to stderr.
+- The bundled stderr subscriber moved to the new `logging-stderr` feature,
+  which also gates `logging::init()`. The CLI's `logging` feature enables it.
+  Embedding hosts should install their own subscriber and leave
+  `logging-stderr` off.
+- `logging::init()` now writes to stderr, as documented, instead of stdout.
+
 ### Added: content-addressed HAMTs
 
 mtxdb bundles `rezzy`'s persistent HAMT (CHAMP) for content-addressed trees:

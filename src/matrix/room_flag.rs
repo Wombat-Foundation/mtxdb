@@ -898,9 +898,13 @@ impl RoomFlagIndex {
             Err(e) => {
                 let cleanup_tx = db.begin_transaction();
                 if let Err(cleanup_err) = cleanup_tx.delete_collection(self.pool, target_col) {
-                    eprintln!("room flag rebuild: failed to delete target collection {new_gen}: {cleanup_err}");
+                    crate::diagnostics::warn!(
+                        "room flag rebuild: failed to delete target collection {new_gen}: {cleanup_err}"
+                    );
                 } else if let Err(cleanup_err) = cleanup_tx.commit() {
-                    eprintln!("room flag rebuild: failed to commit cleanup of target collection {new_gen}: {cleanup_err}");
+                    crate::diagnostics::warn!(
+                        "room flag rebuild: failed to commit cleanup of target collection {new_gen}: {cleanup_err}"
+                    );
                 }
                 return Err(e);
             }

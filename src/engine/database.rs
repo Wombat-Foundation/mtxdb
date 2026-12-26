@@ -1191,7 +1191,9 @@ impl Database {
             if let Some(Err(error)) =
                 storage.map(|storage| storage.force_index_checkpoint_detached())
             {
-                eprintln!("warning: checkpointing {pool:?} to unblock WAL reclaim failed: {error}");
+                crate::diagnostics::error!(
+                    "checkpointing {pool:?} to unblock WAL reclaim failed: {error}"
+                );
             }
         });
 
@@ -1565,7 +1567,9 @@ fn finish_open_pool(
         && !store.collection_summaries().is_empty()
     {
         if let Err(error) = store.sync_all() {
-            eprintln!("warning: checkpointing {shard:?} after a full-scan open failed: {error}");
+            crate::diagnostics::error!(
+                "checkpointing {shard:?} after a full-scan open failed: {error}"
+            );
         }
     }
     Ok(())

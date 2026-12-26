@@ -39,9 +39,12 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![allow(clippy::module_name_repetitions)]
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
 // Stable rustdoc needs the explicit targets (module docs render at the re-export
 // site); nightly resolves the bare labels and flags them as redundant.
 #![allow(rustdoc::redundant_explicit_links)]
+
+mod diagnostics;
 
 /// Exact Git commit of this `mtxdb` library build, or `"unknown"` when the
 /// source archive did not include Git metadata.
@@ -132,7 +135,7 @@ pub mod lattice;
 /// Database-root layout and named independent packfile pools.
 #[path = "engine/layout.rs"]
 pub mod layout;
-/// mtxdb's optional tracing macros and stderr subscriber.
+/// mtxdb's optional tracing API and bundled stderr subscriber.
 #[cfg(feature = "logging")]
 pub mod logging;
 /// Stable logical-ID to current physical-record pointers.
@@ -201,6 +204,8 @@ mod test_closure_store;
 #[cfg(test)]
 #[path = "matrix/test_csr_adjacency.rs"]
 mod test_csr_adjacency;
+#[cfg(all(test, feature = "logging"))]
+mod test_diagnostics;
 #[cfg(test)]
 #[path = "graph/test_hamt_store.rs"]
 mod test_hamt_store;

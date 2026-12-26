@@ -837,8 +837,8 @@ impl PackfileStorage {
         // Dependencies first, level by level, ties broken by node id.
         let (topo, cyclic) = csr.layered_or_id_order();
         if cyclic {
-            eprintln!(
-                "mtxdb: repack: dependency cycle among {} records in collection {}; writing them in id order",
+            crate::diagnostics::warn!(
+                "repack: dependency cycle among {} records in collection {}; writing them in id order",
                 live_hashes.len(),
                 crate::storage::hex16(collection_id),
             );
@@ -1067,8 +1067,8 @@ impl PackfileStorage {
         // Dependencies first, level by level, ties broken by node id.
         let (topo, cyclic) = csr.layered_or_id_order();
         if cyclic {
-            eprintln!(
-                "mtxdb: repack: dependency cycle among {} records in collection {}; writing them in id order",
+            crate::diagnostics::warn!(
+                "repack: dependency cycle among {} records in collection {}; writing them in id order",
                 live_hashes.len(),
                 crate::storage::hex16(collection_id),
             );

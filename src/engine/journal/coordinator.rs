@@ -14,9 +14,8 @@ use super::{
     PendingPromotion, PreSyncHook, PublishSignal, Reclaim, ReclaimStall, RecordExpectation,
     RecordVersions, ReplayLeaseRegistry, ReplayPageStats, ReplayPageStatsAtomic, Scan,
     SeededVersions, SegmentPosition, ShardType, SharedBoundary, StaleVersion, SyncCapture,
-    SyncInFlightGuard, Weak, Write, CURSOR_EXPIRED_PREFIX, DURABILITY_WAIT_POLL,
-    MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN, REMEDIATING, SEGMENT_RECLAIMED_MESSAGE,
-    SLOW_FSYNC_WARN,
+    SyncInFlightGuard, Weak, CURSOR_EXPIRED_PREFIX, DURABILITY_WAIT_POLL, MAX_RECLAIM_TRIGGER_LEN,
+    RECLAIM_TRIGGER_LEN, REMEDIATING, SEGMENT_RECLAIMED_MESSAGE, SLOW_FSYNC_WARN,
 };
 #[cfg(test)]
 use super::{take_changes_since_before_read_hook, RewritePhase};
@@ -711,8 +710,8 @@ impl JournalCoordinator {
             self.reclaim_stalls.fetch_add(1, Ordering::Relaxed);
         }
         if report || (already_reported && entered_emergency) {
-            eprintln!(
-                "warning: shared WAL reclaim is stalled at {len} of {} bytes (trigger {}); \
+            crate::diagnostics::warn!(
+                "shared WAL reclaim is stalled at {len} of {} bytes (trigger {}); \
                  waiting on pools {:?} to report coverage",
                 journal.segment_cap,
                 self.reclaim_trigger_len(),
@@ -738,8 +737,8 @@ impl JournalCoordinator {
             reported: previous.is_some_and(|old| old.reported) || emergency,
         });
         if emergency && !previous.is_some_and(|old| old.reported) {
-            eprintln!(
-                "warning: shared WAL reclaim is held by an active replay lease at {len} of {} bytes",
+            crate::diagnostics::warn!(
+                "shared WAL reclaim is held by an active replay lease at {len} of {} bytes",
                 journal.segment_cap
             );
         }
@@ -1561,13 +1560,17 @@ impl JournalCoordinator {
         timings: &mut JournalSyncTimings,
     ) -> CommitReceipt {
         timings.journal_records = capture.through_lsn.saturating_sub(previously_committed);
-        self.warn_if_slow_fsync(capture.path.as_path(), capture.through_lsn, timings);
+        // Read before `note_commit` wakes the waiters it counts.
+        let waiters = self.journal_waiters.load(Ordering::Relaxed);
         self.note_commit(capture.through_lsn);
         self.promote_pool_committed(capture.through_lsn);
         // The fsync has returned, so every byte up to the captured length is
         // durable. Record that, after the fact and without an fsync of its own,
         // so recovery can tell a crash tail above it from corruption below it.
         self.journal.lock().write_mark(capture.file_len);
+        // Only now: a slow or panicking subscriber must not hold back or skip
+        // the durable boundary above.
+        Self::warn_if_slow_fsync(&capture.path, capture.through_lsn, waiters, timings);
         // The groups were appended at publication, so this fsync wrote no
         // bytes: the receipt reports the durable range this call advanced.
         CommitReceipt {
@@ -1580,16 +1583,19 @@ impl JournalCoordinator {
 
     /// Report an fsync slower than [`SLOW_FSYNC_WARN`] as it happens, with the
     /// lock wait and waiter count needed to tell contention from disk latency.
-    fn warn_if_slow_fsync(&self, path: &Path, target_lsn: u64, timings: &JournalSyncTimings) {
+    fn warn_if_slow_fsync(
+        path: &Path,
+        target_lsn: u64,
+        waiters: u64,
+        timings: &JournalSyncTimings,
+    ) {
         if timings.journal_fsync >= SLOW_FSYNC_WARN {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "mtxdb: slow WAL fsync {}ms (through lsn {target_lsn}, lock wait {}ms, {} records, in-flight {}, waiters {}, {})",
+            crate::diagnostics::warn!(
+                "slow WAL fsync {}ms (through lsn {target_lsn}, lock wait {}ms, {} records, in-flight {}, waiters {waiters}, {})",
                 timings.journal_fsync.as_millis(),
                 timings.journal_lock_wait.as_millis(),
                 timings.journal_records,
                 timings.journal_in_flight,
-                self.journal_waiters.load(Ordering::Relaxed),
                 path.display(),
             );
         }

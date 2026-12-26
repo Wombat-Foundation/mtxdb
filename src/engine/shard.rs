@@ -3448,8 +3448,8 @@ impl ShardPool {
         }
         if let Some(shard) = self.get_shard(slot) {
             if let Err(error) = self.seal_pack(&shard) {
-                eprintln!(
-                    "mtxdb: pack {} could not be sealed: {error}",
+                crate::diagnostics::error!(
+                    "pack {} could not be sealed: {error}",
                     shard.path.display()
                 );
             }
@@ -3557,7 +3557,7 @@ impl ShardPool {
             return;
         }
         if let Err(e) = self.persist_stats() {
-            eprintln!("mtxdb: failed to persist shard IO/sync stats: {e}");
+            crate::diagnostics::warn!("failed to persist shard IO/sync stats: {e}");
         }
     }
 

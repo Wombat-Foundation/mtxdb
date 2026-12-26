@@ -1818,8 +1818,8 @@ impl Drop for Published {
                     format!("..{}", self.last_lsn)
                 }
             );
-            eprintln!("mtxdb: {cause}; failing the database until it is reopened");
-            journal.fail_apply(cause);
+            journal.fail_apply(cause.clone());
+            crate::diagnostics::error!("{cause}; failing the database until it is reopened");
         }
     }
 }
@@ -2578,8 +2578,8 @@ impl PackfileStorage {
                     .checked_rem(100)
                     .is_some_and(|remainder| remainder == 0);
                 if previous == 0 || periodic {
-                    eprintln!(
-                        "warning: unable to observe post-refresh fingerprint (count={count}): {error}"
+                    crate::diagnostics::warn!(
+                        "unable to observe post-refresh fingerprint (count={count}): {error}"
                     );
                 }
                 None
@@ -4183,7 +4183,7 @@ impl PackfileStorage {
                     .shard_collections_failure_logged
                     .swap(true, Ordering::Relaxed)
                 {
-                    eprintln!("mtxdb: failed to persist shard→collection directory: {e}");
+                    crate::diagnostics::warn!("failed to persist shard→collection directory: {e}");
                 }
             }
         }
@@ -8509,7 +8509,7 @@ impl PackfileStorage {
             }
             Ok(None) => None,
             Err(error) => {
-                eprintln!("mtxdb: delta log compaction failed: {error}");
+                crate::diagnostics::warn!("delta log compaction failed: {error}");
                 None
             }
         }
@@ -8614,8 +8614,8 @@ impl PackfileStorage {
             }
         }
         if rotating {
-            eprintln!(
-                "mtxdb: delta log is at {log_bytes} of {} bytes, rewriting the checkpoint \
+            crate::diagnostics::info!(
+                "delta log is at {log_bytes} of {} bytes, rewriting the checkpoint \
                  before it reaches the cap",
                 self.delta_log_cap()
             );
@@ -8646,13 +8646,15 @@ impl PackfileStorage {
                 Ok(None) => {}
                 Err(error) if Self::delta_batch_too_large(&error).is_some() => {
                     if let Some(detail) = Self::delta_batch_too_large(&error) {
-                        eprintln!(
-                            "mtxdb: rotating the delta log: {detail}; rewriting the checkpoint"
+                        crate::diagnostics::info!(
+                            "rotating the delta log: {detail}; rewriting the checkpoint"
                         );
                     }
                 }
                 Err(error) => {
-                    eprintln!("mtxdb: delta coverage batch failed, rewriting checkpoint: {error}");
+                    crate::diagnostics::warn!(
+                        "delta coverage batch failed, rewriting checkpoint: {error}"
+                    );
                 }
             }
         }
@@ -8704,9 +8706,13 @@ impl PackfileStorage {
                 // rewrite rather than leaving the acceleration files stale until
                 // the next sync notices the gap.
                 if let Some(detail) = Self::delta_batch_too_large(&error) {
-                    eprintln!("mtxdb: rotating the delta log: {detail}; rewriting the checkpoint");
+                    crate::diagnostics::info!(
+                        "rotating the delta log: {detail}; rewriting the checkpoint"
+                    );
                 } else {
-                    eprintln!("mtxdb: delta log append failed, rewriting checkpoint: {error}");
+                    crate::diagnostics::warn!(
+                        "delta log append failed, rewriting checkpoint: {error}"
+                    );
                 }
                 let checkpoint_started = std::time::Instant::now();
                 self.persist_index_checkpoint_for_sync();
@@ -9497,7 +9503,7 @@ fn report_coverage_and_reclaim_via(
         None => match journal.reclaim_through(lsn) {
             Ok(reclaim) => Some(reclaim),
             Err(error) => {
-                eprintln!("warning: journal reclaim through LSN {lsn} failed: {error}");
+                crate::diagnostics::error!("journal reclaim through LSN {lsn} failed: {error}");
                 None
             }
         },
@@ -9508,7 +9514,7 @@ fn report_coverage_and_reclaim_via(
             match journal.reclaim_shared() {
                 Ok(reclaim) => reclaim,
                 Err(error) => {
-                    eprintln!("warning: shared journal reclaim failed: {error}");
+                    crate::diagnostics::error!("shared journal reclaim failed: {error}");
                     None
                 }
             }
