@@ -126,6 +126,53 @@ fn poisoned_shard_refuses_append_and_flush() {
     assert!(flush_err.to_string().contains("poisoned"));
 }
 
+#[cfg(feature = "logging")]
+#[test]
+fn an_unrecoverable_rollback_failure_is_logged_once_and_poisons_the_shard() {
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    let dir = test_dir("rollback_poison_logged");
+    let pool = ShardPool::open(dir.clone()).unwrap();
+    let (slot, _offset) = pool
+        .put_record(&test_record(0x51, 0x01, b"committed"))
+        .unwrap();
+    let shard = pool.get_shard(slot).unwrap();
+    shard.fail_next_flush.store(true, Ordering::Release);
+    shard
+        .fail_next_rollback_truncate
+        .store(true, Ordering::Release);
+    let ((first, second), events) = capture_events(|| {
+        let first = pool
+            .put_record(&test_record(0x51, 0x02, b"failed append"))
+            .unwrap_err();
+        assert!(shard.is_poisoned());
+        let second = pool
+            .put_record(&test_record(0x51, 0x03, b"after poison"))
+            .unwrap_err();
+        (first, second)
+    });
+    assert!(
+        first
+            .to_string()
+            .contains("rollback truncation also failed"),
+        "{first}"
+    );
+    assert!(second.to_string().contains("poisoned"), "{second}");
+    assert_logged_once(
+        &events,
+        tracing::Level::ERROR,
+        "rollback truncation also failed",
+    );
+    assert!(
+        events[0]
+            .message
+            .contains("injected test rollback truncation failure"),
+        "{events:?}"
+    );
+    drop(pool);
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn failed_flush_rollback_retires_both_mappings_and_allows_later_io() {
     let dir = test_dir("point_mapping_flush_rollback");

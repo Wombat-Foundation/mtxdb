@@ -439,6 +439,10 @@ pub struct Shard {
     /// append rollback path without relying on filesystem-specific failures.
     #[cfg(test)]
     fail_next_flush: AtomicBool,
+    /// Fail the next append-rollback truncation after an injected flush
+    /// failure, exercising the poisoning path.
+    #[cfg(test)]
+    fail_next_rollback_truncate: AtomicBool,
 }
 
 /// A byte range which keeps the mmap that backs it alive.  `Bytes::from_owner`
@@ -623,6 +627,8 @@ impl Shard {
             poisoned: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_flush: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_rollback_truncate: AtomicBool::new(false),
         }
     }
 
@@ -796,6 +802,20 @@ impl Shard {
         // next attempt; no coverage may be claimed from it meanwhile.
         self.publish_after_file_sync()?;
         Ok(())
+    }
+
+    /// Truncate a failed append back to the committed frontier.
+    fn rollback_append_tail(&self, committed: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_rollback_truncate
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(io::Error::other(
+                "injected test rollback truncation failure",
+            ));
+        }
+        self.file.set_len(committed)
     }
 
     /// Reserve allocator space through at least `end`, best-effort.
@@ -2720,7 +2740,7 @@ impl ShardPool {
                     // leave `pending` untouched and poison the shard so
                     // nothing else appends past, or scans over, the corrupt
                     // tail.
-                    match shard.file.set_len(committed) {
+                    match shard.rollback_append_tail(committed) {
                         Ok(()) => {
                             // A mapping made before the failed flush can extend
                             // beyond the truncated file. Retire both views.

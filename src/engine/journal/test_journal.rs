@@ -1015,6 +1015,123 @@ fn a_failed_wal_fsync_is_logged_once() {
     fs::remove_file(coordinator.path()).unwrap();
 }
 
+#[cfg(feature = "logging")]
+#[test]
+fn a_failed_wal_append_is_logged_once() {
+    let path = temp_path("append_failure_logged");
+    let _ = fs::remove_file(&path);
+    let (mut journal, _) = Journal::open(&path).unwrap();
+    journal.test_failures.fail_next_append = true;
+
+    let ((first, second), events) = crate::test_diagnostics::capture_events(|| {
+        let first = journal
+            .commit_group(&[put(1, 1, b"append")])
+            .expect_err("injected append failure");
+        let second = journal
+            .commit_group(&[put(1, 2, b"append")])
+            .expect_err("poisoned journal");
+        (first, second)
+    });
+    assert!(
+        first.to_string().contains("injected WAL append failure"),
+        "{first}"
+    );
+    assert!(second.to_string().contains("poisoned"), "{second}");
+    crate::test_diagnostics::assert_logged_once(
+        &events,
+        tracing::Level::ERROR,
+        "WAL append failed",
+    );
+    assert!(
+        events[0].message.contains("injected WAL append failure"),
+        "{events:?}"
+    );
+    drop(journal);
+    fs::remove_file(path).unwrap();
+}
+
+#[cfg(feature = "logging")]
+#[test]
+fn wal_replacement_failures_are_logged_once() {
+    use crate::test_diagnostics::{assert_logged_once, capture_events};
+
+    // The handle may point at the replaced file, so it must refuse later writes,
+    // without logging the failure again.
+    let reclaim_then_write = |journal: &mut Journal, through| {
+        let result = journal.reclaim_through(through);
+        journal
+            .commit_group(&[put(1, 3, b"third")])
+            .expect_err("a poisoned journal accepts no writes");
+        result
+    };
+
+    // Reopening the renamed segment fails.
+    {
+        let dir = ReplayTestDir::new("replacement_reopen_logged");
+        let path = dir.journal_path();
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        let first = journal.commit_group(&[put(1, 1, b"first")]).unwrap();
+        journal.commit_group(&[put(1, 2, b"second")]).unwrap();
+        journal.test_failures.fail_next_reopen = true;
+        let (result, events) = capture_events(|| reclaim_then_write(&mut journal, first.last_lsn));
+        assert!(result.is_err());
+        assert_logged_once(
+            &events,
+            tracing::Level::ERROR,
+            "could not reopen the WAL after replacing",
+        );
+        assert!(
+            events[0].message.contains("injected WAL reopen failure"),
+            "{events:?}"
+        );
+    }
+
+    // Seeking the reopened segment fails.
+    {
+        let dir = ReplayTestDir::new("replacement_seek_logged");
+        let path = dir.journal_path();
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        let first = journal.commit_group(&[put(1, 1, b"first")]).unwrap();
+        journal.commit_group(&[put(1, 2, b"second")]).unwrap();
+        journal.test_failures.fail_next_seek = true;
+        let (result, events) = capture_events(|| reclaim_then_write(&mut journal, first.last_lsn));
+        assert!(result.is_err());
+        assert_logged_once(
+            &events,
+            tracing::Level::ERROR,
+            "could not seek the replaced WAL",
+        );
+        assert!(
+            events[0].message.contains("injected WAL seek failure"),
+            "{events:?}"
+        );
+    }
+
+    // Syncing the directory after the rename fails.
+    {
+        let dir = ReplayTestDir::new("replacement_dirsync_logged");
+        let path = dir.journal_path();
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        let first = journal.commit_group(&[put(1, 1, b"first")]).unwrap();
+        journal.commit_group(&[put(1, 2, b"second")]).unwrap();
+        crate::shard::fail_directory_sync_after(&dir.0, 0);
+        let (result, events) = capture_events(|| reclaim_then_write(&mut journal, first.last_lsn));
+        crate::shard::clear_directory_sync_failure(&dir.0);
+        assert!(result.is_err());
+        assert_logged_once(
+            &events,
+            tracing::Level::ERROR,
+            "could not sync the WAL directory",
+        );
+        assert!(
+            events[0]
+                .message
+                .contains("injected directory sync failure"),
+            "{events:?}"
+        );
+    }
+}
+
 /// Torn-tail recovery on hand-built truncated images. It writes two
 /// groups, cuts a copy at the boundary before the second group (and again
 /// inside it, as a torn write), and checks that recovery keeps exactly the

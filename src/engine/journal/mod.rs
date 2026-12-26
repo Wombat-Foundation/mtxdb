@@ -1025,6 +1025,18 @@ pub struct Journal {
     /// interval intersected a rewrite.
     #[cfg(test)]
     rewrite_phase: Arc<RewritePhase>,
+    /// Test-only failure injection for append and rewrite recovery paths.
+    #[cfg(test)]
+    test_failures: JournalTestFailures,
+}
+
+/// Test-only one-shot failures for [`Journal`].
+#[cfg(test)]
+#[derive(Default)]
+struct JournalTestFailures {
+    fail_next_append: bool,
+    fail_next_reopen: bool,
+    fail_next_seek: bool,
 }
 
 /// Test-only rewrite-window recorder: monotonic nanoseconds from one base.

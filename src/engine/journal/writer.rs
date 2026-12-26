@@ -15,7 +15,7 @@ use super::{
     UNPROFITABLE_REWRITE_RATIO,
 };
 #[cfg(test)]
-use super::{Arc, RewritePhase, RewritePhaseGuard};
+use super::{Arc, JournalTestFailures, RewritePhase, RewritePhaseGuard};
 
 impl Journal {
     /// Scan an existing journal without opening it for writing or repairing a
@@ -349,6 +349,8 @@ impl Journal {
             groups: marks_from_scan(&scan),
             #[cfg(test)]
             rewrite_phase: Arc::new(RewritePhase::new()),
+            #[cfg(test)]
+            test_failures: JournalTestFailures::default(),
         };
         if !scan.groups.is_empty() {
             // Recovery fsynced what it kept above, so record that in the mark.
@@ -515,33 +517,8 @@ impl Journal {
             .ok_or_else(|| io::Error::other("journal LSN exhausted"))?;
 
         // One write per group: every autocommit publish lands here, so the
-        // group goes out as one syscall. Unix uses `writev` so the large
-        // payload is not copied into a second frame buffer; Windows keeps the
-        // contiguous buffer because its `write_vectored` is not a true gather.
-        // A torn write still leaves an incomplete tail that recovery truncates,
-        // exactly as before.
-        #[cfg(unix)]
-        let write_result = {
-            let bufs = [
-                io::IoSlice::new(&header),
-                io::IoSlice::new(&payload),
-                io::IoSlice::new(&trailer),
-            ];
-            crate::io::write_all_vectored(&mut self.file, &bufs)
-        };
-        #[cfg(not(unix))]
-        let write_result = {
-            let mut frame = Vec::with_capacity(
-                header
-                    .len()
-                    .saturating_add(payload.len())
-                    .saturating_add(trailer.len()),
-            );
-            frame.extend_from_slice(&header);
-            frame.extend_from_slice(&payload);
-            frame.extend_from_slice(&trailer);
-            self.file.write_all(&frame)
-        };
+        // group goes out as one syscall.
+        let write_result = self.write_group_bytes(&header, &payload, &trailer);
         if let Err(error) = write_result {
             self.poisoned = true;
             crate::diagnostics::error!(
@@ -562,6 +539,63 @@ impl Journal {
             last_lsn,
             bytes_written: group_size,
         })
+    }
+
+    /// Write one encoded group. Unix uses `writev` so the large payload is not
+    /// copied into a second frame buffer; Windows keeps the contiguous buffer
+    /// because its `write_vectored` is not a true gather.
+    ///
+    /// A torn write leaves an incomplete tail that recovery truncates.
+    fn write_group_bytes(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+        trailer: &[u8],
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.test_failures.fail_next_append) {
+            return Err(io::Error::other("injected WAL append failure"));
+        }
+        #[cfg(unix)]
+        {
+            let bufs = [
+                io::IoSlice::new(header),
+                io::IoSlice::new(payload),
+                io::IoSlice::new(trailer),
+            ];
+            crate::io::write_all_vectored(&mut self.file, &bufs)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut frame = Vec::with_capacity(
+                header
+                    .len()
+                    .saturating_add(payload.len())
+                    .saturating_add(trailer.len()),
+            );
+            frame.extend_from_slice(header);
+            frame.extend_from_slice(payload);
+            frame.extend_from_slice(trailer);
+            self.file.write_all(&frame)
+        }
+    }
+
+    /// Open the segment again after a rewrite's rename replaced its path.
+    fn open_replacement(&mut self) -> io::Result<File> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.test_failures.fail_next_reopen) {
+            return Err(io::Error::other("injected WAL reopen failure"));
+        }
+        OpenOptions::new().read(true).write(true).open(&self.path)
+    }
+
+    /// Move to the end of the freshly reopened segment.
+    fn seek_replacement_end(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.test_failures.fail_next_seek) {
+            return Err(io::Error::other("injected WAL seek failure"));
+        }
+        self.file.seek(SeekFrom::End(0)).map(drop)
     }
 
     /// Fsync the bytes [`Self::append_group`] wrote, making the group durable.
@@ -1082,7 +1116,7 @@ impl Journal {
         // must poison the handle: continuing to append through the old file
         // descriptor would write an unlinked inode and could acknowledge data
         // that is absent from the journal path.
-        let replacement = match OpenOptions::new().read(true).write(true).open(&self.path) {
+        let replacement = match self.open_replacement() {
             Ok(file) => file,
             Err(error) => {
                 self.poisoned = true;
@@ -1106,7 +1140,7 @@ impl Journal {
             );
             return Err(error);
         }
-        if let Err(error) = self.file.seek(SeekFrom::End(0)) {
+        if let Err(error) = self.seek_replacement_end() {
             self.poisoned = true;
             crate::diagnostics::error!(
                 "could not seek the replaced WAL for {}: {error}; journal is poisoned until reopened",
