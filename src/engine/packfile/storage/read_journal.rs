@@ -950,6 +950,10 @@ impl PackfileStorage {
                 &self.shards,
                 &open_shards,
                 &deleted_collections,
+                // No fences: this checkpoint may predate a delete, and the
+                // overlay replays the delete on top of it. Rejecting it would
+                // fail the worker's reads instead.
+                &HashMap::new(),
                 false,
                 ReloadMode::JournalBound,
                 self.index_config,

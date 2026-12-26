@@ -18284,3 +18284,110 @@ fn a_reader_refresh_drops_a_collection_the_writer_deleted() {
     reader.refresh_collection(&room).unwrap();
     assert_eq!(value().as_deref(), Some(&b"new"[..]));
 }
+
+/// A live worker may reload a checkpoint from before a collection was deleted
+/// and recreated: the WAL overlay replays the delete on top of it. Rejecting
+/// that checkpoint would fail the worker's reads.
+#[cfg(feature = "multi-reader")]
+#[test]
+fn a_worker_reloads_a_checkpoint_from_before_a_recreation() {
+    use crate::layout::ShardType;
+
+    let root = test_dir("worker_reload_before_recreation");
+    let db = crate::Database::open(root.clone()).unwrap();
+    let pool = db.pool(ShardType::EventDag);
+    let collection = [0x73_u8; 16];
+    let record = |byte: u8| NodeData::new(bytes::Bytes::from(vec![byte; 8]));
+    pool.put(&collection, &[1; 16], &record(1)).unwrap();
+    pool.force_index_checkpoint().unwrap();
+    pool.wait_for_checkpoint();
+    pool.delete_collection(&collection).unwrap();
+    pool.put(&collection, &[3; 16], &record(3)).unwrap();
+
+    let worker = PackfileStorage::open_read_committed_shared(
+        db.layout().pool_path(ShardType::EventDag),
+        db.layout().shared_wal_path(),
+        ShardType::EventDag,
+    )
+    .unwrap();
+    let seen = |label: &str| {
+        let got = worker
+            .get_read_committed(&collection, &[[1; 16], [3; 16]])
+            .unwrap();
+        assert!(got[0].is_none(), "{label}: the deleted record returned");
+        assert!(got[1].is_some(), "{label}: the new record is missing");
+    };
+    seen("after opening");
+    assert!(worker.reload_index_from_checkpoint());
+    seen("after reloading");
+    drop(worker);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A collection without an index is described only by the checkpoint's shard
+/// inventory. One from before a recreation is rejected; a good one is not, and
+/// a store recovers from the rejection instead of repeating it on every open.
+#[test]
+fn an_omitted_collection_rejects_only_an_inventory_from_before_its_recreation() {
+    let dir = test_dir("omitted_recreation");
+    let image = test_dir("omitted_recreation_image");
+    let collection = [0x73_u8; 16];
+    let omitted = HashSet::from([collection]);
+    let open = |dir: &Path| {
+        PackfileStorage::open_with_omitted_index_collections(
+            dir.to_path_buf(),
+            None,
+            omitted.clone(),
+        )
+        .unwrap()
+    };
+    let record = |byte: u8| NodeData::new(bytes::Bytes::from(vec![byte; 8]));
+    let ids = |store: &PackfileStorage| -> Vec<u8> {
+        let scans = store.scan_collections(&[collection]).unwrap();
+        let mut ids: Vec<u8> = scans
+            .into_iter()
+            .flat_map(|(_, records)| records)
+            .map(|record| record.unwrap().0[0])
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let store = open(&dir);
+    store.put(&collection, &[1; 16], &record(1)).unwrap();
+    store.sync_all().unwrap();
+    store.delete_collection(&collection).unwrap();
+    store.put(&collection, &[3; 16], &record(3)).unwrap();
+    fs::create_dir_all(&image).unwrap();
+    for entry in fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() && entry.file_name() != ".mtxdb.lock" {
+            fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
+        }
+    }
+    store.force_index_checkpoint().unwrap();
+    store.wait_for_checkpoint();
+    drop(store);
+
+    let store = open(&dir);
+    assert_eq!(store.open_timings().unwrap().path, OpenPath::Checkpoint);
+    assert_eq!(ids(&store), [3]);
+    drop(store);
+
+    let store = open(&image);
+    assert_eq!(
+        store.open_timings().unwrap().checkpoint_reject,
+        Some(CheckpointReject::BelowGenerationFence)
+    );
+    assert_eq!(ids(&store), [0_u8; 0]);
+    store.put(&collection, &[3; 16], &record(3)).unwrap();
+    store.force_index_checkpoint().unwrap();
+    store.wait_for_checkpoint();
+    drop(store);
+    let store = open(&image);
+    assert_eq!(store.open_timings().unwrap().path, OpenPath::Checkpoint);
+    assert_eq!(ids(&store), [3]);
+    drop(store);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(image);
+}

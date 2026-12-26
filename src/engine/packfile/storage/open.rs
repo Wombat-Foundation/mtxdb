@@ -884,6 +884,7 @@ impl PackfileStorage {
             &shards,
             &open_shards,
             &deleted_collections,
+            &collection_generation_fences,
             writable,
             ReloadMode::Strict,
             index_config,

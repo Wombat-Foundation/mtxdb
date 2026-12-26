@@ -8011,3 +8011,364 @@ fn a_delete_whose_wal_sync_fails_leaves_the_ledger_alone() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// How a crash image of a deleted and recreated collection was taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Crash {
+    /// The process was killed: every byte it wrote is still there.
+    Killed,
+    /// The power was cut: the WAL is back at its last fsync, and the recreated
+    /// collection's pack, which was never synced, is gone.
+    PowerCut,
+    /// As `PowerCut`, but the unsynced pack reached the disk anyway.
+    PowerCutKeepingPack,
+}
+
+/// What was made durable between the delete and the recreation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterDelete {
+    /// Nothing beyond the delete itself.
+    Nothing,
+    /// A sync, which appends to the delta log, and a WAL reclaim.
+    SyncAndReclaim,
+    /// A full checkpoint without the collection, and a WAL reclaim.
+    CheckpointAndReclaim,
+}
+
+/// Records 1 and 2 of `collection` belong to the deleted collection, 3 to the
+/// recreated one. Record 9 of `OTHER` is an unrelated collection in the pool.
+const OTHER: [u8; 16] = [0x74; 16];
+
+/// Delete and recreate a collection, crash before anything syncs the
+/// recreation, and return the crash image.
+fn crash_after_recreating(
+    name: &str,
+    delete: fn(&Database, [u8; 16]),
+    after_delete: AfterDelete,
+    crash: Crash,
+) -> PathBuf {
+    let collection = [0x73_u8; 16];
+    let root = test_root(name);
+    let wal = root.join("wal.bin");
+    let db = Database::open(root.clone()).unwrap();
+    let put = |collection: [u8; 16], id: u8| {
+        let txn = db.begin_transaction();
+        txn.put(ShardType::EventDag, collection, node(id), &data(b"record"))
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    put(collection, 1);
+    put(collection, 2);
+    put(OTHER, 9);
+    db.pool(ShardType::EventDag).sync_all().unwrap();
+    assert!(root.join("mtpl-event/index.checkpoint").exists());
+
+    let durable = Arc::new(parking_lot::Mutex::new(std::fs::read(&wal).unwrap()));
+    *db.coordinator().fsync_hook.lock() = Some({
+        let (durable, wal) = (Arc::clone(&durable), wal.clone());
+        Arc::new(move || {
+            *durable.lock() = std::fs::read(&wal)?;
+            Ok(())
+        })
+    });
+    delete(&db, collection);
+    let pool = db.pool(ShardType::EventDag);
+    match after_delete {
+        AfterDelete::Nothing => {}
+        AfterDelete::SyncAndReclaim => pool.sync_all().unwrap(),
+        AfterDelete::CheckpointAndReclaim => {
+            let checkpoint = root.join("mtpl-event/index.checkpoint");
+            let before = std::fs::read(&checkpoint).unwrap();
+            pool.force_index_checkpoint().unwrap();
+            pool.wait_for_checkpoint();
+            assert_ne!(std::fs::read(&checkpoint).unwrap(), before);
+        }
+    }
+    if after_delete != AfterDelete::Nothing {
+        db.coordinator().reclaim_shared().unwrap();
+        *durable.lock() = std::fs::read(&wal).unwrap();
+    }
+    let kept = crate::journal::Journal::scan_read_only(&wal).unwrap();
+    let delete_kept = kept.groups.iter().any(|group| {
+        group.entries.iter().any(|entry| {
+            matches!(
+                entry.mutation,
+                crate::journal::Mutation::DeleteCollection { .. }
+            )
+        })
+    });
+    // Replay hides the old records only while the WAL still holds the delete,
+    // so it must stay until a full checkpoint has dropped the collection.
+    assert_eq!(
+        delete_kept,
+        after_delete != AfterDelete::CheckpointAndReclaim
+    );
+    put(collection, 3);
+
+    let copy = test_root(&format!("{name}_image"));
+    copy_tree(&root, &copy);
+    if crash != Crash::Killed {
+        std::fs::write(copy.join("wal.bin"), &*durable.lock()).unwrap();
+    }
+    if crash == Crash::PowerCut {
+        let staged: Vec<PathBuf> = std::fs::read_dir(copy.join("mtpl-event"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".tmp."))
+            .collect();
+        assert_eq!(staged.len(), 1, "the recreated collection's pack is staged");
+        std::fs::remove_file(&staged[0]).unwrap();
+    }
+    *db.coordinator().fsync_hook.lock() = None;
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+    copy
+}
+
+/// Every way a store can be opened after that crash must hide the deleted
+/// records, keep unrelated data, and show the recreated record exactly when
+/// the crash kept it.
+fn check_recreate_crashes(name: &str, delete: fn(&Database, [u8; 16])) {
+    let collection = [0x73_u8; 16];
+    let mut wrong = Vec::new();
+    for after_delete in [
+        AfterDelete::Nothing,
+        AfterDelete::SyncAndReclaim,
+        AfterDelete::CheckpointAndReclaim,
+    ] {
+        for crash in [Crash::Killed, Crash::PowerCut, Crash::PowerCutKeepingPack] {
+            let image = crash_after_recreating(name, delete, after_delete, crash);
+            let pool = image.join("mtpl-event");
+            let mut check = |how: &str, get: &dyn Fn([u8; 16], u8) -> bool, legal: &[&[u8]]| {
+                let seen: Vec<u8> = (1..=3).filter(|id| get(collection, *id)).collect();
+                if !legal.contains(&seen.as_slice()) || !get(OTHER, 9) {
+                    wrong.push(format!(
+                        "{how}, {crash:?}, {after_delete:?}: saw {seen:?}, \
+                         unrelated record {}",
+                        get(OTHER, 9)
+                    ));
+                }
+            };
+            // Replaying the WAL recovers exactly what it still holds.
+            let replayed: &[&[u8]] = if crash == Crash::Killed {
+                &[&[3]]
+            } else {
+                &[&[]]
+            };
+            {
+                let store = PackfileStorage::open_read_only(pool.clone()).unwrap();
+                check(
+                    "read-only",
+                    &|collection, id| store.get(&collection, &node(id)).unwrap().is_some(),
+                    &[&[], &[3]],
+                );
+            }
+            #[cfg(feature = "multi-reader")]
+            {
+                let worker = PackfileStorage::open_read_committed_shared(
+                    pool,
+                    image.join("wal.bin"),
+                    ShardType::EventDag,
+                )
+                .unwrap();
+                check(
+                    "worker",
+                    &|collection, id| {
+                        worker.get_read_committed(&collection, &[node(id)]).unwrap()[0].is_some()
+                    },
+                    replayed,
+                );
+            }
+            {
+                let db = Database::open(image.clone()).unwrap();
+                check(
+                    "writer",
+                    &|collection, id| {
+                        live_get(&db, ShardType::EventDag, collection, node(id)).is_some()
+                    },
+                    replayed,
+                );
+            }
+            let _ = std::fs::remove_dir_all(image);
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_crash_after_recreating_never_shows_a_directly_deleted_record() {
+    check_recreate_crashes("recreate_crash_direct", delete_directly);
+}
+
+#[test]
+fn a_crash_after_recreating_never_shows_a_transactionally_deleted_record() {
+    check_recreate_crashes("recreate_crash_txn", delete_in_a_transaction);
+}
+
+/// Without a WAL there is no replay to correct a stale checkpoint, so the
+/// writer itself must not load one.
+#[test]
+fn a_crash_after_recreating_without_a_wal_never_restores_deleted_records() {
+    let collection = [0x73_u8; 16];
+    let dir = test_root("recreate_crash_no_wal");
+    let image = test_root("recreate_crash_no_wal_image");
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    store.put(&collection, &node(1), &data(b"record")).unwrap();
+    store.put(&OTHER, &node(9), &data(b"record")).unwrap();
+    store.sync_all().unwrap();
+    store.delete_collection(&collection).unwrap();
+    store.put(&collection, &node(3), &data(b"record")).unwrap();
+    copy_tree(&dir, &image);
+    drop(store);
+    let store = PackfileStorage::open(image.clone()).unwrap();
+    assert!(store.get(&collection, &node(1)).unwrap().is_none());
+    assert!(store.get(&OTHER, &node(9)).unwrap().is_some());
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(image);
+}
+
+/// A checkpoint written after the recreation is good and must still be used.
+#[test]
+fn a_checkpoint_of_a_recreated_collection_is_not_rejected() {
+    let collection = [0x73_u8; 16];
+    let root = test_root("recreate_checkpoint_kept");
+    let db = Database::open(root.clone()).unwrap();
+    let pool = db.pool(ShardType::EventDag);
+    pool.put(&collection, &node(1), &data(b"record")).unwrap();
+    pool.put(&OTHER, &node(9), &data(b"record")).unwrap();
+    pool.sync_all().unwrap();
+    pool.delete_collection(&collection).unwrap();
+    pool.put(&collection, &node(3), &data(b"record")).unwrap();
+    pool.sync_all().unwrap();
+    drop(db);
+    let store = PackfileStorage::open_read_only(root.join("mtpl-event")).unwrap();
+    let timings = store.open_timings().unwrap();
+    assert_eq!(timings.checkpoint_reject, None);
+    assert_eq!(timings.path, crate::packfile::storage::OpenPath::Checkpoint);
+    assert!(store.get(&collection, &node(1)).unwrap().is_none());
+    assert!(store.get(&collection, &node(3)).unwrap().is_some());
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Repacking a recreated collection, or its neighbour, before a crash must not
+/// bring deleted records back, and the checkpoint it leaves must be usable.
+#[test]
+fn a_crash_after_repacking_a_recreated_collection_hides_deleted_records() {
+    let collection = [0x73_u8; 16];
+    for repacked in [collection, OTHER] {
+        let root = test_root("recreate_crash_repack");
+        let image = test_root("recreate_crash_repack_image");
+        let db = Database::open(root.clone()).unwrap();
+        let pool = db.pool(ShardType::EventDag);
+        pool.put(&collection, &node(1), &data(b"record")).unwrap();
+        pool.put(&OTHER, &node(9), &data(b"record")).unwrap();
+        pool.force_index_checkpoint().unwrap();
+        pool.wait_for_checkpoint();
+        pool.delete_collection(&collection).unwrap();
+        pool.put(&collection, &node(3), &data(b"record")).unwrap();
+        pool.repack_collection_reachable(&repacked, |_, _| Vec::new())
+            .unwrap();
+        copy_tree(&root, &image);
+        pool.force_index_checkpoint().unwrap();
+        pool.wait_for_checkpoint();
+        drop(db);
+
+        for (label, root) in [("crashed", &image), ("closed", &root)] {
+            let label = format!("{label}, repacked {:x}", repacked[0]);
+            let ids = |get: &dyn Fn([u8; 16], u8) -> bool| {
+                assert!(get(OTHER, 9), "{label}: lost the unrelated record");
+                (1..=3)
+                    .filter(|id| get(collection, *id))
+                    .collect::<Vec<u8>>()
+            };
+            let store = PackfileStorage::open_read_only(root.join("mtpl-event")).unwrap();
+            assert_eq!(
+                ids(&|collection, id| store.get(&collection, &node(id)).unwrap().is_some()),
+                [3],
+                "{label}: read-only"
+            );
+            if label.starts_with("closed") {
+                assert_eq!(
+                    store.open_timings().unwrap().path,
+                    crate::packfile::storage::OpenPath::Checkpoint,
+                    "{label}"
+                );
+            }
+            drop(store);
+            let db = Database::open(root.clone()).unwrap();
+            assert_eq!(
+                ids(&|collection, id| {
+                    live_get(&db, ShardType::EventDag, collection, node(id)).is_some()
+                }),
+                [3],
+                "{label}: writer"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(image);
+    }
+}
+
+/// The same crash for a collection served from sorted runs, for the two opens
+/// that replay the WAL. A plain read-only open does not, and can still serve
+/// the deleted records from the run files.
+#[test]
+fn a_crash_after_recreating_a_run_backed_collection_hides_deleted_records() {
+    let collection = [0x73_u8; 16];
+    let policies = run_collection_policies(collection);
+    let mut wrong = Vec::new();
+    for sync_the_delete in [false, true] {
+        let root = test_root("recreate_crash_runs");
+        let image = test_root("recreate_crash_runs_image");
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        commit_run_puts(&db, collection, &[(1, b"deleted1"), (2, b"deleted2")]);
+        db.pool(ShardType::State).sync_all().unwrap();
+        db.pool(ShardType::State).force_index_checkpoint().unwrap();
+        db.pool(ShardType::State).wait_for_checkpoint();
+        let txn = db.begin_transaction();
+        txn.delete_collection(ShardType::State, collection).unwrap();
+        txn.commit().unwrap();
+        if sync_the_delete {
+            db.pool(ShardType::State).sync_all().unwrap();
+        }
+        commit_run_puts(&db, collection, &[(3, b"recreate")]);
+        copy_tree(&root, &image);
+        drop(db);
+
+        let mut check = |how: &str, get: &dyn Fn(u8) -> bool| {
+            let seen: Vec<u8> = (1..=3).filter(|id| get(*id)).collect();
+            if seen != [3] {
+                wrong.push(format!(
+                    "{how}, delete synced: {sync_the_delete}: saw {seen:?}"
+                ));
+            }
+        };
+        #[cfg(feature = "multi-reader")]
+        {
+            let worker = PackfileStorage::open_read_committed_shared_with_run_collection(
+                image.join("mtpl-state"),
+                image.join("wal.bin"),
+                ShardType::State,
+                &RuntimeConfig::default(),
+                crate::packfile::storage::RunCollectionConfig {
+                    collection_id: collection,
+                    value_len: 8,
+                },
+            )
+            .unwrap();
+            check("worker", &|id| {
+                worker.get_read_committed(&collection, &[node(id)]).unwrap()[0].is_some()
+            });
+        }
+        let db = Database::open_with_policies(image.clone(), policies).unwrap();
+        check("writer", &|id| {
+            live_get(&db, ShardType::State, collection, node(id)).is_some()
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(image);
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

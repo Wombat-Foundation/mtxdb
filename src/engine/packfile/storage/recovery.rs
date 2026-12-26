@@ -106,6 +106,33 @@ impl PackfileStorage {
         Some(index)
     }
 
+    /// Whether a recovered index or omitted-shard inventory places any record
+    /// of a recreated collection in a pack older than its generation fence.
+    fn names_deleted_records(
+        collections: &HashMap<[u8; 16], ArcSwap<CollectionGeneration>>,
+        omitted_shards: &[([u8; 16], PackId, u64, u64)],
+        generation_fences: &HashMap<[u8; 16], u32>,
+        shards: &ShardPool,
+        slots: &HashMap<PackId, u16>,
+    ) -> bool {
+        let below = |slot: u16, fence: u32| {
+            shards
+                .get_shard(slot)
+                .is_some_and(|shard| shard.creation_seq < fence)
+        };
+        generation_fences.iter().any(|(collection_id, &fence)| {
+            collections.get(collection_id).is_some_and(|generation| {
+                let slots = generation.load().index.slot_counts();
+                slots.keys().any(|&slot| below(slot, fence))
+            })
+        }) || omitted_shards.iter().any(|(collection_id, pack_id, _, _)| {
+            generation_fences
+                .get(collection_id)
+                .zip(slots.get(pack_id))
+                .is_some_and(|(&fence, &slot)| below(slot, fence))
+        })
+    }
+
     /// Fast-path index loading for `open_with_options`: build the
     /// per-collection state directly from the persisted-index checkpoint
     /// instead of rescanning every packfile.
@@ -149,6 +176,7 @@ impl PackfileStorage {
         shards: &ShardPool,
         open_shards: &[(u16, PackId, PathBuf, u64)],
         deleted_collections: &HashSet<[u8; 16]>,
+        generation_fences: &HashMap<[u8; 16], u32>,
         writable: bool,
         reload_mode: ReloadMode,
         index_config: crate::index::IndexConfig,
@@ -669,6 +697,20 @@ impl PackfileStorage {
                 }),
             );
             collection_order.push(collection_id);
+        }
+        // A recreated collection writes only to packs at or above its floor, so
+        // a record below the floor is from before the delete. The packs can
+        // still match such a checkpoint, because a new pack has no canonical
+        // name until its first sync.
+        if Self::names_deleted_records(
+            &scan_out.collections,
+            &omitted_inventory.shards,
+            generation_fences,
+            shards,
+            &pack_id_to_local_slot,
+        ) {
+            timings.checkpoint_reject = Some(CheckpointReject::BelowGenerationFence);
+            return None;
         }
         collection_order
             .sort_unstable_by_key(|id| (live_order.get(id).copied().unwrap_or(u64::MAX), *id));

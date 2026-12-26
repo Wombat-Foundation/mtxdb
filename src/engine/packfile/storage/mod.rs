@@ -145,6 +145,9 @@ pub enum CheckpointReject {
     /// Applying a delta-log frame or redo set onto a materialized index
     /// failed.
     IndexUpdateFailed,
+    /// The checkpoint names records of a collection from before it was deleted
+    /// and recreated.
+    BelowGenerationFence,
 }
 
 impl CheckpointReject {
@@ -159,6 +162,7 @@ impl CheckpointReject {
             Self::RedoLocatorUnverified => "redo record does not match its frame",
             Self::SlotRemapFailed => "checkpoint slot could not be mapped",
             Self::IndexUpdateFailed => "delta or redo update could not be applied",
+            Self::BelowGenerationFence => "checkpoint predates a collection's deletion",
         }
     }
 }

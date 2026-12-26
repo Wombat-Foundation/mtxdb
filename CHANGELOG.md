@@ -24,6 +24,10 @@
   direct and transactional deletes. Before, a power cut in between could bring
   part of the deleted collection back. Each delete costs one WAL sync, unless
   the WAL is already synced that far.
+- Opening a pool now rejects an index checkpoint from before a collection was
+  deleted and recreated, and scans the packs instead. Before, a crash soon after
+  the recreation could show the deleted records again: in read-only opens such
+  as `mtxdb get` and `export`, and in the writer itself when it had no WAL.
 - The reload of the ledger notices a same-length rewrite within one second.
 - `migrate-synapse` refuses a source pool with history and no ledger, and
   initializes every destination pool with a deletion ledger.
