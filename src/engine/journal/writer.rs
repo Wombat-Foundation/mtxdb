@@ -98,8 +98,6 @@ impl Journal {
     }
 
     /// Scan complete groups only through `end`, an absolute group boundary.
-    /// This keeps paged replay from reading and decoding later groups that do
-    /// not belong to the requested page.
     #[allow(clippy::verbose_file_reads)]
     pub(super) fn scan_read_only_range(
         path: impl AsRef<Path>,
@@ -818,30 +816,6 @@ impl Journal {
             .last()
             .map_or(FILE_HEADER_LEN as u64, |group| group.end_offset);
         directory_end == self.file_len
-    }
-
-    /// Absolute file offset where the group following `lsn` begins: the end of
-    /// the last directory group at or before `lsn`, or the file header when no
-    /// group precedes it. Used as a replay cursor's resume hint so a later page
-    /// reads only the appended tail.
-    pub(super) fn resume_offset_for(&self, lsn: u64) -> u64 {
-        self.groups
-            .partition_point(|group| group.last_lsn <= lsn)
-            .checked_sub(1)
-            .and_then(|index| self.groups.get(index))
-            .map_or(FILE_HEADER_LEN as u64, |group| group.end_offset)
-    }
-
-    /// Bytes a replay cursor pinned at `lsn` still needs: the retained suffix
-    /// beginning after the last group whose `last_lsn` is at or below `lsn`,
-    /// through the current end of the segment. The file header is excluded, and
-    /// a pin at or beyond the last group retains zero. Falls back to the whole
-    /// segment length when the directory cannot be trusted.
-    pub(super) fn retained_bytes_from(&self, lsn: u64) -> u64 {
-        if !self.directory_matches_file() {
-            return self.file_len;
-        }
-        self.file_len.saturating_sub(self.resume_offset_for(lsn))
     }
 
     /// The newest LSN through which a shared segment may be reclaimed, given

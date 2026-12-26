@@ -30,7 +30,7 @@ memmap2 = "0.9"
 fjall = "2.11.2"
 libmdbx = "0.6"
 base64 = "0.22"
-mtxdb = { path = "..", features = ["reconcile", "test-util", "multi-reader"] }
+mtxdb = { path = "..", features = ["test-util", "multi-reader"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 
 rusqlite = "0.32"
@@ -74,11 +74,6 @@ missing_assert_message = "warn"
 str_to_string = "warn"
 tests_outside_test_module = "warn"
 verbose_file_reads = "warn"
-
-[[bench]]
-name = "population_build"
-path = "population_build.rs"
-harness = false
 
 [[bench]]
 name = "storage"
@@ -151,12 +146,6 @@ name = "derived_runs_scale"
 path = "derived_runs_scale.rs"
 harness = false
 
-# Concurrent writers while a reader catches up through bounded WAL replay pages.
-[[bench]]
-name = "replay_paging"
-path = "replay_paging.rs"
-harness = false
-
 # Long-running writes and syncs against one shared WAL: the segment must stay bounded.
 [[bench]]
 name = "wal_steady_state"
@@ -209,7 +198,7 @@ name = "edge_codec_bench"
 path = "edge_codec_bench.rs"
 harness = false
 
-# Reclaim-trigger sweep with and without a held replay lease (synthetic, host-specific).
+# Reclaim-trigger sweep against one shared WAL (synthetic, host-specific).
 [[bench]]
 name = "reclaim_trigger_sweep"
 path = "reclaim_trigger_sweep.rs"

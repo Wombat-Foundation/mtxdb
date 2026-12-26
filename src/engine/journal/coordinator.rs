@@ -1,24 +1,21 @@
-//! The journal coordinator: durability waits, replay leases, and background commits.
+//! The journal coordinator: durability waits and background commits.
 //!
 //! The `JournalCoordinator` struct and its counters live in the parent module;
 //! this file holds its inherent impl block.
 
-use super::{
-    boundary_through, changes_since_force_untrusted, emergency_len_for_cap, io, marks_from_scan,
-    max_reclaim_trigger_for_cap, note_changes_since_full_scan, pool_extents, Arc, AtomicBool,
-    AtomicU64, BackgroundCommitter, BackgroundFailure, BackgroundState, ChangesWindow,
-    CollectionExpectation, CommitReceipt, CommittedGroup, Condvar, CoverageState, DurabilityStats,
-    DurabilityToken, DurableWaitTotals, Duration, GroupCommitConfig, GroupDirectoryStats, HashMap,
-    Journal, JournalChangesPage, JournalCoordinator, JournalCursor, JournalReplayLease,
-    JournalSyncTimings, LeasePin, Mutation, Mutex, MutexGuard, Ordering, Path, PathBuf,
-    PendingPromotion, PreSyncHook, PublishSignal, Reclaim, ReclaimStall, RecordExpectation,
-    RecordVersions, ReplayLeaseRegistry, ReplayPageStats, ReplayPageStatsAtomic, Scan,
-    SeededVersions, SegmentPosition, ShardType, SharedBoundary, StaleVersion, SyncCapture,
-    SyncInFlightGuard, Weak, CURSOR_EXPIRED_PREFIX, DURABILITY_WAIT_POLL, MAX_RECLAIM_TRIGGER_LEN,
-    RECLAIM_TRIGGER_LEN, REMEDIATING, SEGMENT_RECLAIMED_MESSAGE, SLOW_FSYNC_WARN,
-};
 #[cfg(test)]
-use super::{take_changes_since_before_read_hook, RewritePhase};
+use super::RewritePhase;
+use super::{
+    boundary_through, emergency_len_for_cap, io, marks_from_scan, max_reclaim_trigger_for_cap,
+    pool_extents, Arc, AtomicBool, AtomicU64, BackgroundCommitter, BackgroundFailure,
+    BackgroundState, CollectionExpectation, CommitReceipt, CommittedGroup, Condvar, CoverageState,
+    DurabilityStats, DurabilityToken, DurableWaitTotals, GroupCommitConfig, GroupDirectoryStats,
+    HashMap, Journal, JournalCoordinator, JournalSyncTimings, Mutation, Mutex, MutexGuard,
+    Ordering, Path, PathBuf, PendingPromotion, PreSyncHook, PublishSignal, Reclaim, ReclaimStall,
+    RecordExpectation, RecordVersions, Scan, SeededVersions, SegmentPosition, ShardType,
+    SharedBoundary, StaleVersion, SyncCapture, SyncInFlightGuard, Weak, DURABILITY_WAIT_POLL,
+    MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN, REMEDIATING, SLOW_FSYNC_WARN,
+};
 
 impl JournalCoordinator {
     /// Seed logical collection versions and per-record write LSNs from the
@@ -95,10 +92,7 @@ impl JournalCoordinator {
             visible_lsn: AtomicU64::new(committed_lsn),
             committed_lsn: AtomicU64::new(committed_lsn),
             reclaim_trigger_len: AtomicU64::new(RECLAIM_TRIGGER_LEN),
-            replay_lease_cap: AtomicU64::new(u64::MAX),
-            replay_leases_revoked: AtomicU64::new(0),
             reclaim_stall: Mutex::new(None),
-            replay_lease_stall: Mutex::new(None),
             coverage_epoch: AtomicU64::new(0),
             reclaim_stalls: AtomicU64::new(0),
             #[cfg(test)]
@@ -147,9 +141,6 @@ impl JournalCoordinator {
             commit_records: AtomicU64::new(0),
             max_commit_records: AtomicU64::new(0),
             publish_signal: std::sync::OnceLock::new(),
-            replay_leases: Arc::new(ReplayLeaseRegistry::default()),
-            next_replay_lease: AtomicU64::new(1),
-            replay_page_stats: ReplayPageStatsAtomic::default(),
         }
     }
 
@@ -171,18 +162,6 @@ impl JournalCoordinator {
     #[must_use]
     pub fn reclaimed_history_through(&self, pool: ShardType) -> u64 {
         self.journal.lock().reclaimed_history[pool.index()]
-    }
-
-    /// Snapshot cumulative replay paging path counters for this coordinator.
-    #[must_use]
-    pub fn replay_page_stats(&self) -> ReplayPageStats {
-        ReplayPageStats {
-            resumed_pages: self.replay_page_stats.resumed_pages.load(Ordering::Relaxed),
-            full_scan_fallbacks: self
-                .replay_page_stats
-                .full_scan_fallbacks
-                .load(Ordering::Relaxed),
-        }
     }
 
     /// Create and map the cross-process publish signal beside this
@@ -582,7 +561,6 @@ impl JournalCoordinator {
             let hooked_through = self.published_lsn();
             let had_hook = self.run_pre_sync_hook()?;
             let mut journal = self.journal.lock();
-            self.revoke_over_cap_leases(&journal);
             let boundary = {
                 let coverage = self.coverage.lock();
                 journal.shared_reclaim_boundary(&coverage.covered)
@@ -594,31 +572,13 @@ impl JournalCoordinator {
                         // it durable through an unhooked fsync.
                         return Ok(Some(journal.skipped_reclaim()));
                     }
-                    // Shared reclaim computes its own per-group/per-pool
-                    // boundary, so apply the replay floor after that decision
-                    // and before the segment rewrite. The lease is global to
-                    // this segment and therefore protects groups from every
-                    // pool, including groups whose pool coverage is complete.
-                    let replay_limit = self.replay_reclaim_limit(covered_lsn);
-                    let lease_limited = replay_limit < covered_lsn;
-                    let blocked_by = (!lease_limited).then_some(blocked_by).flatten();
-                    let reclaimed = journal.reclaim_through_with_blocker(replay_limit, blocked_by);
+                    let reclaimed = journal.reclaim_through_with_blocker(covered_lsn, blocked_by);
                     if reclaimed.is_ok() {
                         self.bump_publish_signal();
                     }
                     let reclaimed = reclaimed.map(Some);
-                    if lease_limited {
-                        self.record_replay_lease_outcome(&journal);
-                    } else {
-                        // A cut held back only by an active replay lease is not a
-                        // pool-coverage stall. Recording one would drive forced
-                        // checkpoints and warning logs for as long as a rebuild
-                        // pins its own window; the next reclaim after the lease
-                        // is dropped records the real outcome.
-                        let coverage = self.coverage.lock();
-                        self.record_reclaim_outcome(&journal, &coverage.covered);
-                        *self.replay_lease_stall.lock() = None;
-                    }
+                    let coverage = self.coverage.lock();
+                    self.record_reclaim_outcome(&journal, &coverage.covered);
                     return reclaimed;
                 }
                 SharedBoundary::NothingCovered => {
@@ -720,30 +680,6 @@ impl JournalCoordinator {
         }
     }
 
-    fn record_replay_lease_outcome(&self, journal: &Journal) {
-        let len = journal.file_len;
-        if len <= self.reclaim_trigger_len() {
-            *self.replay_lease_stall.lock() = None;
-            return;
-        }
-        let emergency = len >= emergency_len_for_cap(journal.segment_cap);
-        let mut stall = self.replay_lease_stall.lock();
-        let previous = *stall;
-        let grace_from = previous.map_or(len, |old| old.grace_from);
-        *stall = Some(ReclaimStall {
-            at_len: len,
-            coverage_epoch: self.coverage_epoch.load(Ordering::Acquire),
-            grace_from,
-            reported: previous.is_some_and(|old| old.reported) || emergency,
-        });
-        if emergency && !previous.is_some_and(|old| old.reported) {
-            crate::diagnostics::warn!(
-                "shared WAL reclaim is held by an active replay lease at {len} of {} bytes",
-                journal.segment_cap
-            );
-        }
-    }
-
     /// If a stalled reclaim has reached the emergency zone, make the pools
     /// holding it back checkpoint, except `caller`, which is mid-sync. Runs
     /// with no journal or persistence lock held, at most once per further
@@ -814,478 +750,6 @@ impl JournalCoordinator {
     #[must_use]
     pub fn committed_lsn(&self) -> u64 {
         self.committed_lsn.load(Ordering::Acquire)
-    }
-
-    /// Create a replay cursor at a materialized LSN for this journal.
-    ///
-    /// The caller must establish that the snapshot contains the records through
-    /// `lsn` before creating the cursor. The cursor is scoped to this journal
-    /// path and writer incarnation. It must be reacquired after a writer
-    /// restart; if reclaim has already removed required history,
-    /// [`Self::changes_since`] reports an expired-cursor error.
-    ///
-    /// # Errors
-    /// Returns `Unsupported` when no publish signal is installed.
-    pub(crate) fn replay_cursor(&self, lsn: u64) -> io::Result<JournalCursor> {
-        let signal = self.publish_signal().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "replay cursors require an installed publish signal",
-            )
-        })?;
-        let (base_lsn, resume_offset) = {
-            let journal = self.journal.lock();
-            (journal.base_lsn, journal.resume_offset_for(lsn))
-        };
-        Ok(JournalCursor {
-            path: self.path.clone(),
-            incarnation: signal.snapshot().0,
-            lsn,
-            base_lsn,
-            resume_offset,
-        })
-    }
-
-    /// Pin the journal history required by `cursor` until the returned lease
-    /// is dropped. The pin and reclaim share the `sync_lock` -> `journal` lock
-    /// order, so reclaim either observes this lease or completes first and
-    /// causes an explicit expired-cursor error here.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for a different segment, `Unsupported` without a
-    /// publish signal, `InvalidData` for a previous writer incarnation or
-    /// reclaimed history, and `Other` if lease IDs are exhausted.
-    pub(crate) fn pin_replay_cursor(
-        &self,
-        cursor: &JournalCursor,
-    ) -> io::Result<JournalReplayLease> {
-        if cursor.path != self.path {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "journal cursor belongs to a different segment",
-            ));
-        }
-        let signal = self.publish_signal().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "replay leases require an installed publish signal",
-            )
-        })?;
-
-        let _sync = self.sync_lock.lock();
-        let journal = self.journal.lock();
-        if signal.snapshot().0 != cursor.incarnation {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "journal cursor belongs to a previous writer incarnation",
-            ));
-        }
-        if cursor.lsn.saturating_add(1) < journal.base_lsn {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{CURSOR_EXPIRED_PREFIX}{}; retained history starts at {}",
-                    cursor.lsn, journal.base_lsn
-                ),
-            ));
-        }
-
-        let mut next = self.next_replay_lease.load(Ordering::Relaxed);
-        let id = loop {
-            let following = next
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("journal replay lease IDs exhausted"))?;
-            match self.next_replay_lease.compare_exchange_weak(
-                next,
-                following,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break next,
-                Err(observed) => next = observed,
-            }
-        };
-        self.replay_leases.pins.lock().insert(
-            id,
-            LeasePin {
-                lsn: cursor.lsn,
-                revoked: false,
-                created: std::time::Instant::now(),
-            },
-        );
-        Ok(JournalReplayLease {
-            registry: Arc::clone(&self.replay_leases),
-            id,
-        })
-    }
-
-    /// Highest LSN reclaim may pass without expiring an active replay cursor.
-    /// Revoked leases no longer constrain the cut.
-    fn replay_reclaim_limit(&self, covered_lsn: u64) -> u64 {
-        self.replay_leases
-            .pins
-            .lock()
-            .values()
-            .filter(|pin| !pin.revoked)
-            .map(|pin| pin.lsn)
-            .min()
-            .map_or(covered_lsn, |pin| covered_lsn.min(pin))
-    }
-
-    /// Set the optional cap, in bytes, on the history one replay lease may
-    /// retain. `None` keeps retention unlimited, matching `PostgreSQL`'s default
-    /// for `max_slot_wal_keep_size`. See `retained_bytes_from` for the measured
-    /// range and `revoke_over_cap_leases` for the selection.
-    pub(crate) fn configure_replay_lease_cap(&self, cap: Option<u64>) {
-        self.replay_lease_cap
-            .store(cap.unwrap_or(u64::MAX), Ordering::Relaxed);
-    }
-
-    /// Replay leases revoked by the retention cap.
-    #[must_use]
-    pub fn replay_leases_revoked(&self) -> u64 {
-        self.replay_leases_revoked.load(Ordering::Relaxed)
-    }
-
-    /// Number of replay leases currently pinning history.
-    #[must_use]
-    pub fn replay_lease_count(&self) -> usize {
-        self.replay_leases
-            .pins
-            .lock()
-            .values()
-            .filter(|pin| !pin.revoked)
-            .count()
-    }
-
-    /// Oldest pinned LSN among active replay leases, or `None` when none are
-    /// active.
-    #[must_use]
-    pub fn oldest_replay_lease_lsn(&self) -> Option<u64> {
-        self.replay_leases
-            .pins
-            .lock()
-            .values()
-            .filter(|pin| !pin.revoked)
-            .map(|pin| pin.lsn)
-            .min()
-    }
-
-    /// Bytes an active replay lease currently prevents reclaiming, measured
-    /// from the oldest pin to the end of the segment. `None` when no lease is
-    /// active.
-    #[must_use]
-    pub fn replay_lease_lag_bytes(&self) -> Option<u64> {
-        let journal = self.journal.lock();
-        let oldest = self.oldest_replay_lease_lsn()?;
-        Some(journal.retained_bytes_from(oldest))
-    }
-
-    /// Age of the oldest active replay lease, or `None` when none are active.
-    #[must_use]
-    pub fn oldest_replay_lease_age(&self) -> Option<Duration> {
-        self.replay_leases
-            .pins
-            .lock()
-            .values()
-            .filter(|pin| !pin.revoked)
-            .map(|pin| pin.created.elapsed())
-            .max()
-    }
-
-    /// Revoke every active lease whose retained suffix exceeds `cap`. Each
-    /// lease is measured independently from its own pin, so a newer lease can
-    /// survive while an older one is revoked. A lease retaining exactly `cap`
-    /// is kept. Runs with the journal lock held, so it sees a stable segment
-    /// length and shares the reclaim lock order `journal -> pins`.
-    fn revoke_over_cap_leases(&self, journal: &Journal) {
-        let cap = self.replay_lease_cap.load(Ordering::Relaxed);
-        if cap == u64::MAX {
-            return;
-        }
-        let mut pins = self.replay_leases.pins.lock();
-        for pin in pins.values_mut() {
-            if pin.revoked || journal.retained_bytes_from(pin.lsn) <= cap {
-                continue;
-            }
-            pin.revoked = true;
-            self.replay_leases_revoked.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Read a bounded page of complete, durable groups after `cursor`.
-    ///
-    /// Pages preserve group boundaries and journal order. The durable horizon
-    /// is sampled before the segment is read and returned as
-    /// [`JournalChangesPage::horizon_lsn`]: `has_more` and the returned groups
-    /// are complete with respect to that horizon, so a group that becomes
-    /// durable after the sample is never silently skipped. Reclaim is allowed
-    /// to remove history; if it has advanced past the cursor, this returns an
-    /// `InvalidData` error so the caller can discard its partial rebuild and
-    /// take a fresh snapshot. This method does not retain a lease across page
-    /// calls. Hold a [`JournalReplayLease`] from the snapshot cursor while
-    /// paging if reclaim must not expire it during a long replay.
-    ///
-    /// `limit` bounds the number of groups, not entries or bytes. Shared-journal
-    /// pages include all pools and collections; callers filter the entries
-    /// they need.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for a foreign cursor or zero page size,
-    /// `Unsupported` without a publish signal, and `InvalidData` when the writer
-    /// incarnation differs, required history has been reclaimed, or reclaim
-    /// changes the segment's base LSN during the read. A concurrent reclaim
-    /// may allow retrying the same cursor if its history remains available.
-    /// Also propagates segment I/O and validation errors.
-    pub fn changes_since(
-        &self,
-        cursor: &JournalCursor,
-        limit: usize,
-    ) -> io::Result<JournalChangesPage> {
-        self.validate_changes_request(cursor, limit)?;
-        let incarnation = self.replay_incarnation(cursor)?;
-
-        // Sample the durable high-water mark *before* reading the WAL. A group
-        // at or below it was appended and fsynced before this read, so the tail
-        // scan below cannot miss it. Sampling after the read could include a
-        // group appended in between that the scan never saw, letting the page
-        // report `has_more == false` with a durable group outstanding.
-        let durable_lsn = self.committed_lsn();
-
-        // Capture the directory boundary and the byte offset needed for at most
-        // `limit + 1` durable groups. The extra group determines `has_more`.
-        // Holding the journal lock makes these offsets consistent with reclaim
-        // and append; the actual I/O happens after releasing it.
-        let window = self.changes_window(cursor, limit, durable_lsn)?;
-
-        // A test can force a commit after the horizon and byte range are fixed
-        // but before the WAL is read. That group belongs to a later pass.
-        #[cfg(test)]
-        if let Some(hook) = take_changes_since_before_read_hook() {
-            hook();
-        }
-
-        let (scan, resumed) = self.scan_changes(cursor, &window)?;
-        self.validate_changes_scan(cursor, incarnation, &window, &scan)?;
-        if resumed {
-            self.replay_page_stats
-                .resumed_pages
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(self.changes_page(cursor, incarnation, durable_lsn, limit, scan))
-    }
-
-    /// Validate a [`Self::changes_since`] request's cursor and page size.
-    fn validate_changes_request(&self, cursor: &JournalCursor, limit: usize) -> io::Result<()> {
-        if cursor.path != self.path {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "journal cursor belongs to a different segment",
-            ));
-        }
-        if limit == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "journal changes page size must be nonzero",
-            ));
-        }
-        Ok(())
-    }
-
-    /// The writer incarnation a [`Self::changes_since`] cursor must match, or an
-    /// error when no publish signal is installed or the cursor is from a
-    /// previous writer.
-    fn replay_incarnation(&self, cursor: &JournalCursor) -> io::Result<u64> {
-        let signal = self.publish_signal().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "replay requires an installed publish signal",
-            )
-        })?;
-        let incarnation = signal.snapshot().0;
-        if cursor.incarnation != incarnation {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "journal cursor belongs to a previous writer incarnation",
-            ));
-        }
-        Ok(incarnation)
-    }
-
-    /// Capture the [`ChangesWindow`] for a page: the directory-derived byte
-    /// range through at most `limit + 1` durable groups, the base LSN to guard
-    /// against a concurrent reclaim, and whether the in-memory directory
-    /// matched the file.
-    fn changes_window(
-        &self,
-        cursor: &JournalCursor,
-        limit: usize,
-        durable_lsn: u64,
-    ) -> io::Result<ChangesWindow> {
-        let journal = self.journal.lock();
-        if cursor.lsn.saturating_add(1) < journal.base_lsn {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{CURSOR_EXPIRED_PREFIX}{}; retained history starts at {}",
-                    cursor.lsn, journal.base_lsn
-                ),
-            ));
-        }
-        let first = journal
-            .groups
-            .partition_point(|group| group.last_lsn <= cursor.lsn);
-        let mut durable_groups = journal
-            .groups
-            .iter()
-            .skip(first)
-            .take_while(|group| group.last_lsn <= durable_lsn);
-        let last_durable_group = durable_groups.by_ref().take(limit.saturating_add(1)).last();
-        let end = last_durable_group
-            .as_ref()
-            .map_or(cursor.resume_offset, |group| group.end_offset);
-        let expected_lsn = journal
-            .groups
-            .get(first)
-            .map_or(journal.next_lsn, |group| group.first_lsn);
-        Ok(ChangesWindow {
-            base_lsn: journal.base_lsn,
-            end,
-            expected_lsn,
-            has_durable_group: last_durable_group.is_some(),
-            directory_trusted: journal.directory_matches_file() && !changes_since_force_untrusted(),
-        })
-    }
-
-    /// Read the segment region a [`Self::changes_since`] page needs, resuming at
-    /// the cursor's own byte offset so the retained prefix is never re-decoded.
-    /// The directory only caps the read; when it is untrusted the read runs to
-    /// the end of the segment.
-    ///
-    /// A resume offset is invalidated by a reclaim rewrite, a replacement, or a
-    /// rotation. Any failure therefore falls back to a full scan, and
-    /// [`Self::validate_changes_scan`] decides whether the cursor survived.
-    fn scan_changes(
-        &self,
-        cursor: &JournalCursor,
-        window: &ChangesWindow,
-    ) -> io::Result<(Scan, bool)> {
-        let end = if window.directory_trusted {
-            window.end
-        } else {
-            u64::MAX
-        };
-        // A reclaim rewrites the retained prefix, moving every surviving group,
-        // so the cursor's offset can point past the new end. That read succeeds
-        // with no groups even though the window says groups follow; treat it as
-        // invalid and rebuild. An empty read is otherwise trusted when the
-        // window itself holds no group past the offset, or when the read stopped
-        // exactly at the cursor's offset with the segment base unchanged — a
-        // legitimately idle tail rather than a moved one.
-        if let Ok(scan) = Journal::scan_read_only_range(
-            &self.path,
-            cursor.resume_offset,
-            end,
-            window.expected_lsn,
-        ) {
-            let idle_tail =
-                scan.valid_len == cursor.resume_offset && scan.base_lsn == cursor.base_lsn;
-            if !scan.groups.is_empty()
-                || (!window.has_durable_group && end == cursor.resume_offset)
-                || idle_tail
-            {
-                return Ok((scan, true));
-            }
-        }
-        self.replay_page_stats
-            .full_scan_fallbacks
-            .fetch_add(1, Ordering::Relaxed);
-        note_changes_since_full_scan();
-        Journal::scan_read_only(&self.path).map(|scan| (scan, false))
-    }
-
-    /// Re-check the writer incarnation and the reclaim guard after the WAL read,
-    /// so a restart or in-place reclaim between capture and read is not mistaken
-    /// for stable history.
-    fn validate_changes_scan(
-        &self,
-        cursor: &JournalCursor,
-        incarnation: u64,
-        window: &ChangesWindow,
-        scan: &Scan,
-    ) -> io::Result<()> {
-        let signal = self.publish_signal().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "replay requires an installed publish signal",
-            )
-        })?;
-        if signal.snapshot().0 != incarnation {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "journal writer restarted while reading changes",
-            ));
-        }
-        if scan.base_lsn != window.base_lsn {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                SEGMENT_RECLAIMED_MESSAGE,
-            ));
-        }
-        if cursor.lsn.saturating_add(1) < scan.base_lsn {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{CURSOR_EXPIRED_PREFIX}{}; retained history starts at {}",
-                    cursor.lsn, scan.base_lsn
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Select the durable groups after `cursor` into a page capped at `limit`,
-    /// and derive the next cursor and `has_more` from one extra group.
-    fn changes_page(
-        &self,
-        cursor: &JournalCursor,
-        incarnation: u64,
-        durable_lsn: u64,
-        limit: usize,
-        scan: Scan,
-    ) -> JournalChangesPage {
-        let base_lsn = scan.base_lsn;
-        let mut following = scan
-            .groups
-            .into_iter()
-            .zip(scan.group_ends)
-            .filter(|(group, _)| group.last_lsn > cursor.lsn && group.last_lsn <= durable_lsn);
-        let mut selected = Vec::new();
-        let mut resume_offset = cursor.resume_offset;
-        while selected.len() < limit {
-            match following.next() {
-                Some((group, end)) => {
-                    resume_offset = end;
-                    selected.push(group);
-                }
-                None => break,
-            }
-        }
-        let has_more = following.next().is_some();
-        let through_lsn = selected.last().map_or(cursor.lsn, |group| group.last_lsn);
-        JournalChangesPage {
-            groups: selected,
-            next_cursor: JournalCursor {
-                path: self.path.clone(),
-                incarnation,
-                lsn: through_lsn,
-                base_lsn,
-                resume_offset,
-            },
-            through_lsn,
-            has_more,
-            horizon_lsn: durable_lsn,
-        }
     }
 
     /// Path of the journal segment used by this coordinator.
@@ -2041,10 +1505,6 @@ impl JournalCoordinator {
     /// Whether a stalled reclaim (if there is one) still lets `pool`'s sync
     /// force a checkpoint at segment length `len`.
     fn stall_permits_forcing(&self, len: u64, pool: Option<ShardType>) -> bool {
-        if let Some(stall) = *self.replay_lease_stall.lock() {
-            return self.coverage_epoch.load(Ordering::Acquire) != stall.coverage_epoch
-                || len >= stall.at_len.saturating_add(self.reclaim_retry_growth());
-        }
         let Some(stall) = *self.reclaim_stall.lock() else {
             return true;
         };
@@ -2556,9 +2016,7 @@ impl JournalCoordinator {
     /// Intended to run after a checkpoint durably records that LSN as applied,
     /// so it reclaims only data the packfiles already represent. Published
     /// groups are already appended; [`Self::sync_through`] makes them durable.
-    /// Numbering is preserved across the rewrite. Active replay leases may
-    /// reduce the reclaim boundary below
-    /// `covered_lsn`.
+    /// Numbering is preserved across the rewrite.
     ///
     /// # Errors
     /// Returns `InvalidInput` if the effective reclaim boundary reaches an LSN
@@ -2575,13 +2033,11 @@ impl JournalCoordinator {
         let hooked_through = self.published_lsn();
         let had_hook = self.run_pre_sync_hook()?;
         let mut journal = self.journal.lock();
-        self.revoke_over_cap_leases(&journal);
         self.run_reclaim_hook();
         if had_hook && journal.next_lsn.saturating_sub(1) > hooked_through {
             return Ok(journal.skipped_reclaim());
         }
-        let replay_limit = self.replay_reclaim_limit(covered_lsn);
-        let reclaim = journal.reclaim_through(replay_limit)?;
+        let reclaim = journal.reclaim_through(covered_lsn)?;
         // The rewrite replaced the segment inode and moved its base LSN without
         // necessarily publishing a group. Advance the signal so a gated reader
         // rescans and detects the base jump instead of serving an index older
@@ -2601,16 +2057,11 @@ impl JournalCoordinator {
         let hooked_through = self.published_lsn();
         let had_hook = self.run_pre_sync_hook()?;
         let mut journal = self.journal.lock();
-        self.revoke_over_cap_leases(&journal);
         self.run_reclaim_hook();
         if had_hook && journal.next_lsn.saturating_sub(1) > hooked_through {
             return Ok(journal.skipped_reclaim());
         }
-        let replay_limit = self.replay_reclaim_limit(covered_lsn);
-        let blocked_by = (replay_limit == covered_lsn)
-            .then_some(blocked_by)
-            .flatten();
-        let reclaim = journal.reclaim_through_with_blocker(replay_limit, blocked_by)?;
+        let reclaim = journal.reclaim_through_with_blocker(covered_lsn, blocked_by)?;
         // See [`Self::reclaim_through`]: a reader gated on the signal must be
         // forced to rescan after the segment is rewritten in place.
         self.bump_publish_signal();

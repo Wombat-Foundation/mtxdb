@@ -150,10 +150,6 @@ pub mod ordered_index;
 /// On-disk packfile format and the storage engine built on top of it.
 #[path = "engine/packfile/mod.rs"]
 pub mod packfile;
-/// A room's reconciliation population, pinned from the owner log.
-#[cfg(feature = "reconcile")]
-#[path = "graph/population.rs"]
-pub mod population;
 /// Per-record retention, durability, and ordering policy.
 #[path = "engine/record_class.rs"]
 pub mod record_class;
@@ -212,10 +208,6 @@ mod test_hamt_store;
 #[cfg(test)]
 #[path = "graph/test_logical_head.rs"]
 mod test_logical_head;
-#[cfg(test)]
-#[cfg(feature = "reconcile")]
-#[path = "graph/test_population.rs"]
-mod test_population;
 #[path = "matrix/test_room_auth.rs"]
 mod test_room_auth;
 #[path = "matrix/test_room_flag.rs"]
@@ -248,9 +240,7 @@ pub use interop::{
     VERDICT_VERSION,
 };
 pub use journal::SharedWalLock;
-pub use journal::{
-    CollectionExpectation, ReplayLeaseRevoked, StagedLookup, TxnStage, TxnStageState,
-};
+pub use journal::{CollectionExpectation, StagedLookup, TxnStage, TxnStageState};
 pub use journal::{
     DurabilityStats, DurabilityToken, DurableWaitLatency, GroupCommitConfig, GroupDirectoryStats,
 };
@@ -283,8 +273,6 @@ pub use record_class::{Durability, OrderingPolicy, RecordClass, Retention};
 /// [`hamt_store`] persists these trees in mtxdb collections, and
 /// [`state_hamt`] is the Matrix room-state layer on top.
 pub use rezzy::hamt;
-#[cfg(feature = "reconcile")]
-pub use rezzy_recon as recon;
 pub use room_flag::{
     flag_chunk_node_id, Flag, FlagChange, FlagQuery, RoomFlagIndex, CHUNK_CAPACITY, FLAG_META_ID,
     FLAG_META_MAGIC, FLAG_META_VERSION,

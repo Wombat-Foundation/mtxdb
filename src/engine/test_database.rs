@@ -2200,17 +2200,13 @@ fn versioned_transaction_read_rejects_stale_commit_and_retries() {
         .pool(pool)
         .get_with_collection_version(&collection, &[key])
         .unwrap();
-    let (scan, _cursor, lease) = db
-        .pool(pool)
-        .scan_collection_at_snapshot(&collection)
-        .unwrap();
+    let scan = db.pool(pool).scan_collection(&collection).unwrap();
     let scanned = scan.collect::<Result<Vec<_>, _>>().unwrap();
     assert!(!scanned.is_empty(), "value should not be empty");
     assert!(db
         .pool(pool)
         .recheck_collection_version(&collection, scan_version)
         .unwrap());
-    drop(lease);
 
     let later = db.begin_transaction();
     later
@@ -6210,33 +6206,6 @@ fn a_run_backed_scan_includes_a_published_unapplied_group() {
     let expected = expected_scan(&[(5, b"reborn!!")]);
     assert_eq!(during, expected, "while the delete waits");
     assert_eq!(after, expected, "once the delete is applied");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A replay cursor sits at pack coverage and the runs hold later writes, so
-/// neither snapshot scan can serve a run-backed collection yet.
-#[test]
-fn snapshot_scans_refuse_a_run_backed_collection() {
-    let root = test_root("run_scan_snapshot");
-    let collection = [0x4f; 16];
-    let packed = [0x50; 16];
-    let db =
-        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
-    commit_run_puts(&db, collection, &[(1, b"in-runs!")]);
-    commit_run_puts(&db, packed, &[(1, b"in-packs")]);
-    let pool = db.pool(ShardType::State);
-    assert!(matches!(
-        pool.scan_collection_at_snapshot(&collection),
-        Err(crate::storage::StorageError::Unsupported(_))
-    ));
-    assert!(matches!(
-        pool.scan_collections_at_snapshot(&[packed, collection]),
-        Err(crate::storage::StorageError::Unsupported(_))
-    ));
-    let (scan, _cursor, _lease) = pool.scan_collection_at_snapshot(&packed).unwrap();
-    assert_eq!(scan.count(), 1, "a pack collection still scans");
-    assert_eq!(scanned(&db, packed), expected_scan(&[(1, b"in-packs")]));
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -117,18 +117,13 @@ test-util = []
 # Cross-process read-committed workers. Always available: `Database`, the
 # shared WAL, transactions, record-version compare-and-set and recovery, the
 # in-process read journal and `open_read_committed` for read-only use, and the
-# writer's publish signal and replay cursors (single-process repack uses them).
+# writer's publish signal.
 # This feature adds only the API for attaching another OS process to a live
 # shared WAL (`PackfileStorage::open_read_committed_shared` and
 # `enable_read_journal_shared`) and the process-level tests. It never swaps in
 # different behavior: without it those APIs are simply absent, and there are no
 # alternate CAS or version paths.
 multi-reader = []
-
-# MSC4521 set reconciliation over the persisted event population (owner log,
-# sorted runs, resident kernel): element hashing, kernels and the `Population`
-# trait come from `rezzy-recon`. Off by default.
-reconcile = []
 
 [dependencies]
 arc-swap = "1"

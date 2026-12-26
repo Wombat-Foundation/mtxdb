@@ -21,8 +21,8 @@ use crate::index::table::BucketUndo;
 use crate::index::{BucketIndex, InsertError};
 use crate::journal::pool_tag;
 use crate::journal::{
-    pool_from_tag, DurabilityToken, GroupCommitConfig, Journal, JournalCoordinator, JournalCursor,
-    JournalReplayLease, Mutation as JournalMutation, TXN_STAGE_PUT_OVERHEAD_BYTES,
+    pool_from_tag, DurabilityToken, GroupCommitConfig, Journal, JournalCoordinator,
+    Mutation as JournalMutation, TXN_STAGE_PUT_OVERHEAD_BYTES,
 };
 use crate::packfile::{self, FrameMetadata, PackId, Record};
 use crate::shard;
@@ -1063,13 +1063,6 @@ struct ScanLocator {
     slot: u16,
 }
 
-type PreparedCollectionScan = (
-    [u8; 16],
-    Option<Arc<CollectionGeneration>>,
-    Vec<(u16, Arc<Shard>)>,
-    Vec<(u64, packfile::PackfileScanner)>,
-);
-
 impl StreamingOpenScan {
     fn new(collection_order: Vec<[u8; 16]>, omitted_index_collections: &HashSet<[u8; 16]>) -> Self {
         let known_collections = collection_order.iter().copied().collect();
@@ -1887,13 +1880,6 @@ pub struct CollectionScan<'a> {
     pending: std::vec::IntoIter<ScanWork>,
 }
 
-/// One collection's replayable scan, paired with the collection it came from.
-///
-/// [`PackfileStorage::scan_collections_at_snapshot`] returns one of these per
-/// requested collection so a caller can match a scan to its collection without
-/// relying on input order.
-pub type CollectionScanPair<'a> = ([u8; 16], CollectionScan<'a>);
-
 /// One pending emission for a [`CollectionScan`]: either locators to resolve
 /// lazily through the pinned generation, or an overlay payload the durable
 /// index does not yet contain.
@@ -2384,11 +2370,6 @@ pub struct PackfileStorage {
     /// swapped in, so a test can hold recovery inside that window.
     #[cfg(test)]
     recovery_pause_hook: parking_lot::Mutex<TestPauseHook>,
-    /// Test-only pause after replay boundary/lease capture and before the
-    /// pack walk, used to prove transaction activation is no longer serialized
-    /// with the long scan phase.
-    #[cfg(test)]
-    replay_snapshot_hook: parking_lot::Mutex<TestPauseHook>,
     /// Test-only pause after an omitted frame is appended but before its shard
     /// ownership is recorded, exercising the delta snapshot lock boundary.
     #[cfg(test)]
@@ -3068,7 +3049,9 @@ impl PackfileStorage {
         })
     }
 
-    /// Collection IDs currently known to this engine, sorted for deterministic output.
+    /// Collection IDs in this handle's index, sorted for deterministic output.
+    /// The WAL overlay is not consulted, so a read-committed worker does not
+    /// list a collection that so far exists only in the WAL.
     pub fn collection_ids(&self) -> Vec<[u8; 16]> {
         let mut ids: Vec<[u8; 16]> = self.collections_read().keys().copied().collect();
         ids.sort_unstable();
@@ -3431,7 +3414,7 @@ impl PackfileStorage {
     /// Scan every open shard once and build deduplicated record maps for the
     /// requested collections. This is the batch counterpart to `scan_collection_records`:
     /// a shard-compaction preflight must not reread the same packfile once per
-    /// collection in its closure.
+    /// collection in its closure. It reads the packs only, never the WAL overlay.
     fn scan_collection_record_maps(
         &self,
         collection_ids: &[[u8; 16]],
@@ -7031,6 +7014,11 @@ impl PackfileStorage {
     /// fails closed on errors. New callers that need to distinguish absence
     /// from storage failure should use this method.
     ///
+    /// The WAL overlay is consulted only while a transaction in this process
+    /// is being applied. A read-only worker answers from its index, so it can
+    /// miss a newer creation or deletion; [`Self::try_collection_len`] includes
+    /// both.
+    ///
     /// # Errors
     /// Returns a storage or journal-overlay error when the authoritative
     /// read-committed lookup cannot be completed.
@@ -8960,12 +8948,6 @@ impl PackfileStorage {
             read_refresh_sleep_micros: self.read_refresh_sleep_micros.load(Ordering::Relaxed),
             sidecar_writes: self.sidecar_writes.load(Ordering::Relaxed),
             sync_calls: self.sync_calls.load(Ordering::Relaxed),
-            replay_pages_resumed: self
-                .journal()
-                .map_or(0, |journal| journal.replay_page_stats().resumed_pages),
-            replay_full_scans: self
-                .journal()
-                .map_or(0, |journal| journal.replay_page_stats().full_scan_fallbacks),
             get_latency: self.operation_timings.get.snapshot(),
             get_many_latency: self.operation_timings.get_many.snapshot(),
             get_many_with_refresh_latency: self.operation_timings.get_many_with_refresh.snapshot(),
@@ -9311,15 +9293,6 @@ pub struct RuntimeStats {
     pub sidecar_writes: u64,
     /// `sync`/`sync_all` calls.
     pub sync_calls: u64,
-    /// Replay pages served from a cursor's resume offset by this store's
-    /// journal coordinator. Coordinator-owned lifetime total; shared-WAL
-    /// stores report the same aggregate counters and `reset_stats` does not
-    /// reset them.
-    pub replay_pages_resumed: u64,
-    /// Replay pages that fell back to scanning the retained segment from its
-    /// header. Coordinator-owned lifetime total; shared-WAL stores report the
-    /// same aggregate counters and `reset_stats` does not reset them.
-    pub replay_full_scans: u64,
     /// Opt-in wall-clock latency for single-record reads.
     pub get_latency: OperationLatency,
     /// Opt-in wall-clock latency for batched reads.
@@ -9724,8 +9697,6 @@ impl Default for RuntimeStats {
             read_refresh_sleep_micros: 0,
             sidecar_writes: 0,
             sync_calls: 0,
-            replay_pages_resumed: 0,
-            replay_full_scans: 0,
             get_latency: OperationLatency::default(),
             get_many_latency: OperationLatency::default(),
             get_many_with_refresh_latency: OperationLatency::default(),

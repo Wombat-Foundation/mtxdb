@@ -82,7 +82,8 @@ impl PackfileStorage {
         Ok(stats)
     }
 
-    /// The keys whose newest version is a removal marker, sorted.
+    /// The keys whose newest version is a removal marker, sorted. Like
+    /// [`Self::removal_stats`], it looks at the packs only.
     ///
     /// # Errors
     /// As [`Self::removal_stats`].

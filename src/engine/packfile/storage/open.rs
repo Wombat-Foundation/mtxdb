@@ -1114,8 +1114,6 @@ impl PackfileStorage {
             #[cfg(test)]
             recovery_pause_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
-            replay_snapshot_hook: parking_lot::Mutex::new(None),
-            #[cfg(test)]
             omitted_append_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
             delta_snapshot_lock_hook: parking_lot::Mutex::new(None),

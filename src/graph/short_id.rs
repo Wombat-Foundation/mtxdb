@@ -74,8 +74,8 @@ pub struct BatchEvent<'a> {
     /// key is recorded as an owner (its owner bit goes false -> true) the
     /// payload is appended to the owner log under the next sequence number;
     /// recording the same owner again, in this batch or later, appends
-    /// nothing. The payload is opaque here (for populations, the element
-    /// hashes). The same owner twice in a batch must carry the same payload.
+    /// nothing. The payload is opaque here (for example, element hashes). The
+    /// same owner twice in a batch must carry the same payload.
     pub owner_payload: Option<&'a [u8]>,
 }
 
@@ -259,7 +259,7 @@ pub struct OwnerLogEntry {
     pub seq: u32,
     /// The owner's short id.
     pub short_id: u32,
-    /// The caller's opaque payload (for populations, the element hashes).
+    /// The caller's opaque payload (for example, element hashes).
     pub payload: Vec<u8>,
 }
 
@@ -720,32 +720,8 @@ impl ShortIdIndex {
         for epoch in 0..=counters.log_epoch {
             txn.delete_collection(self.log_pool, self.owner_log_collection(epoch))?;
         }
-        self.stage_population_purge(txn, &counters)?;
         txn.delete_collection(self.pool, self.collection_id)?;
         Ok(())
-    }
-
-    /// Without `reconcile` nothing writes runs, so there is nothing to drop.
-    #[cfg(not(feature = "reconcile"))]
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    fn stage_population_purge(
-        &self,
-        _txn: &DatabaseTransaction<'_>,
-        _counters: &ScopeCounters,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    /// Without `reconcile` nothing writes manifests, so there is nothing to
-    /// check.
-    #[cfg(not(feature = "reconcile"))]
-    #[allow(clippy::unused_self)]
-    fn verify_manifest(
-        &self,
-        _txn: &DatabaseTransaction<'_>,
-        _counters: &ScopeCounters,
-        _problems: &mut [String],
-    ) {
     }
 
     /// Check the scope's invariants: every id below the counter has a reverse
@@ -817,7 +793,6 @@ impl ShortIdIndex {
             }
         }
         self.verify_owner_log(txn, counters, &mut report)?;
-        self.verify_manifest(txn, &counters, &mut report.problems);
         report.owners_checked = owner_bits;
         if owner_bits != counters.next_owner_seq.saturating_sub(1) {
             report.problems.push(format!(
@@ -829,8 +804,7 @@ impl ShortIdIndex {
     }
 
     /// The current owner-log generation: every entry exists, decodes, and names
-    /// a distinct id whose forward record carries the owner bit. Older
-    /// generations were folded into runs and are checked against them.
+    /// a distinct id whose forward record carries the owner bit.
     fn verify_owner_log(
         &self,
         txn: &DatabaseTransaction<'_>,
@@ -951,7 +925,7 @@ impl ShortIdIndex {
                 // the owner bit goes false -> true, in the same CAS as the
                 // forward record that carries the bit. A second record of the
                 // same owner (a replay, a re-fetch) finds the bit set and
-                // stages nothing, so the population toggle cannot undo itself.
+                // stages nothing, so recording it twice cannot undo itself.
                 if let Some(payload) = payload {
                     if !forward.owner && flipped.insert(forward.short_id) {
                         Self::stage_owner(

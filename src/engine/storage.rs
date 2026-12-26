@@ -411,6 +411,10 @@ pub trait StorageEngine: Send + Sync {
 
     /// Return live record IDs without materializing their payloads.
     ///
+    /// The packfile engine lists what its packs hold and does not consult the
+    /// WAL overlay, so a read-committed worker can miss newer commits here. Use
+    /// [`crate::PackfileStorage::scan_collection`] to include them.
+    ///
     /// # Errors
     /// Returns an error when the backend cannot enumerate a consistent
     /// collection snapshot.

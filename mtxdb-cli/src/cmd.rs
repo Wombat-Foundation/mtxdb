@@ -18528,18 +18528,6 @@ fn cmd_reclaim_wal(cli: &Cli) -> anyhow::Result<()> {
     if !blockers.is_empty() {
         println!("  reclaim still blocked by pools: {blockers:?}");
     }
-    if coordinator.replay_lease_count() > 0 {
-        println!(
-            "  replay leases: {} active, oldest LSN {}, lag {} bytes",
-            coordinator.replay_lease_count(),
-            coordinator
-                .oldest_replay_lease_lsn()
-                .map_or_else(|| "none".to_owned(), |lsn| lsn.to_string()),
-            coordinator
-                .replay_lease_lag_bytes()
-                .map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string())
-        );
-    }
 
     let coverage: Vec<String> = ShardType::ALL
         .iter()
