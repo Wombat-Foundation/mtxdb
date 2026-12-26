@@ -63,6 +63,17 @@ const FORWARD_OWNER: u8 = 0b01;
 /// Maximum optimistic-retry rounds before a stale read is returned.
 pub(crate) const MAX_ATTEMPTS: usize = 64;
 
+/// Number of lock stripes guarding short-ID allocation.
+const ALLOCATION_LOCK_STRIPES: usize = 256;
+/// Mask selecting a stripe from the scope hash (stripes are a power of two).
+const ALLOCATION_LOCK_MASK: usize = ALLOCATION_LOCK_STRIPES.wrapping_sub(1);
+
+// Bound memory use while serializing competing allocators for the same scope.
+// Hash collisions may also serialize unrelated scopes; transactional checks
+// remain necessary for writers that do not go through this allocation path.
+static ALLOCATION_LOCKS: [parking_lot::Mutex<()>; ALLOCATION_LOCK_STRIPES] =
+    [const { parking_lot::Mutex::new(()) }; ALLOCATION_LOCK_STRIPES];
+
 /// One event of a [`ShortIdIndex::record_events`](crate::short_id::ShortIdIndex::record_events)
 /// batch: an owner key and its optional owner-log payload.
 #[derive(Debug, Clone, Copy)]
@@ -861,6 +872,14 @@ impl ShortIdIndex {
         keys: &[&[u8]],
         owners: &HashMap<&[u8], &[u8]>,
     ) -> Result<Vec<u32>, StorageError> {
+        let stripe = self
+            .collection_id
+            .iter()
+            .fold(self.pool.index(), |hash, byte| {
+                hash.wrapping_mul(31).wrapping_add(usize::from(*byte))
+            })
+            & ALLOCATION_LOCK_MASK;
+        let _allocation_guard = ALLOCATION_LOCKS[stripe].lock();
         let mut last = None;
         for _ in 0..MAX_ATTEMPTS {
             let txn = db.begin_transaction();

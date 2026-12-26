@@ -115,11 +115,7 @@ fn concurrent_allocators_never_share_or_duplicate_ids() {
                     for round in 0..20 {
                         // Overlapping keys across threads.
                         let key = format!("$k{}", (round + thread) % 25);
-                        let id = retry_contended(|| {
-                            index()
-                                .get_or_create(db, &[key.as_bytes()])
-                                .map(|ids| ids[0])
-                        });
+                        let id = index().get_or_create(db, &[key.as_bytes()]).unwrap()[0];
                         out.push((key, id));
                     }
                     out
