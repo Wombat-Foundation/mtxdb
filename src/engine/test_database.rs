@@ -4717,12 +4717,9 @@ fn a_read_only_worker_still_refreshes_on_a_miss_while_the_writer_does_not() {
     let pool = database.pool(ShardType::State);
     pool.put(&collection, &node(1), &data(b"one")).unwrap();
     pool.sync_all().unwrap();
-    let reader = PackfileStorage::open_read_committed_shared(
-        database.layout().pool_path(ShardType::State),
-        database.layout().shared_wal_path(),
-        ShardType::State,
-    )
-    .unwrap();
+    // Without the WAL, so that only a refresh can find the new record.
+    let reader =
+        PackfileStorage::open_read_only(database.layout().pool_path(ShardType::State)).unwrap();
     assert!(reader.get(&collection, &node(1)).unwrap().is_some());
 
     pool.put(&collection, &node(2), &data(b"two")).unwrap();

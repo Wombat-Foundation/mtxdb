@@ -211,7 +211,7 @@ fn bounded_pages_stop_at_the_end_key_in_both_directions() {
 }
 
 /// A reader worker opened before any timeline write must page the writer's
-/// later appends through [`ReadCommittedEngine`], including a head record that
+/// later appends, including a head record that
 /// was overwritten after the reader first saw it.
 #[test]
 #[cfg(feature = "multi-reader")]
@@ -226,8 +226,7 @@ fn a_read_committed_view_sees_timeline_appends_made_after_open() {
         ShardType::EventDag,
     )
     .unwrap();
-    let view = ReadCommittedEngine(&reader);
-    let (topo, stream) = open_event_timeline_indexes(&view);
+    let (topo, stream) = open_event_timeline_indexes(&reader);
     assert_eq!(topo.page(&room, None, true, 10).unwrap().entries.len(), 1);
 
     // Overwrite the head with more appends, some large enough to flush tree

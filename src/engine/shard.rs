@@ -1223,25 +1223,6 @@ impl ShardPool {
         Self::open_internal(base_dir, true, max_shard_bytes, compress, checksum_policy)
     }
 
-    /// Open or create a shard pool as its exclusive writer, with `compress`
-    /// controlling whether records are zstd-attempted on write (see
-    /// [`crate::packfile::write_record_with_options`]) — pass `false` for a
-    /// pool whose payloads (e.g. HAMT nodes/roots) never benefit, to skip
-    /// paying the compressor's cost on every put. Checksum policy stays
-    /// [`packfile::ChecksumPolicy::Full`].
-    ///
-    /// # Errors
-    /// Same as [`Self::open`].
-    pub fn open_with_compression(base_dir: PathBuf, compress: bool) -> io::Result<Self> {
-        Self::open_internal(
-            base_dir,
-            true,
-            MAX_SHARD_BYTES,
-            compress,
-            packfile::ChecksumPolicy::Full,
-        )
-    }
-
     /// Open or create a shard pool as its exclusive writer, rotating
     /// shards at `max_shard_bytes` instead of the default
     /// [`MAX_SHARD_BYTES`]. Intended for benchmarks and tests that want

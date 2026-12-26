@@ -1304,6 +1304,7 @@ impl PackfileStorage {
             *self.read_journal.lock() = None;
             return Err(error);
         }
+        self.follows_wal.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1767,7 +1768,6 @@ pub struct ReadSnapshot {
     storage: Arc<PackfileStorage>,
     _snapshot_gate: parking_lot::ArcMutexGuard<parking_lot::RawMutex, ()>,
     overlay: parking_lot::ArcMutexGuard<parking_lot::RawMutex, Option<ReadJournal>>,
-    boundary: u64,
     incarnation: Option<u64>,
     publish_token: Option<(u64, u64)>,
     captured_lsn: u64,
@@ -1796,10 +1796,6 @@ impl PackfileStorage {
     pub fn read_snapshot(self: &Arc<Self>) -> Result<ReadSnapshot, StorageError> {
         let snapshot_gate = self.read_snapshot_gate.lock_arc();
         let overlay = self.refresh_read_journal()?;
-        let boundary = match overlay.as_ref() {
-            Some(overlay) => overlay.observed_lsn.min(self.durable_read_boundary()),
-            None => self.durable_read_boundary(),
-        };
         let incarnation = overlay.as_ref().and_then(ReadJournal::publish_epoch);
         let publish_token = overlay.as_ref().and_then(ReadJournal::publish_token);
         let captured_lsn = overlay.as_ref().map_or_else(
@@ -1814,7 +1810,6 @@ impl PackfileStorage {
             storage: Arc::clone(self),
             _snapshot_gate: snapshot_gate,
             overlay,
-            boundary,
             incarnation,
             publish_token,
             captured_lsn,
@@ -1841,15 +1836,6 @@ impl PackfileStorage {
 }
 
 impl ReadSnapshot {
-    /// The highest LSN whose groups are fully reflected in this snapshot's
-    /// reads: the same lower bound
-    /// [`PackfileStorage::get_with_collection_version`] reports, so a caller
-    /// pairing the data with a logical version can reject a token above it.
-    #[must_use]
-    pub fn boundary(&self) -> u64 {
-        self.boundary
-    }
-
     /// The writer incarnation this snapshot was captured against, or `None`
     /// when no publish signal is mapped. A changed value means the writer
     /// restarted and the pinned overlay may be stale.

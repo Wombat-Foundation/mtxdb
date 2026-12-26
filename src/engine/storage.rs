@@ -517,23 +517,6 @@ pub trait StorageEngine: Send + Sync {
         validate: &mut dyn FnMut(Option<&NodeData>) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>;
 
-    /// Convenience alias for [`Self::create_or_put_established`] to establish a collection
-    /// with an initial batch of application records (or empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError::Collision`] on truncation collision or record collision,
-    /// [`StorageError::Internal`] if existing genesis metadata differs or on derivation mismatch,
-    /// and [`StorageError::Io`] on write failures.
-    fn create_collection_with_records(
-        &self,
-        collection_id: &[u8; 16],
-        metadata: &CollectionMetadata,
-        initial_records: &[(NodeId, NodeData)],
-    ) -> Result<(), StorageError> {
-        self.create_or_put_established(collection_id, metadata, initial_records)
-    }
-
     /// Write a collection's genesis metadata record if it has none, or verify
     /// that an existing record matches `metadata`. Idempotent: a caller may
     /// invoke it before every batch.

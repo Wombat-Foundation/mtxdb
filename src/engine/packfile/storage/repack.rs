@@ -610,27 +610,6 @@ impl PackfileStorage {
             .collect()
     }
 
-    /// Current indexed-node count for every shard.
-    ///
-    /// Unlike a physical packfile scan, these counts include only index
-    /// entries that are presently live and resolve through a collection's current
-    /// generation. Rewritten or superseded append entries are excluded.
-    #[must_use]
-    pub fn shard_node_counts(&self) -> HashMap<PackId, u64> {
-        self.index_tables
-            .read()
-            .shard_collections
-            .iter()
-            .map(|(&slot, collections)| {
-                let count = collections
-                    .values()
-                    .copied()
-                    .fold(0u64, u64::saturating_add);
-                (slot, count)
-            })
-            .collect()
-    }
-
     /// Apply the physical result of one repack.
     ///
     /// The collection's id alone selects the mode: an index-less run collection

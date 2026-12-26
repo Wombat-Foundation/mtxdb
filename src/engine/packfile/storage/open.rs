@@ -17,7 +17,7 @@ use super::{
     DeltaLogState, IndexTables, OpenPath, OpenTimings, OperationTimings, PackfileStorage,
     ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics,
     SyncTotals, DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES,
-    DEFAULT_PACK_FSYNC_BUDGET_BYTES, DEFAULT_REPACK_THRESHOLD_ENTRIES,
+    DEFAULT_PACK_FSYNC_BUDGET_BYTES,
 };
 
 impl PackfileStorage {
@@ -186,29 +186,6 @@ impl PackfileStorage {
         )
     }
 
-    /// Open a packfile storage with `compress` controlling whether records
-    /// are zstd-attempted on write (see
-    /// [`crate::packfile::write_record_with_options`]) — pass `false` for a
-    /// pool whose payloads (e.g. HAMT nodes/roots) never benefit, to skip
-    /// paying the compressor's cost on every put.
-    ///
-    /// # Errors
-    /// Same as [`Self::open`].
-    pub fn open_with_compression(
-        base_dir: PathBuf,
-        compress: bool,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            DEFAULT_CACHE_CAPACITY,
-            None,
-            true,
-            None,
-            compress,
-            packfile::ChecksumPolicy::Full,
-        )
-    }
-
     /// Open a packfile storage that rotates shards at `max_shard_bytes`
     /// instead of the default `~256 MB` ceiling. Intended for benchmarks
     /// and tests that want many small packs without writing gigabytes of
@@ -357,24 +334,6 @@ impl PackfileStorage {
         Ok(store)
     }
 
-    /// Open a read-only worker on one pool of a shared WAL, using explicit
-    /// runtime settings.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if opening the read-only store fails, runtime
-    /// settings are invalid, or shared-WAL recovery fails.
-    #[cfg(feature = "multi-reader")]
-    pub fn open_read_committed_shared_with_config(
-        base_dir: PathBuf,
-        wal_path: impl AsRef<Path>,
-        pool: crate::layout::ShardType,
-        config: &RuntimeConfig,
-    ) -> Result<Self, StorageError> {
-        let store = Self::open_read_only_with_config(base_dir, config)?;
-        store.enable_read_journal_shared(wal_path, pool)?;
-        Ok(store)
-    }
-
     /// Open a read-only worker on one pool of a shared WAL whose policy names a
     /// run-backed collection ([`crate::PoolPolicy::run_collection`]).
     ///
@@ -382,7 +341,7 @@ impl PackfileStorage {
     /// without it is refused, because it would see the collection as empty.
     ///
     /// # Errors
-    /// As [`Self::open_read_committed_shared_with_config`], and if the run
+    /// As [`Self::open_read_committed_shared`], and if the run
     /// store is missing, damaged, or does not match `run`.
     #[cfg(feature = "multi-reader")]
     pub fn open_read_committed_shared_with_run_collection(
@@ -1134,7 +1093,6 @@ impl PackfileStorage {
             collection_generation_fences: parking_lot::Mutex::new(collection_generation_fences),
             deleted_collections_cache: parking_lot::Mutex::new(None),
             live_roots: RwLock::new(HashMap::new()),
-            repack_threshold_entries: AtomicU64::new(DEFAULT_REPACK_THRESHOLD_ENTRIES),
             cache_capacity,
             cache_budget,
             index_config,
@@ -1148,7 +1106,6 @@ impl PackfileStorage {
             repack_dropped_total: AtomicU64::new(0),
             repack_counts_by_collection: RwLock::new(HashMap::new()),
             repack_incremental: RwLock::new(HashMap::new()),
-            last_shard_collections_flush: RwLock::new(None),
             index_checkpoint_dirty: AtomicBool::new(false),
             shard_collections_dirty: AtomicBool::new(scan_out.sidecar_missing),
             shard_collections_stale: AtomicBool::new(false),
@@ -1175,6 +1132,7 @@ impl PackfileStorage {
             parked_transaction_overlay: parking_lot::Mutex::new(None),
             transaction_overlay_lifecycle: parking_lot::Mutex::new(()),
             transaction_overlay_users: AtomicU64::new(0),
+            follows_wal: AtomicBool::new(false),
             #[cfg(test)]
             transaction_overlay_scanned: AtomicU64::new(0),
             read_covered_lsn,

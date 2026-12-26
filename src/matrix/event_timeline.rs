@@ -16,9 +16,7 @@ use crate::database::DatabaseTransaction;
 use crate::define_ordered_key;
 use crate::layout::ShardType;
 use crate::ordered_index::{OrderedCursor, OrderedIndex, OrderedKey, OrderedPage};
-use crate::packfile::storage::PackfileStorage;
 use crate::storage::{NodeData, NodeId, StorageEngine, StorageError};
-use crate::template::CollectionMetadata;
 
 /// Stable logical name shared by both event-order key schemas.
 pub const EVENT_TIMELINE_INDEX_NAME: &str = "event-timeline-v2";
@@ -426,133 +424,6 @@ pub fn page_with_rebind_fallback<S: StorageEngine + ?Sized, K: OrderedKey>(
             index.page(prefix, Some(&rebased), forward, limit)
         }
         Err(error) => Err(error),
-    }
-}
-
-/// A [`StorageEngine`] view whose reads are read-committed.
-///
-/// An [`OrderedIndex`] reads a fixed-id head record that every append
-/// overwrites, then content-addressed tree records written after it. On a
-/// read-only worker handle, plain [`StorageEngine::get`] serves the in-memory
-/// index as of open, so it can return a stale head or miss newer records.
-/// Wrap such a handle in this view before opening the timeline indexes:
-/// `get` and `get_many` go through
-/// [`PackfileStorage::get_read_committed`], which applies the shared WAL's
-/// committed groups. On a writer handle that has no read journal, that
-/// degrades to an ordinary refreshed read, so the view is safe on either.
-/// Writes and the remaining methods delegate unchanged.
-#[derive(Clone, Copy)]
-pub struct ReadCommittedEngine<'a>(pub &'a PackfileStorage);
-
-/// Trait dispatch for the delegated methods: `PackfileStorage` has inherent
-/// methods with the same names and different signatures.
-type Engine = PackfileStorage;
-
-impl StorageEngine for ReadCommittedEngine<'_> {
-    fn get(&self, collection_id: &[u8; 16], id: &NodeId) -> Result<Option<NodeData>, StorageError> {
-        Ok(self
-            .0
-            .get_read_committed(collection_id, std::slice::from_ref(id))?
-            .into_iter()
-            .next()
-            .flatten())
-    }
-
-    fn mark_index_collection(&self, collection_id: &[u8; 16]) {
-        <Engine as StorageEngine>::mark_index_collection(self.0, collection_id);
-    }
-
-    fn get_many(
-        &self,
-        collection_id: &[u8; 16],
-        ids: &[NodeId],
-    ) -> Result<Vec<Option<NodeData>>, StorageError> {
-        self.0.get_read_committed(collection_id, ids)
-    }
-
-    fn put(
-        &self,
-        collection_id: &[u8; 16],
-        id: &NodeId,
-        data: &NodeData,
-    ) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::put(self.0, collection_id, id, data)
-    }
-
-    fn put_many(
-        &self,
-        collection_id: &[u8; 16],
-        entries: &[(NodeId, NodeData)],
-    ) -> Result<usize, StorageError> {
-        <Engine as StorageEngine>::put_many(self.0, collection_id, entries)
-    }
-
-    fn remove(&self, collection_id: &[u8; 16], id: &NodeId) -> Result<bool, StorageError> {
-        <Engine as StorageEngine>::remove(self.0, collection_id, id)
-    }
-
-    fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::delete_collection(self.0, collection_id)
-    }
-
-    fn sync(&self) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::sync(self.0)
-    }
-
-    fn refresh_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::refresh_collection(self.0, collection_id)
-    }
-
-    fn collection_exists(&self, collection_id: &[u8; 16]) -> Result<bool, StorageError> {
-        <Engine as StorageEngine>::collection_exists(self.0, collection_id)
-    }
-
-    fn collection_len(&self, collection_id: &[u8; 16]) -> Result<Option<usize>, StorageError> {
-        <Engine as StorageEngine>::collection_len(self.0, collection_id)
-    }
-
-    fn collection_record_ids(&self, collection_id: &[u8; 16]) -> Result<Vec<NodeId>, StorageError> {
-        <Engine as StorageEngine>::collection_record_ids(self.0, collection_id)
-    }
-
-    fn create_or_put_established(
-        &self,
-        collection_id: &[u8; 16],
-        metadata: &CollectionMetadata,
-        records: &[(NodeId, NodeData)],
-    ) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::create_or_put_established(
-            self.0,
-            collection_id,
-            metadata,
-            records,
-        )
-    }
-
-    fn put_many_established(
-        &self,
-        collection_id: &[u8; 16],
-        records: &[(NodeId, NodeData)],
-    ) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::put_many_established(self.0, collection_id, records)
-    }
-
-    fn create_or_upsert_established_validated(
-        &self,
-        collection_id: &[u8; 16],
-        metadata: &CollectionMetadata,
-        node_id: &NodeId,
-        data: &NodeData,
-        validate: &mut dyn FnMut(Option<&NodeData>) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
-        <Engine as StorageEngine>::create_or_upsert_established_validated(
-            self.0,
-            collection_id,
-            metadata,
-            node_id,
-            data,
-            validate,
-        )
     }
 }
 

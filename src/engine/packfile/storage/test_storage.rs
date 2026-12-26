@@ -91,11 +91,12 @@ fn read_committed_overlay_sees_a_committed_but_unflushed_group() {
         Some(&b"committed-unflushed"[..])
     );
 
-    // The durable API still hides the unflushed group.
-    let durable = store.get_many_with_refresh(&collection, &[node]).unwrap();
+    // Ordinary reads agree, and only a handle without the WAL misses it.
+    assert!(store.get(&collection, &node).unwrap().is_some());
+    let durable = PackfileStorage::open_read_only(dir).unwrap();
     assert!(
-        durable[0].is_none(),
-        "durable read must not observe an unflushed journal group"
+        durable.get(&collection, &node).unwrap().is_none(),
+        "a durable read must not observe an unflushed journal group"
     );
 }
 

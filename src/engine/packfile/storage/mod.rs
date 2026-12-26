@@ -2118,7 +2118,6 @@ pub struct PackfileStorage {
     /// file). Cached by file metadata to handle concurrent changes.
     deleted_collections_cache: parking_lot::Mutex<DeletedCollectionsCache>,
     live_roots: RwLock<HashMap<[u8; 16], Vec<NodeId>>>,
-    repack_threshold_entries: AtomicU64,
     cache_capacity: usize,
     /// Shared process/database byte budget for decoded node payloads.
     cache_budget: Option<Arc<crate::cache::CacheBudget>>,
@@ -2160,20 +2159,6 @@ pub struct PackfileStorage {
     /// merged into the existing map — turning O(n²) full rescan into
     /// O(n) total work across all repack calls.
     repack_incremental: RwLock<HashMap<[u8; 16], RepackIncrementalState>>,
-    /// Persisted directory: which collections have live records in each shard,
-    /// and how many. Maintained incrementally (a plain `put` just
-    /// increments one counter; a full index rebuild/repack/initial scan
-    /// replaces one collection's contribution wholesale via
-    /// `BucketIndex::slot_counts`) rather than ever re-derived by
-    /// scanning a shard file, which is what made `collections_referencing_shard`
-    /// and a `collections`-style listing expensive before this existed.
-    /// Reverse index of `shard_collections`: which shards a given collection currently
-    /// contributes a nonzero count to. Lets a collection's full-index-rebuild
-    /// path (`replace_collection_shard_counts`) clear exactly the shard entries
-    /// it used to occupy without scanning every shard in `shard_collections`.
-    /// Wall-clock instant of the last `maybe_persist_shard_collections` flush,
-    /// used to rate-limit that timer-driven path.
-    last_shard_collections_flush: RwLock<Option<std::time::Instant>>,
     /// Wall-clock breakdown of the most recent `open` — which index-loading
     /// path was taken and how long each phase took — set at construction.
     last_open_timings: parking_lot::Mutex<Option<OpenTimings>>,
@@ -2465,6 +2450,9 @@ pub struct PackfileStorage {
     /// being materialized. While non-zero, ordinary reads consult the journal
     /// overlay before the live index.
     transaction_overlay_users: AtomicU64,
+    /// Set when this read-only handle follows a writer's WAL, so its ordinary
+    /// reads include commits the packs do not hold yet.
+    follows_wal: AtomicBool,
     /// The transaction overlay while no transaction uses it. It is kept out of
     /// `read_journal` so read-committed reads on the writer skip the journal
     /// refresh, and kept at all so the next activation resumes its scan
@@ -2565,7 +2553,6 @@ struct RepackIncrementalState {
     prev_roots: Vec<[u8; 16]>,
 }
 
-const DEFAULT_REPACK_THRESHOLD_ENTRIES: u64 = 2048;
 pub(crate) const DEFAULT_CACHE_CAPACITY: usize = 100_000;
 
 /// Minimum `BucketIndex` capacity for a brand-new collection's first
@@ -3250,12 +3237,6 @@ impl PackfileStorage {
         self.live_roots.write().insert(*collection_id, roots);
     }
 
-    /// Set the repack trigger threshold directly, in index entries.
-    pub fn set_repack_threshold_entries(&self, entries: u64) {
-        self.repack_threshold_entries
-            .store(entries, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Set the merged-read-plan policy for `get_many` (see
     /// [`ReadPlanPolicy`]). Takes effect on the next batch.
     pub fn set_read_plan_policy(&self, policy: ReadPlanPolicy) {
@@ -3298,24 +3279,6 @@ impl PackfileStorage {
     #[must_use]
     pub fn checksum_policy(&self) -> packfile::ChecksumPolicy {
         self.shards.checksum_policy()
-    }
-
-    /// Returns `true` if a collection's index has reached the configured repack
-    /// threshold.
-    ///
-    /// Repacking is entirely caller-driven — nothing in this engine polls
-    /// this on its own. A background GC worker is expected to call this
-    /// periodically and issue `repack_collection_reachable` itself; nothing in
-    /// `mtxdb` currently does so.
-    #[must_use]
-    pub fn needs_repack(&self, collection_id: &[u8; 16]) -> bool {
-        let count = self
-            .collection_index_info(collection_id)
-            .map_or(0, |(len, _, _)| len as u64);
-        count
-            >= self
-                .repack_threshold_entries
-                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The collection-scoped node cache for `collection_id`, or a fresh empty one if the collection is unknown.
@@ -7677,35 +7640,6 @@ impl PackfileStorage {
         }
     }
 
-    /// Route durability through a journal whose group sequence is drawn from a
-    /// shared, cross-pool counter.
-    ///
-    /// Identical to [`Self::enable_journal`] except the coordinator orders its
-    /// groups by `sequence`, so several pools' segments share one global order
-    /// (see [`JournalCoordinator::with_shared_sequence`]). The caller
-    /// initializes `sequence` above the maximum recovered
-    /// [`Journal::next_sequence`] across the participating segments.
-    ///
-    /// # Errors
-    /// Same as [`Self::enable_journal`].
-    pub fn enable_journal_with_sequence(
-        &self,
-        path: impl AsRef<std::path::Path>,
-        sequence: Arc<AtomicU64>,
-    ) -> Result<(), StorageError> {
-        self.reject_per_pool_journal_in_root()?;
-        let (journal, scan) = Journal::open(path).map_err(StorageError::Io)?;
-        self.journal_recovery.lock().clone_from(&scan.groups);
-        let coordinator = Arc::new(JournalCoordinator::with_shared_sequence(
-            journal, &scan, sequence,
-        ));
-        coordinator
-            .enable_publish_signal()
-            .map_err(StorageError::Io)?;
-        *self.journal.lock() = Some(coordinator);
-        Ok(())
-    }
-
     /// Attach this store to a shared, multi-pool journal coordinator.
     ///
     /// Every mutation this store publishes is tagged with `pool`, so recovery
@@ -8001,11 +7935,12 @@ impl PackfileStorage {
         }
     }
 
-    /// Whether ordinary reads must go through the transaction overlay: a
-    /// transaction is using it, and this read is not the overlay path's own
-    /// fallback to the live index.
+    /// Whether ordinary reads must go through the WAL overlay: this handle
+    /// follows a writer's WAL or a transaction is being applied, and this read
+    /// is not the overlay path's own fallback to the live index.
     fn overlay_reads_active(&self) -> bool {
-        self.transaction_overlay_users.load(Ordering::Acquire) != 0
+        (self.follows_wal.load(Ordering::Acquire)
+            || self.transaction_overlay_users.load(Ordering::Acquire) != 0)
             && !READ_COMMITTED_FALLBACK.with(Cell::get)
     }
 
@@ -8987,34 +8922,12 @@ impl PackfileStorage {
         self.shards.append_policy()
     }
 
-    /// Best-effort, rate-limited flush of the shard→collection directory for a
-    /// writer's own periodic tick — same contract as
-    /// `ShardPool::maybe_persist_stats`: a no-op if called again before
-    /// `min_interval` has passed since the last flush from here.
-    pub fn maybe_persist_shard_collections(&self, min_interval: std::time::Duration) {
-        let now = std::time::Instant::now();
-        {
-            let mut last = self.last_shard_collections_flush.write();
-            if last.is_some_and(|prev| now.duration_since(prev) < min_interval) {
-                return;
-            }
-            *last = Some(now);
-        }
-        self.persist_shard_collections_best_effort();
-    }
-
     /// Snapshot IO/sync stats for every currently-open shard.
     ///
     /// Shards are shared across collections, so this is per-shard, not per-collection.
     #[must_use]
     pub fn shard_stats(&self) -> Vec<(u16, crate::shard::ShardStats)> {
         self.shards.all_stats()
-    }
-
-    /// Get IO/sync stats for a single shard by ID.
-    #[must_use]
-    pub fn shard_stats_for(&self, slot: u16) -> Option<crate::shard::ShardStats> {
-        self.shards.stats(slot)
     }
 
     /// Total number of shards retired (garbage-collected after a repack)
