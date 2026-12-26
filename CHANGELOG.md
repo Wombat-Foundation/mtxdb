@@ -12,6 +12,10 @@
   repack paths apply the same rule. The error text now says to restore the
   ledger from a matched backup; only an operator who has verified the pool
   never deleted a collection should create an empty file.
+- Read-only handles no longer write the ledger. Refreshing a recreated
+  collection could rewrite it from the reader's older view and erase deletions
+  the writer had made since. This does not restore deletions already lost.
+- The reload of the ledger notices a same-length rewrite within one second.
 - `migrate-synapse` refuses a source pool with history and no ledger, and
   initializes every destination pool with a deletion ledger.
 

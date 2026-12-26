@@ -1927,7 +1927,12 @@ impl Iterator for CollectionScan<'_> {
 /// Individual table guards are mapped from this shared lock, so a reload's
 /// replacement is indivisible with respect to every table lookup.
 /// `(file_length, mtime_secs, parsed_ids)` for the deleted collections cache.
-type DeletedCollectionsCache = Option<(u64, u64, HashSet<[u8; 16]>)>;
+type DeletedCollectionsCache = Option<(LedgerStamp, HashSet<[u8; 16]>)>;
+
+/// Identifies one version of the ledger file: length, modification time and, on
+/// Unix, inode. Each rewrite renames a new file into place, and two deletion
+/// sets of the same length can be written within one second.
+type LedgerStamp = (u64, Option<std::time::SystemTime>, u64);
 
 struct IndexTables {
     collections: HashMap<[u8; 16], ArcSwap<CollectionGeneration>>,
@@ -3596,6 +3601,7 @@ impl PackfileStorage {
     }
 
     fn write_deleted_collections_atomic(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.ensure_ledger_writable()?;
         Self::write_deleted_collections_atomic_at(&self.base_dir, bytes)?;
         // Invalidate the cache on write so the next read picks up the change.
         *self.deleted_collections_cache.lock() = None;
@@ -3772,25 +3778,22 @@ impl PackfileStorage {
                 Err(e) => return Err(StorageError::Io(e)),
             }
         };
-        let key = (
-            metadata.len(),
-            metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs()),
-        );
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+        #[cfg(not(unix))]
+        let inode = 0;
+        let stamp: LedgerStamp = (metadata.len(), metadata.modified().ok(), inode);
         {
             let cache = self.deleted_collections_cache.lock();
-            if let Some((cached_len, cached_time, cached_set)) = cache.as_ref() {
-                if *cached_len == key.0 && *cached_time == key.1 {
+            if let Some((cached_stamp, cached_set)) = cache.as_ref() {
+                if *cached_stamp == stamp {
                     return Ok(cached_set.clone());
                 }
             }
         }
         let bytes = fs::read(&path).map_err(StorageError::Io)?;
         let set = Self::parse_deleted_collections(&path, &bytes)?;
-        *self.deleted_collections_cache.lock() = Some((key.0, key.1, set.clone()));
+        *self.deleted_collections_cache.lock() = Some((stamp, set.clone()));
         Ok(set)
     }
 
@@ -3834,6 +3837,19 @@ impl PackfileStorage {
         Ok(ids.iter().copied().collect())
     }
 
+    /// Only the handle holding the pool's writer lock may change the ledger. A
+    /// read-only handle's set dates from its open, so writing it back would
+    /// erase deletions made since.
+    fn ensure_ledger_writable(&self) -> Result<(), StorageError> {
+        if self.shards.is_writable() {
+            return Ok(());
+        }
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a read-only pool cannot change the deletion ledger",
+        )))
+    }
+
     fn persist_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         let mut set = self.deleted_collections.lock();
         set.insert(*collection_id);
@@ -3873,7 +3889,9 @@ impl PackfileStorage {
 
     fn clear_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         let mut set = self.deleted_collections.lock();
-        if set.remove(collection_id) {
+        // A read-only handle only forgets its own marker: the writer has
+        // already cleared the one on disk.
+        if set.remove(collection_id) && self.shards.is_writable() {
             let bytes: Vec<u8> = set.iter().flat_map(|id| id.iter().copied()).collect();
             drop(set);
             self.write_deleted_collections_atomic(&bytes)?;
@@ -6899,6 +6917,8 @@ impl StorageEngine for PackfileStorage {
 
     fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         self.reject_direct_write(collection_id)?;
+        // Refused before any in-memory state is dropped.
+        self.ensure_ledger_writable()?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         // Acquire the collection's put mutex to serialize with any in-flight put,
         // preventing a concurrent put from resurrecting the collection after we

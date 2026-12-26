@@ -18198,3 +18198,51 @@ fn a_recreated_collection_stays_above_its_floor_during_rotation() {
     }
     assert!(store.get(&OTHER_COLLECTION, &id(0)).unwrap().is_none());
 }
+
+/// A read-only handle opened while a collection was deleted must not write its
+/// old view of the ledger back when it later picks up the recreation: that
+/// erased deletions the writer had made in the meantime.
+#[test]
+fn a_reader_refresh_never_rewrites_the_deletion_ledger() {
+    let dir = test_dir("reader_refresh_keeps_ledger");
+    let (a, b, id) = ([0xA1u8; 16], [0xB2u8; 16], [7u8; 16]);
+    let data = |s: &'static str| NodeData::new(bytes::Bytes::from_static(s.as_bytes()));
+    let value = |store: &PackfileStorage, collection: &[u8; 16]| {
+        store.get(collection, &id).unwrap().map(|d| d.bytes)
+    };
+
+    let writer = PackfileStorage::open(dir.clone()).unwrap();
+    writer.put(&a, &id, &data("a-old")).unwrap();
+    writer.put(&b, &id, &data("b-old")).unwrap();
+    writer.sync().unwrap();
+    writer.delete_collection(&a).unwrap();
+    writer.sync().unwrap();
+    let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
+    writer.put(&a, &id, &data("a-new")).unwrap();
+    writer.delete_collection(&b).unwrap();
+    writer.sync().unwrap();
+
+    let ledger = dir.join("deleted.collections");
+    let before = std::fs::read(&ledger).unwrap();
+    reader.refresh_collection(&a).unwrap();
+    assert_eq!(std::fs::read(&ledger).unwrap(), before);
+    assert_eq!(value(&reader, &a).as_deref(), Some(&b"a-new"[..]));
+    assert!(reader.delete_collection(&a).is_err());
+    assert_eq!(std::fs::read(&ledger).unwrap(), before);
+    drop(reader);
+
+    let fresh = PackfileStorage::open_read_only(dir.clone()).unwrap();
+    fresh.refresh_collection(&b).unwrap();
+    assert_eq!(value(&fresh, &b), None);
+    drop(fresh);
+    drop(writer);
+
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("index.") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let rescanned = PackfileStorage::open(dir.clone()).unwrap();
+    assert_eq!(value(&rescanned, &b), None);
+    assert_eq!(value(&rescanned, &a).as_deref(), Some(&b"a-new"[..]));
+}
