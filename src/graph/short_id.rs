@@ -12,9 +12,8 @@
 //! - **counter** (`SIDC`): the next id to allocate;
 //! - **forward** (`SIDF`): `hash(key) -> id + key bytes`. The node id is a
 //!   truncated hash, so the stored key is compared on every hit and a mismatch
-//!   is reported as a collision, never silently list;
-//! - **reverse** (`SIDR`): `id -> key bytes`;
-//! - **owner log**: the keys recorded as owners, in order.
+//!   is reported as a collision, never silently used;
+//! - **reverse** (`SIDR`): `id -> key bytes`.
 //!
 //! Allocation commits in one [`DatabaseTransaction`] guarded by the engine's
 //! per-record compare-and-swap (the counter and every forward record that was
@@ -27,7 +26,7 @@
 //! CAS is atomic within the single writer process, through the transaction layer
 //! in [`crate::database`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bytes::Bytes;
 
@@ -36,7 +35,6 @@ use crate::layout::DatabaseLayout;
 use crate::layout::ShardType;
 use crate::packfile::storage::PackfileStorage;
 use crate::storage::{DigestAlgorithm, NodeData, NodeId, StorageError};
-use crate::template::{derive_collection_id, MEMBER_NAMESPACE_INTL};
 use std::sync::Arc;
 
 /// Wire version shared by every short-id record. Version 2 intentionally
@@ -49,35 +47,15 @@ pub const SHORT_ID_MAX: u32 = u32::MAX - 1;
 const COUNTER_MAGIC: [u8; 4] = *b"SIDC";
 const FORWARD_MAGIC: [u8; 4] = *b"SIDF";
 const REVERSE_MAGIC: [u8; 4] = *b"SIDR";
-const OWNER_LOG_MAGIC: [u8; 4] = *b"OWNL";
 
 pub(crate) const COUNTER_ID: NodeId = *b"MTXD-SID-CNTR-v1";
 const REVERSE_PREFIX: [u8; 8] = *b"MTXSIDR\0";
-const OWNER_LOG_PREFIX: [u8; 8] = *b"MTXOWNL\0";
-const OWNER_LOG_SCOPE: &[u8] = b"short-id-owner-log";
 
-/// Forward-record flag: the key has been recorded as an *owner* (an event the
-/// caller holds), as opposed to merely allocated an id as an edge target.
-const FORWARD_OWNER: u8 = 0b01;
+/// The forward record's flag byte. No release ever set a flag.
+const FORWARD_FLAGS: u8 = 0;
 
 /// Maximum optimistic-retry rounds before a stale read is returned.
 pub(crate) const MAX_ATTEMPTS: usize = 64;
-
-/// One event of a [`ShortIdIndex::record_events`](crate::short_id::ShortIdIndex::record_events)
-/// batch: an owner key and its optional owner-log payload.
-#[derive(Debug, Clone, Copy)]
-pub struct BatchEvent<'a> {
-    /// The owner's key.
-    pub owner: &'a [u8],
-    /// If set, this event is an *owner*: one the caller holds, as opposed to
-    /// an id allocated only because something referenced it. The first time a
-    /// key is recorded as an owner (its owner bit goes false -> true) the
-    /// payload is appended to the owner log under the next sequence number;
-    /// recording the same owner again, in this batch or later, appends
-    /// nothing. The payload is opaque here (for example, element hashes). The
-    /// same owner twice in a batch must carry the same payload.
-    pub owner_payload: Option<&'a [u8]>,
-}
 
 fn forward_id(key: &[u8]) -> NodeId {
     let digest = DigestAlgorithm::Blake3.digest(key);
@@ -116,12 +94,6 @@ pub(crate) fn reverse_record_id_for_test(short_id: u32) -> NodeId {
     indexed_id(REVERSE_PREFIX, short_id)
 }
 
-/// The id of an owner-log entry, exposed so a test can corrupt one.
-#[cfg(test)]
-pub(crate) fn owner_log_record_id_for_test(seq: u32) -> NodeId {
-    owner_log_record_id(seq)
-}
-
 pub(crate) fn header(magic: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     out.extend_from_slice(&magic);
@@ -146,81 +118,49 @@ pub(crate) fn read_u32(bytes: &[u8], what: &str) -> Result<u32, StorageError> {
         .map_err(|_| StorageError::Corrupt(format!("short-id {what} length")))
 }
 
-/// The scope's allocation counters, all stored in one CAS-guarded record.
-///
-/// Ids and owner sequence numbers are dense and start at 1. The owner log is
-/// written into one *generation* collection at a time, named by `log_epoch`;
-/// `log_epoch_start_seq` is the first sequence number of the current
-/// generation, so earlier entries live in an older generation or have been
-/// folded into a compacted run. `manifest_version` names the run manifest that
-/// covers the folded entries (0: none); it lives here so a reader gets the
-/// manifest and the log tail it pairs with from one record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScopeCounters {
-    /// The next short id to allocate.
-    pub next_id: u32,
-    /// The next owner-log sequence number to assign.
-    pub next_owner_seq: u32,
-    /// The generation the owner log is currently written to.
-    pub log_epoch: u32,
-    /// First owner-log sequence number of `log_epoch`.
-    pub log_epoch_start_seq: u32,
-    /// The run manifest covering owner-log sequence numbers below
-    /// `log_epoch_start_seq` (0: no runs).
-    pub manifest_version: u32,
-}
+/// The four counter fields after the next id. They belonged to an owner log that
+/// no release wrote to, so every stored counter holds these values.
+const COUNTER_RESERVED: [u32; 4] = [1, 0, 1, 0];
 
-impl Default for ScopeCounters {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            next_owner_seq: 1,
-            log_epoch: 0,
-            log_epoch_start_seq: 1,
-            manifest_version: 0,
-        }
-    }
-}
+/// The first short id of a scope.
+const FIRST_ID: u32 = 1;
 
-pub(crate) fn encode_counter(counters: ScopeCounters) -> Vec<u8> {
+pub(crate) fn encode_counter(next_id: u32) -> Vec<u8> {
     let mut out = header(COUNTER_MAGIC);
-    for value in [
-        counters.next_id,
-        counters.next_owner_seq,
-        counters.log_epoch,
-        counters.log_epoch_start_seq,
-        counters.manifest_version,
-    ] {
+    out.extend_from_slice(&next_id.to_be_bytes());
+    for value in COUNTER_RESERVED {
         out.extend_from_slice(&value.to_be_bytes());
     }
     out
 }
 
-fn decode_counter(bytes: &[u8]) -> Result<ScopeCounters, StorageError> {
+fn decode_counter(bytes: &[u8]) -> Result<u32, StorageError> {
     let body = check_header(bytes, COUNTER_MAGIC, "counter")?;
     if body.len() != 20 {
         return Err(StorageError::Corrupt("short-id counter length".to_owned()));
     }
-    let counters = ScopeCounters {
-        next_id: read_u32(&body[..4], "counter")?,
-        next_owner_seq: read_u32(&body[4..8], "counter")?,
-        log_epoch: read_u32(&body[8..12], "counter")?,
-        log_epoch_start_seq: read_u32(&body[12..16], "counter")?,
-        manifest_version: read_u32(&body[16..20], "counter")?,
-    };
-    // Ids and owner sequence numbers start at 1, so a counter naming 0 would
-    // allocate a number the scope never hands out and `verify` never visits.
-    if counters.next_id == 0 || counters.next_owner_seq == 0 || counters.log_epoch_start_seq == 0 {
+    let next_id = read_u32(&body[..4], "counter")?;
+    // Ids start at 1, so a counter naming 0 would allocate a number the scope
+    // never hands out and `verify` never visits.
+    if next_id == 0 {
         return Err(StorageError::Corrupt(
-            "short-id counter names a zero id or sequence".to_owned(),
+            "short-id counter names a zero id".to_owned(),
         ));
     }
-    Ok(counters)
+    if !body[4..]
+        .chunks_exact(4)
+        .eq(COUNTER_RESERVED.map(u32::to_be_bytes))
+    {
+        return Err(StorageError::Corrupt(
+            "short-id counter reserved fields".to_owned(),
+        ));
+    }
+    Ok(next_id)
 }
 
-fn encode_forward(short_id: u32, owner: bool, key: &[u8]) -> Vec<u8> {
+fn encode_forward(short_id: u32, key: &[u8]) -> Vec<u8> {
     let mut out = header(FORWARD_MAGIC);
-    out.push(if owner { FORWARD_OWNER } else { 0 });
+    out.push(FORWARD_FLAGS);
     out.extend_from_slice(&short_id.to_be_bytes());
     out.extend_from_slice(key);
     out
@@ -229,56 +169,18 @@ fn encode_forward(short_id: u32, owner: bool, key: &[u8]) -> Vec<u8> {
 /// A decoded forward record.
 struct Forward<'a> {
     short_id: u32,
-    owner: bool,
     key: &'a [u8],
 }
 
 fn decode_forward(bytes: &[u8]) -> Result<Forward<'_>, StorageError> {
     let body = check_header(bytes, FORWARD_MAGIC, "forward")?;
-    if body.len() < 5 || body[0] & !FORWARD_OWNER != 0 {
+    if body.len() < 5 || body[0] != FORWARD_FLAGS {
         return Err(StorageError::Corrupt("short-id forward length".to_owned()));
     }
     Ok(Forward {
         short_id: read_u32(&body[1..5], "forward")?,
-        owner: body[0] & FORWARD_OWNER != 0,
         key: &body[5..],
     })
-}
-
-pub(crate) fn encode_owner_log(short_id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = header(OWNER_LOG_MAGIC);
-    out.extend_from_slice(&short_id.to_be_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-/// One owner-log entry: the event that became an owner at `seq`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnerLogEntry {
-    /// Dense, never-reused sequence number.
-    pub seq: u32,
-    /// The owner's short id.
-    pub short_id: u32,
-    /// The caller's opaque payload (for example, element hashes).
-    pub payload: Vec<u8>,
-}
-
-fn decode_owner_log(seq: u32, bytes: &[u8]) -> Result<OwnerLogEntry, StorageError> {
-    let body = check_header(bytes, OWNER_LOG_MAGIC, "owner log")?;
-    if body.len() < 4 {
-        return Err(StorageError::Corrupt(
-            "short-id owner log length".to_owned(),
-        ));
-    }
-    Ok(OwnerLogEntry {
-        seq,
-        short_id: read_u32(&body[..4], "owner log")?,
-        payload: body[4..].to_vec(),
-    })
-}
-
-pub(crate) fn owner_log_record_id(seq: u32) -> NodeId {
-    indexed_id(OWNER_LOG_PREFIX, seq)
 }
 
 fn encode_reverse(key: &[u8]) -> Vec<u8> {
@@ -292,8 +194,6 @@ fn encode_reverse(key: &[u8]) -> Vec<u8> {
 pub struct ShortIdVerifyReport {
     /// Ids below the counter that have a reverse record.
     pub ids_checked: u32,
-    /// Forward records carrying the owner bit.
-    pub owners_checked: u32,
     /// Human-readable invariant violations; empty means consistent.
     pub problems: Vec<String>,
 }
@@ -384,10 +284,6 @@ impl GraphReader for ReadOnlyGraph {
 #[derive(Debug, Clone, Copy)]
 pub struct ShortIdIndex {
     pub(crate) pool: ShardType,
-    /// The pool holding owner-log generations and compacted runs. Defaults to
-    /// `pool`; a pool holding little else lets a dropped generation's shards
-    /// retire (see [`Self::with_log_pool`]).
-    pub(crate) log_pool: ShardType,
     pub(crate) collection_id: [u8; 16],
     max_id: u32,
 }
@@ -398,29 +294,9 @@ impl ShortIdIndex {
     pub fn new(pool: ShardType, collection_id: [u8; 16]) -> Self {
         Self {
             pool,
-            log_pool: pool,
             collection_id,
             max_id: SHORT_ID_MAX,
         }
-    }
-
-    /// Keep owner-log generations and compacted runs in `log_pool` instead of
-    /// the scope's own pool.
-    ///
-    /// Dropping a collection is a tombstone; its bytes come back only when a
-    /// repack retires every shard they sit in. In the scope's own pool the log
-    /// shares shards with the id records, which stay live, so a dropped
-    /// generation frees nothing (measured at 1M owners). In a pool that holds
-    /// little else, a drop followed by `repack_live_collections` retires whole
-    /// shards. Counter, manifests and the garbage list stay in the scope's
-    /// pool, and one transaction may span both.
-    ///
-    /// Choose it once per scope, before any owner is recorded: entries
-    /// already written stay where they were.
-    #[must_use]
-    pub fn with_log_pool(mut self, log_pool: ShardType) -> Self {
-        self.log_pool = log_pool;
-        self
     }
 
     /// Lower the largest id this scope may allocate (at most [`SHORT_ID_MAX`]),
@@ -445,113 +321,18 @@ impl ShortIdIndex {
     pub fn counter<R: GraphReader + ?Sized>(&self, db: &R) -> Result<u32, StorageError> {
         let records = db.read_nodes(self.pool, &self.collection_id, &[COUNTER_ID])?;
         match records.into_iter().next().flatten() {
-            Some(record) => Ok(decode_counter(&record.bytes)?.next_id),
-            None => Ok(ScopeCounters::default().next_id),
+            Some(record) => decode_counter(&record.bytes),
+            None => Ok(FIRST_ID),
         }
     }
 
-    /// All of the scope's counters, read together.
-    ///
-    /// # Errors
-    /// Returns an error on a read failure or a corrupt counter.
-    pub fn counters(&self, db: &Database) -> Result<ScopeCounters, StorageError> {
-        let txn = db.begin_transaction();
-        self.read_counters(&txn).map(|(counters, _)| counters)
-    }
-
-    pub(crate) fn read_counters(
-        &self,
-        txn: &DatabaseTransaction<'_>,
-    ) -> Result<(ScopeCounters, u64), StorageError> {
+    /// The next id and the counter record's version.
+    fn read_counter(&self, txn: &DatabaseTransaction<'_>) -> Result<(u32, u64), StorageError> {
         let (records, tokens) =
             txn.get_with_record_versions(self.pool, &self.collection_id, &[COUNTER_ID])?;
         match records.into_iter().next().flatten() {
             Some(record) => Ok((decode_counter(&record.bytes)?, tokens[0])),
-            None => Ok((ScopeCounters::default(), tokens[0])),
-        }
-    }
-
-    /// The collection holding generation `epoch` of the owner log. Each
-    /// generation is its own collection so a folded generation can be dropped
-    /// with one `delete_collection`.
-    #[must_use]
-    pub fn owner_log_collection(&self, epoch: u32) -> [u8; 16] {
-        let mut name = Vec::with_capacity(OWNER_LOG_SCOPE.len().saturating_add(20));
-        name.extend_from_slice(OWNER_LOG_SCOPE);
-        name.extend_from_slice(&self.collection_id);
-        name.extend_from_slice(&epoch.to_be_bytes());
-        derive_collection_id(Some(MEMBER_NAMESPACE_INTL), &name)
-    }
-
-    /// The owner-log entries of generation `epoch` with `from <= seq < to`.
-    ///
-    /// The current generation is bounded below by `log_epoch_start_seq`. An
-    /// older generation is readable only while it has not been dropped (a
-    /// snapshot's grace period); which sequence numbers it holds is the
-    /// caller's knowledge, so a missing entry is reported as corruption.
-    ///
-    /// # Errors
-    /// Returns an error if `epoch` is in the future, the range reaches below
-    /// the current generation (for `epoch == log_epoch`) or above the assigned
-    /// sequence, or if an entry in range is corrupt. An entry that is missing
-    /// (its generation was dropped) is [`StorageError::NotFound`].
-    pub fn owner_log(
-        &self,
-        db: &Database,
-        epoch: u32,
-        from: u32,
-        to: u32,
-    ) -> Result<Vec<OwnerLogEntry>, StorageError> {
-        let txn = db.begin_transaction();
-        self.owner_log_in(&txn, epoch, from, to)
-    }
-
-    /// [`Self::owner_log`] inside the caller's transaction.
-    pub(crate) fn owner_log_in(
-        &self,
-        txn: &DatabaseTransaction<'_>,
-        epoch: u32,
-        from: u32,
-        to: u32,
-    ) -> Result<Vec<OwnerLogEntry>, StorageError> {
-        let (counters, _) = self.read_counters(txn)?;
-        let below_current = epoch == counters.log_epoch && from < counters.log_epoch_start_seq;
-        if epoch > counters.log_epoch || below_current || to > counters.next_owner_seq || from > to
-        {
-            return Err(StorageError::Internal(
-                "owner-log range outside the requested generation".to_owned(),
-            ));
-        }
-        let ids: Vec<NodeId> = (from..to).map(owner_log_record_id).collect();
-        let records = txn.get(self.log_pool, &self.owner_log_collection(epoch), &ids)?;
-        (from..to)
-            .zip(records)
-            .map(|(seq, record)| {
-                let record = record.ok_or(StorageError::NotFound(owner_log_record_id(seq)))?;
-                decode_owner_log(seq, &record.bytes)
-            })
-            .collect()
-    }
-
-    /// Whether `key` has been recorded as an owner; `None` if it has no id.
-    ///
-    /// # Errors
-    /// As [`Self::lookup`].
-    pub fn is_owner(&self, db: &Database, key: &[u8]) -> Result<Option<bool>, StorageError> {
-        let txn = db.begin_transaction();
-        let records = txn.get(self.pool, &self.collection_id, &[forward_id(key)])?;
-        match records.into_iter().next().flatten() {
-            None => Ok(None),
-            Some(record) => {
-                let forward = decode_forward(&record.bytes)?;
-                if forward.key == key {
-                    Ok(Some(forward.owner))
-                } else {
-                    Err(StorageError::Collision(
-                        "short-id key hash collision between different keys".to_owned(),
-                    ))
-                }
-            }
+            None => Ok((FIRST_ID, tokens[0])),
         }
     }
 
@@ -565,7 +346,7 @@ impl ShortIdIndex {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        self.write_with_retry(db, keys, &HashMap::new())
+        self.write_with_retry(db, keys)
     }
 
     /// The short id of `key` if it has one; never allocates.
@@ -610,44 +391,6 @@ impl ShortIdIndex {
             .collect()
     }
 
-    /// Record several owners in **one** transaction.
-    ///
-    /// Ids are allocated once for every owner across the whole batch, and
-    /// either every owner is recorded or none is. An owner with a payload is
-    /// appended to the owner log the first time it becomes an owner (see
-    /// [`BatchEvent::owner_payload`]). Returns each owner's id, in order.
-    ///
-    /// The transaction layer bounds how much one transaction may stage, so a
-    /// caller with a very large import should split it into batches.
-    ///
-    /// # Errors
-    /// As [`Self::get_or_create`], plus a collision error when one owner
-    /// carries two different payloads in the batch.
-    pub fn record_events(
-        &self,
-        db: &Database,
-        events: &[BatchEvent<'_>],
-    ) -> Result<Vec<u32>, StorageError> {
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let keys: Vec<&[u8]> = events.iter().map(|event| event.owner).collect();
-        let mut owners: HashMap<&[u8], &[u8]> = HashMap::new();
-        for event in events {
-            if let Some(payload) = event.owner_payload {
-                if owners
-                    .insert(event.owner, payload)
-                    .is_some_and(|p| p != payload)
-                {
-                    return Err(StorageError::Collision(
-                        "short-id owner payload differs from one already in this batch".to_owned(),
-                    ));
-                }
-            }
-        }
-        self.write_with_retry(db, &keys, &owners)
-    }
-
     /// Resolve short ids back to their key bytes; `None` for an unknown id.
     ///
     /// # Errors
@@ -686,15 +429,12 @@ impl ShortIdIndex {
             self.pool,
             self.collection_id,
             COUNTER_ID,
-            &NodeData::new(Bytes::from(encode_counter(ScopeCounters {
-                next_id: next,
-                ..ScopeCounters::default()
-            }))),
+            &NodeData::new(Bytes::from(encode_counter(next))),
         )?;
         txn.commit()
     }
 
-    /// Remove the scope's counter, id mappings, and owner log in one commit.
+    /// Remove the scope's counter and id mappings in one commit.
     ///
     /// Adjacency is stored separately; callers that own the graph must also
     /// tombstone its rows with `CsrAdjacency::purge_graph`.
@@ -707,19 +447,12 @@ impl ShortIdIndex {
         txn.commit()
     }
 
-    /// Stage removal of this index's counter, id mappings, and owner log into
-    /// `txn`. CSR adjacency rows are tombstoned separately by
+    /// Stage removal of this index's counter and id mappings into `txn`. CSR adjacency rows are tombstoned separately by
     /// `CsrAdjacency::purge_graph`.
     ///
     /// # Errors
     /// Returns an error if the delete cannot be staged.
     pub fn stage_purge(&self, txn: &DatabaseTransaction<'_>) -> Result<(), StorageError> {
-        // The owner-log generations are separate collections; the counter
-        // says how many there have been.
-        let (counters, _) = self.read_counters(txn)?;
-        for epoch in 0..=counters.log_epoch {
-            txn.delete_collection(self.log_pool, self.owner_log_collection(epoch))?;
-        }
         txn.delete_collection(self.pool, self.collection_id)?;
         Ok(())
     }
@@ -733,14 +466,13 @@ impl ShortIdIndex {
     pub fn verify(&self, db: &Database) -> Result<ShortIdVerifyReport, StorageError> {
         // A transaction reads the live store, not a snapshot, so a writer
         // committing mid-pass can make a healthy store look inconsistent.
-        // Every write moves the counter record (ids and owner sequence
-        // numbers both live there), so a pass is trusted only if the counter's
-        // version is unchanged when it ends.
+        // Every write moves the counter record, so a pass is trusted only if the
+        // counter's version is unchanged when it ends.
         for _ in 0..MAX_ATTEMPTS {
             let txn = db.begin_transaction();
-            let (_, before) = self.read_counters(&txn)?;
+            let (_, before) = self.read_counter(&txn)?;
             let report = self.verify_pass(&txn)?;
-            let (_, after) = self.read_counters(&txn)?;
+            let (_, after) = self.read_counter(&txn)?;
             if before == after {
                 return Ok(report);
             }
@@ -754,18 +486,13 @@ impl ShortIdIndex {
         &self,
         txn: &DatabaseTransaction<'_>,
     ) -> Result<ShortIdVerifyReport, StorageError> {
-        let (counters, _) = self.read_counters(txn)?;
+        let (next, _) = self.read_counter(txn)?;
         let mut report = ShortIdVerifyReport::default();
-        if counters == ScopeCounters::default() {
-            return Ok(report);
-        }
-        let next = counters.next_id;
-        let mut owner_bits = 0_u32;
         let get = |id: NodeId| -> Result<Option<NodeData>, StorageError> {
             let records = txn.get(self.pool, &self.collection_id, &[id])?;
             Ok(records.into_iter().next().flatten())
         };
-        for short_id in 1..next {
+        for short_id in FIRST_ID..next {
             let Some(reverse) = get(indexed_id(REVERSE_PREFIX, short_id))? else {
                 report
                     .problems
@@ -783,88 +510,21 @@ impl ShortIdIndex {
                             stored.short_id
                         ));
                     }
-                    if stored.owner {
-                        owner_bits = owner_bits.saturating_add(1);
-                    }
                 }
                 None => report
                     .problems
                     .push(format!("id {short_id}: reverse has no forward record")),
             }
         }
-        self.verify_owner_log(txn, counters, &mut report)?;
-        report.owners_checked = owner_bits;
-        if owner_bits != counters.next_owner_seq.saturating_sub(1) {
-            report.problems.push(format!(
-                "{owner_bits} owner bits but {} owner-log sequence numbers assigned",
-                counters.next_owner_seq.saturating_sub(1)
-            ));
-        }
         Ok(report)
     }
 
-    /// The current owner-log generation: every entry exists, decodes, and names
-    /// a distinct id whose forward record carries the owner bit.
-    fn verify_owner_log(
-        &self,
-        txn: &DatabaseTransaction<'_>,
-        counters: ScopeCounters,
-        report: &mut ShortIdVerifyReport,
-    ) -> Result<(), StorageError> {
-        let get = |id: NodeId| -> Result<Option<NodeData>, StorageError> {
-            let records = txn.get(self.pool, &self.collection_id, &[id])?;
-            Ok(records.into_iter().next().flatten())
-        };
-        match self.owner_log_in(
-            txn,
-            counters.log_epoch,
-            counters.log_epoch_start_seq,
-            counters.next_owner_seq,
-        ) {
-            Ok(entries) => {
-                let mut distinct: HashSet<u32> = HashSet::new();
-                for entry in &entries {
-                    if !distinct.insert(entry.short_id) {
-                        report.problems.push(format!(
-                            "owner-log entry {} repeats id {}",
-                            entry.seq, entry.short_id
-                        ));
-                    }
-                    let owned = get(indexed_id(REVERSE_PREFIX, entry.short_id))?
-                        .map(|r| {
-                            check_header(&r.bytes, REVERSE_MAGIC, "reverse").map(<[u8]>::to_vec)
-                        })
-                        .transpose()?
-                        .and_then(|key| get(forward_id(&key)).transpose())
-                        .transpose()?
-                        .map(|f| decode_forward(&f.bytes).map(|f| f.owner))
-                        .transpose()?;
-                    if owned != Some(true) {
-                        report.problems.push(format!(
-                            "owner-log entry {} names id {} without an owner bit",
-                            entry.seq, entry.short_id
-                        ));
-                    }
-                }
-            }
-            Err(error) => report
-                .problems
-                .push(format!("owner log unreadable: {error}")),
-        }
-        Ok(())
-    }
-
     /// Allocate every key in one transaction, retrying a stale read.
-    fn write_with_retry(
-        &self,
-        db: &Database,
-        keys: &[&[u8]],
-        owners: &HashMap<&[u8], &[u8]>,
-    ) -> Result<Vec<u32>, StorageError> {
+    fn write_with_retry(&self, db: &Database, keys: &[&[u8]]) -> Result<Vec<u32>, StorageError> {
         let mut last = None;
         for _ in 0..MAX_ATTEMPTS {
             let txn = db.begin_transaction();
-            match self.attempt(&txn, keys, owners) {
+            match self.attempt(&txn, keys) {
                 Ok((ids, false)) => return Ok(ids),
                 Ok((ids, true)) => match txn.commit() {
                     Ok(()) => return Ok(ids),
@@ -887,7 +547,6 @@ impl ShortIdIndex {
         &self,
         txn: &DatabaseTransaction<'_>,
         keys: &[&[u8]],
-        owners: &HashMap<&[u8], &[u8]>,
     ) -> Result<Allocation, StorageError> {
         // Read the counter and every forward record together, and make the
         // commit depend on all of them.
@@ -895,24 +554,18 @@ impl ShortIdIndex {
         read_ids.push(COUNTER_ID);
         read_ids.extend(keys.iter().map(|key| forward_id(key)));
         let records = txn.get_for_update(self.pool, &self.collection_id, &read_ids)?;
-        let mut counters = match &records[0] {
+        let next_id = match &records[0] {
             Some(record) => decode_counter(&record.bytes)?,
-            None => ScopeCounters::default(),
+            None => FIRST_ID,
         };
         let mut allocation = Allocation {
             ids: Vec::with_capacity(keys.len()),
-            fresh: Vec::new(),
             staged: Vec::new(),
-            owner_log: Vec::new(),
-            counters,
+            next_id,
         };
         let mut seen: HashMap<&[u8], u32> = HashMap::new();
-        // Keys whose owner bit this attempt has already set, so a key that
-        // appears more than once in the batch flips exactly once.
-        let mut flipped: HashSet<u32> = HashSet::new();
         for (index, key) in keys.iter().enumerate() {
             let slot = index.saturating_add(1);
-            let payload = owners.get(key).copied();
             if let Some(record) = &records[slot] {
                 let forward = decode_forward(&record.bytes)?;
                 if forward.key != *key {
@@ -921,98 +574,41 @@ impl ShortIdIndex {
                     ));
                 }
                 allocation.ids.push(forward.short_id);
-                // The exactly-once guard: the log entry is staged only when
-                // the owner bit goes false -> true, in the same CAS as the
-                // forward record that carries the bit. A second record of the
-                // same owner (a replay, a re-fetch) finds the bit set and
-                // stages nothing, so recording it twice cannot undo itself.
-                if let Some(payload) = payload {
-                    if !forward.owner && flipped.insert(forward.short_id) {
-                        Self::stage_owner(
-                            &mut allocation,
-                            &mut counters,
-                            forward.short_id,
-                            payload,
-                        )?;
-                        allocation
-                            .staged
-                            .push((forward_id(key), encode_forward(forward.short_id, true, key)));
-                    }
-                }
             } else if let Some(short_id) = seen.get(key) {
                 allocation.ids.push(*short_id);
             } else {
-                if counters.next_id > self.max_id {
+                if allocation.next_id > self.max_id {
                     return Err(StorageError::Exhausted(
                         "short-id space exhausted for this scope".to_owned(),
                     ));
                 }
-                let short_id = counters.next_id;
-                counters.next_id = counters.next_id.saturating_add(1);
+                let short_id = allocation.next_id;
+                allocation.next_id = short_id.saturating_add(1);
                 seen.insert(key, short_id);
-                allocation.fresh.push(short_id);
                 allocation.ids.push(short_id);
-                if let Some(payload) = payload {
-                    Self::stage_owner(&mut allocation, &mut counters, short_id, payload)?;
-                }
-                allocation.staged.push((
-                    forward_id(key),
-                    encode_forward(short_id, payload.is_some(), key),
-                ));
+                allocation
+                    .staged
+                    .push((forward_id(key), encode_forward(short_id, key)));
                 allocation
                     .staged
                     .push((indexed_id(REVERSE_PREFIX, short_id), encode_reverse(key)));
             }
         }
-        allocation.counters = counters;
         Ok(allocation)
     }
 
-    /// Assign the next owner-log sequence number to `short_id` and queue its
-    /// entry.
-    fn stage_owner(
-        allocation: &mut Allocation,
-        counters: &mut ScopeCounters,
-        short_id: u32,
-        payload: &[u8],
-    ) -> Result<(), StorageError> {
-        if counters.next_owner_seq > SHORT_ID_MAX {
-            return Err(StorageError::Exhausted(
-                "owner-log sequence space exhausted for this scope".to_owned(),
-            ));
-        }
-        let seq = counters.next_owner_seq;
-        counters.next_owner_seq = seq.saturating_add(1);
-        allocation
-            .owner_log
-            .push((seq, encode_owner_log(short_id, payload)));
-        Ok(())
-    }
-
-    /// Stage the counter bump (if ids were allocated) and every record.
+    /// Stage the counter bump and every record.
     fn stage_allocation(
         &self,
         txn: &DatabaseTransaction<'_>,
         allocation: Allocation,
     ) -> Result<(), StorageError> {
-        if !allocation.fresh.is_empty() || !allocation.owner_log.is_empty() {
-            let counters = allocation.counters;
-            txn.put(
-                self.pool,
-                self.collection_id,
-                COUNTER_ID,
-                &NodeData::new(Bytes::from(encode_counter(counters))),
-            )?;
-            let log = self.owner_log_collection(counters.log_epoch);
-            for (seq, payload) in allocation.owner_log {
-                txn.put(
-                    self.log_pool,
-                    log,
-                    owner_log_record_id(seq),
-                    &NodeData::new(Bytes::from(payload)),
-                )?;
-            }
-        }
+        txn.put(
+            self.pool,
+            self.collection_id,
+            COUNTER_ID,
+            &NodeData::new(Bytes::from(encode_counter(allocation.next_id))),
+        )?;
         for (id, payload) in allocation.staged {
             txn.put(
                 self.pool,
@@ -1030,9 +626,8 @@ impl ShortIdIndex {
         &self,
         txn: &DatabaseTransaction<'_>,
         keys: &[&[u8]],
-        owners: &HashMap<&[u8], &[u8]>,
     ) -> Result<(Vec<u32>, bool), StorageError> {
-        let allocation = self.allocate(txn, keys, owners)?;
+        let allocation = self.allocate(txn, keys)?;
         let ids = allocation.ids.clone();
         if allocation.staged.is_empty() {
             return Ok((ids, false));
@@ -1045,14 +640,10 @@ impl ShortIdIndex {
 struct Allocation {
     /// Short id of each input key, in order.
     ids: Vec<u32>,
-    /// Ids allocated by this attempt.
-    fresh: Vec<u32>,
     /// Forward and reverse records to write, by record id.
     staged: Vec<(NodeId, Vec<u8>)>,
-    /// Owner-log entries `(seq, payload)` to write into the current generation.
-    owner_log: Vec<(u32, Vec<u8>)>,
-    /// The counters after this attempt.
-    counters: ScopeCounters,
+    /// The next id to allocate after this attempt.
+    next_id: u32,
 }
 
 #[cfg(test)]
@@ -1060,28 +651,41 @@ mod counter_tests {
     use super::*;
 
     #[test]
-    fn counters_that_name_zero_are_corrupt() {
-        let valid = ScopeCounters::default();
-        assert_eq!(decode_counter(&encode_counter(valid)).unwrap(), valid);
-        for broken in [
-            ScopeCounters {
-                next_id: 0,
-                ..valid
-            },
-            ScopeCounters {
-                next_owner_seq: 0,
-                ..valid
-            },
-            ScopeCounters {
-                log_epoch_start_seq: 0,
-                ..valid
-            },
-        ] {
-            let error = decode_counter(&encode_counter(broken)).unwrap_err();
-            assert!(
-                matches!(error, StorageError::Corrupt(_)),
-                "{broken:?}: {error:?}"
-            );
+    fn only_a_counter_as_every_release_wrote_it_decodes() {
+        // The stored bytes are a format: magic, version, next id, reserved.
+        let valid = encode_counter(7);
+        assert_eq!(
+            valid,
+            [
+                b"SIDC".as_slice(),
+                &[2],
+                &7_u32.to_be_bytes(),
+                &1_u32.to_be_bytes(),
+                &0_u32.to_be_bytes(),
+                &1_u32.to_be_bytes(),
+                &0_u32.to_be_bytes(),
+            ]
+            .concat()
+        );
+        assert_eq!(decode_counter(&valid).unwrap(), 7);
+        let is_corrupt =
+            |bytes: &[u8]| matches!(decode_counter(bytes), Err(StorageError::Corrupt(_)));
+        assert!(is_corrupt(&encode_counter(0)));
+        for reserved in [12, 16, 20, 24] {
+            let mut broken = valid.clone();
+            broken[reserved] ^= 2;
+            assert!(is_corrupt(&broken), "byte {reserved}");
         }
+    }
+
+    #[test]
+    fn a_forward_record_with_a_flag_set_is_corrupt() {
+        let mut record = encode_forward(3, b"key");
+        assert_eq!(decode_forward(&record).unwrap().short_id, 3);
+        record[5] = 1;
+        assert!(matches!(
+            decode_forward(&record),
+            Err(StorageError::Corrupt(_))
+        ));
     }
 }

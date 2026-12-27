@@ -21,8 +21,7 @@ fn index() -> ShortIdIndex {
 /// Retry the engine's retryable outcomes (`WouldBlock` and a stale read), as a
 /// caller must when another writer is mid-commit. The stress tests below
 /// deliberately create that contention; the retry budget inside
-/// `get_or_create`/`record_events` is finite, so exhaustion is not a test
-/// failure.
+/// `get_or_create` is finite, so exhaustion is not a test failure.
 fn retry_contended<T>(mut operation: impl FnMut() -> Result<T, StorageError>) -> T {
     for _ in 0..1_000 {
         match operation() {
@@ -242,22 +241,16 @@ fn a_lowered_max_id_refuses_inside_the_transaction() {
 fn a_batch_allocates_once_and_a_failed_batch_publishes_nothing() {
     let root = test_root("batch");
     let db = Database::open(root.clone()).unwrap();
-    let event = |owner| BatchEvent {
-        owner,
-        owner_payload: None,
-    };
-    let ids = index()
-        .record_events(&db, &[event(b"$a"), event(b"$b"), event(b"$a")])
-        .unwrap();
+    let ids = index().get_or_create(&db, &[b"$a", b"$b", b"$a"]).unwrap();
     assert_eq!(ids, vec![1, 2, 1]);
-    assert_eq!(index().record_events(&db, &[]).unwrap(), Vec::<u32>::new());
+    assert_eq!(index().get_or_create(&db, &[]).unwrap(), Vec::<u32>::new());
 
     // Running out of ids part-way through publishes none of the batch.
     index()
         .set_counter_for_test(&db, SHORT_ID_MAX.saturating_sub(1))
         .unwrap();
     let error = index()
-        .record_events(&db, &[event(b"$e1"), event(b"$e2"), event(b"$e3")])
+        .get_or_create(&db, &[b"$e1", b"$e2", b"$e3"])
         .unwrap_err();
     assert!(error.is_exhausted(), "{error}");
     assert_eq!(index().lookup(&db, b"$e1").unwrap(), None);
@@ -292,183 +285,13 @@ fn record_ids_vary_in_the_bytes_the_index_uses() {
     );
 }
 
-fn owned<'a>(owner: &'a [u8], payload: &'a [u8]) -> BatchEvent<'a> {
-    BatchEvent {
-        owner,
-        owner_payload: Some(payload),
-    }
-}
-
-fn log(db: &Database) -> Vec<(u32, u32, Vec<u8>)> {
-    let counters = index().counters(db).unwrap();
-    index()
-        .owner_log(
-            db,
-            counters.log_epoch,
-            counters.log_epoch_start_seq,
-            counters.next_owner_seq,
-        )
-        .unwrap()
-        .into_iter()
-        .map(|e| (e.seq, e.short_id, e.payload))
-        .collect()
-}
-
-#[test]
-fn recording_an_owner_twice_logs_it_once() {
-    let root = test_root("owner-twice");
-    let db = Database::open(root.clone()).unwrap();
-    index().record_events(&db, &[owned(b"$a", b"pa")]).unwrap();
-    let after_first = index().counters(&db).unwrap();
-    // A replay, a re-fetch, and the same owner twice in one batch.
-    index().record_events(&db, &[owned(b"$a", b"pa")]).unwrap();
-    index()
-        .record_events(&db, &[owned(b"$b", b"pb"), owned(b"$b", b"pb")])
-        .unwrap();
-    index().record_events(&db, &[owned(b"$b", b"pb")]).unwrap();
-    assert_eq!(index().counters(&db).unwrap().next_owner_seq, 3);
-    assert_eq!(
-        log(&db),
-        vec![(1, 1, b"pa".to_vec()), (2, 2, b"pb".to_vec())]
-    );
-    assert_eq!(after_first.next_owner_seq, 2);
-    let report = index().verify(&db).unwrap();
-    assert!(report.is_consistent(), "{:?}", report.problems);
-    assert_eq!(report.owners_checked, 2);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn an_allocated_key_that_becomes_an_owner_is_logged_once() {
-    let root = test_root("owner-after-target");
-    let db = Database::open(root.clone()).unwrap();
-    // `$parent` is allocated an id without being an owner.
-    index().get_or_create(&db, &[b"$parent"]).unwrap();
-    assert_eq!(index().is_owner(&db, b"$parent").unwrap(), Some(false));
-    assert_eq!(log(&db).len(), 0, "an allocated key is not an owner");
-
-    // Now the parent arrives: its bit flips and it is logged, once.
-    index()
-        .record_events(&db, &[owned(b"$parent", b"parent")])
-        .unwrap();
-    index()
-        .record_events(&db, &[owned(b"$parent", b"parent")])
-        .unwrap();
-    assert_eq!(index().is_owner(&db, b"$parent").unwrap(), Some(true));
-    assert_eq!(log(&db).len(), 1);
-    assert!(index().verify(&db).unwrap().is_consistent());
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn conflicting_owner_payloads_in_one_batch_collide() {
-    let root = test_root("owner-conflict");
-    let db = Database::open(root.clone()).unwrap();
-    let error = index()
-        .record_events(&db, &[owned(b"$a", b"one"), owned(b"$a", b"two")])
-        .unwrap_err();
-    assert!(matches!(error, StorageError::Collision(_)), "{error:?}");
-    assert_eq!(index().counters(&db).unwrap().next_owner_seq, 1);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// Several writers record the same owners at once: every owner is logged
-/// exactly once and the log stays dense.
-#[test]
-fn racing_writers_log_each_owner_once() {
-    let root = test_root("owner-race");
-    let db = std::sync::Arc::new(Database::open(root.clone()).unwrap());
-    let keys: Vec<Vec<u8>> = (0..24).map(|i| format!("$e{i}").into_bytes()).collect();
-    let handles: Vec<_> = (0..4)
-        .map(|_| {
-            let db = db.clone();
-            let keys = keys.clone();
-            std::thread::spawn(move || {
-                for key in &keys {
-                    retry_contended(|| index().record_events(&db, &[owned(key, key)]));
-                }
-            })
-        })
-        .collect();
-    for handle in handles {
-        handle.join().unwrap();
-    }
-    let entries = log(&db);
-    assert_eq!(entries.len(), keys.len());
-    let mut payloads: Vec<_> = entries.iter().map(|e| e.2.clone()).collect();
-    payloads.sort();
-    let mut expected = keys.clone();
-    expected.sort();
-    assert_eq!(payloads, expected);
-    assert!(entries
-        .iter()
-        .enumerate()
-        .all(|(i, e)| e.0 as usize == i + 1));
-    let report = index().verify(&db).unwrap();
-    assert!(report.is_consistent(), "{:?}", report.problems);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn purge_removes_the_owner_log_too() {
-    let root = test_root("owner-purge");
-    let db = Database::open(root.clone()).unwrap();
-    index().record_events(&db, &[owned(b"$a", b"pa")]).unwrap();
-    index().purge(&db).unwrap();
-    assert_eq!(index().counters(&db).unwrap(), ScopeCounters::default());
-    assert_eq!(index().is_owner(&db, b"$a").unwrap(), None);
-    // The generation collection is gone: a fresh owner starts a fresh log.
-    index().record_events(&db, &[owned(b"$b", b"pb")]).unwrap();
-    assert_eq!(log(&db), vec![(1, 1, b"pb".to_vec())]);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn verify_checks_each_log_entry_against_its_forward_record() {
-    let root = test_root("verify-log");
-    let db = Database::open(root.clone()).unwrap();
-    index()
-        .record_events(&db, &[owned(b"$a", b"pa"), owned(b"$b", b"pb")])
-        .unwrap();
-    assert!(index().verify(&db).unwrap().is_consistent());
-    // Point entry 2 at id 1: the bit count still matches, the entry is wrong.
-    let counters = index().counters(&db).unwrap();
-    let txn = db.begin_transaction();
-    let mut bad = b"OWNL".to_vec();
-    bad.push(SHORT_ID_FORMAT_VERSION);
-    bad.extend_from_slice(&1_u32.to_be_bytes());
-    bad.extend_from_slice(b"pb");
-    txn.put(
-        POOL,
-        index().owner_log_collection(counters.log_epoch),
-        super::short_id::owner_log_record_id_for_test(2),
-        &crate::storage::NodeData::new(bytes::Bytes::from(bad)),
-    )
-    .unwrap();
-    txn.commit().unwrap();
-    let report = index().verify(&db).unwrap();
-    assert!(
-        report.problems.iter().any(|p| p.contains("repeats id 1")),
-        "{:?}",
-        report.problems
-    );
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// `verify` racing a writer must never report a problem on a healthy store:
 /// a pass that overlapped a commit is discarded and rerun.
 #[test]
 fn verify_racing_a_writer_reports_no_false_problems() {
     let root = test_root("verify-race");
     let db = std::sync::Arc::new(Database::open(root.clone()).unwrap());
-    // Ids that already exist as non-owners: the writer flips their owner bits
-    // under a pass that has already fixed its counters.
+    // Enough ids that a pass over them overlaps the writer's commits.
     let keys: Vec<Vec<u8>> = (0..600).map(|i| format!("$e{i}").into_bytes()).collect();
     let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     index().get_or_create(&db, &refs).unwrap();
@@ -477,9 +300,9 @@ fn verify_racing_a_writer_reports_no_false_problems() {
     let writer = {
         let db = db.clone();
         std::thread::spawn(move || {
-            for (position, key) in keys.iter().enumerate() {
-                let key = key.clone();
-                index().record_events(&db, &[owned(&key, &key)]).unwrap();
+            for position in 0..40 {
+                let key = format!("$new{position}");
+                index().get_or_create(&db, &[key.as_bytes()]).unwrap();
                 if position == 0 {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
@@ -494,7 +317,7 @@ fn verify_racing_a_writer_reports_no_false_problems() {
     writer.join().unwrap();
     let report = index().verify(&db).unwrap();
     assert!(report.is_consistent(), "{:?}", report.problems);
-    assert_eq!(report.owners_checked, 600);
+    assert_eq!(report.ids_checked, 640);
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
