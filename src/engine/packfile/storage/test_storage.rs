@@ -15557,6 +15557,11 @@ fn a_missing_collection_generation_fence_stops_the_open() {
         PackfileStorage::open_read_only(dir.clone()).is_err(),
         "read-only opens must refuse it too"
     );
+
+    // What the error tells an operator to create, once they have checked.
+    fs::write(&fences, b"").unwrap();
+    drop(PackfileStorage::open_read_only(dir.clone()).unwrap());
+    drop(PackfileStorage::open(dir.clone()).unwrap());
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -2150,3 +2150,25 @@ fn a_collection_floor_above_every_pack_numbers_new_packs_from_it() {
     let (slot, _offset) = pool.put_record(&record).unwrap();
     assert!(pool.get_shard(slot).unwrap().creation_seq >= 100);
 }
+
+/// Several threads can make a new pool's first write at once. One that finds no
+/// ledger must not then take another's first pack for a lost ledger.
+#[test]
+fn threads_racing_to_create_a_pool_all_succeed() {
+    let root = test_dir("create_pool_race");
+    for round in 0..200 {
+        let dir = root.join(round.to_string());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (dir, start) = (&dir, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    super::create_pool_dir(dir).unwrap();
+                    fs::write(dir.join(format!("{thread}.pack")), b"history").unwrap();
+                });
+            }
+        });
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -153,9 +153,22 @@ pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
 /// A ledger is never replaced, and a pool that has history but no ledger is
 /// refused: that ledger was lost.
 pub(crate) fn create_pool_dir(dir: &Path) -> io::Result<()> {
+    // Another thread may be making this pool's first write. Without the lock it
+    // could create the ledgers and a pack between the two checks below, and the
+    // ledgers would look lost. No other process writes to the pool.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     create_dir_all_durable(dir)?;
     let ledger = dir.join(DELETION_LEDGER_FILE);
     let fences = dir.join(GENERATION_FENCE_FILE);
+    let ledger_exists = ledger.try_exists()?;
+    let fences_exists = fences.try_exists()?;
+    if ledger_exists && fences_exists {
+        return Ok(());
+    }
+    let _create = CREATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ledger_exists = ledger.try_exists()?;
     let fences_exists = fences.try_exists()?;
     if ledger_exists && fences_exists {

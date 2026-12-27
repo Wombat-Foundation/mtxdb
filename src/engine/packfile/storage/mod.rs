@@ -3575,6 +3575,12 @@ impl PackfileStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StorageError::Io(error)),
         };
+        // An empty file is an empty table: what an operator may create for a
+        // pool that never recreated a collection, and what a crash can leave of
+        // a new pool's first one. Every later write replaces the file whole.
+        if bytes.is_empty() {
+            return Ok(Some(HashMap::new()));
+        }
         if bytes.len() < HEADER_LEN + 4 || &bytes[..8] != b"MTXGEN1\0" {
             return Err(StorageError::Corrupt(format!(
                 "{} has an invalid collection-generation header",
