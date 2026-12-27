@@ -121,9 +121,8 @@ pub mod interop;
 mod io;
 /// Checksummed append-only journal primitives for durable group commits.
 ///
-/// This module itself stays always-on: the write-ahead journal
-/// (`enable_journal`/`replay_journal`) is a same-process durability/group-
-/// commit accelerator any embedded deployment can opt into. The cross-process
+/// This module itself stays always-on: a [`database::Database`] writes every
+/// pool through one journal at its root. The cross-process
 /// *read-committed overlay* built on top of it — letting a separate OS process
 /// observe a live writer's committed-but-not-yet-checkpointed data — is always
 /// available too; see `packfile::storage::read_journal`.

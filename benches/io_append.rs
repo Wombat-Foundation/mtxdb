@@ -50,16 +50,16 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use mtxdb::journal::Journal;
+use mtxdb::journal::{Journal, JournalCoordinator};
 use mtxdb::packfile::storage::SyncTimings;
 use mtxdb::packfile::ChecksumPolicy;
 use mtxdb::shard::AppendPolicy;
 use mtxdb::storage::{NodeData, NodeId, StorageEngine};
-use mtxdb::PackfileStorage;
+use mtxdb::{PackfileStorage, ShardType};
 
 const COLLECTION: [u8; 16] = [0xA7; 16];
 
@@ -183,7 +183,13 @@ fn run_once(config: Config, name: &'static str) -> Row {
         store
     };
     if config.journal {
-        store.enable_journal(&wal).expect("enable journal");
+        let (journal, scan) = Journal::open(&wal).expect("open journal");
+        store
+            .enable_shared_journal(
+                Arc::new(JournalCoordinator::new(journal, &scan)),
+                ShardType::State,
+            )
+            .expect("enable journal");
     }
 
     let entries: Vec<(NodeId, NodeData)> = (0..config.records)

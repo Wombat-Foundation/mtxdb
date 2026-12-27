@@ -4201,12 +4201,12 @@ impl PolicyHarness {
     /// Returns whether the checkpoint was forced.
     fn sync(&mut self, pool: crate::layout::ShardType) -> bool {
         let index = pool.index();
-        let forced = self.coordinator.should_force_reclaim_checkpoint(Some(pool))
+        let forced = self.coordinator.should_force_reclaim_checkpoint(pool)
             && self.published[index] > self.reported[index];
         if forced {
             self.checkpoint(pool);
         }
-        self.coordinator.remediate_blockers(Some(pool));
+        self.coordinator.remediate_blockers(pool);
         forced
     }
 }

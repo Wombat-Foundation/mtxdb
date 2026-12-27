@@ -259,8 +259,7 @@ pub fn is_database_root(root: &Path) -> io::Result<bool> {
 ///
 /// Walks `dir` and its ancestors looking for a `db.meta` descriptor. This is
 /// how a store opened on `root/<pool>` discovers that it lives inside a
-/// database root (see the per-pool journal gate in
-/// [`PackfileStorage::enable_journal`](crate::PackfileStorage::enable_journal)).
+/// database root.
 ///
 /// # Errors
 /// Returns `InvalidData` if a descriptor is found but unrecognized, so a

@@ -1,4 +1,5 @@
 use super::*;
+use crate::journal::Journal;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -334,7 +335,7 @@ fn read_committed_overlay_ignores_entries_the_checkpoint_covers() {
     // the covered LSN atomically, so the node is both durable and covered
     // rather than the test merely claiming coverage the index never had.
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -607,7 +608,7 @@ fn read_committed_overlay_reloads_after_reclaim_advances_coverage() {
     // A real writer checkpoints `first` and reclaims through its LSN, so the
     // checkpoint embeds coverage 1 and its index contains `first`.
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -693,7 +694,7 @@ fn open_reclaim_fixture(label: &str) -> ReclaimFixture {
     // (which reclaims), instead of appending a delta that does not.
     fs::remove_file(PackfileStorage::index_checkpoint_path(&dir)).unwrap();
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     // Make every sync checkpoint and reclaim so each round is deterministic.
     writer.journal().unwrap().set_reclaim_trigger_len(1);
 
@@ -868,7 +869,7 @@ fn reclaim_advances_without_a_streaming_reader() {
 
     fs::remove_file(PackfileStorage::index_checkpoint_path(&dir)).unwrap();
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer.journal().unwrap().set_reclaim_trigger_len(1);
 
     let advances = run_reclaim_rounds(&writer, &wal, &collection, |_| {});
@@ -907,7 +908,7 @@ fn read_committed_reload_skips_the_exact_pack_gate() {
     // advances and the segment is reclaimed through it.
     fs::remove_file(PackfileStorage::index_checkpoint_path(&dir)).unwrap();
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -990,7 +991,7 @@ fn repack_persists_checkpoint_so_read_journal_reload_survives_retirement() {
     // now-empty source shard actually unlinks the file, rather than
     // leaving it alive because another collection still references it.
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -1050,7 +1051,7 @@ fn repack_persisted_checkpoint_reload_resolves_record_by_post_repack_offset() {
     let node = [0x61u8; 16];
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -1106,7 +1107,7 @@ fn post_repack_delta_epoch_replays_for_a_cold_reader() {
     let third = [0x83u8; 16];
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
 
     // Commit enough that a checkpoint lands and rotates the delta epoch.
     writer
@@ -1324,7 +1325,7 @@ fn force_index_checkpoint_rewrites_with_and_without_pending_delta() {
     let wal = dir.join("wal.bin");
     let checkpoint_path = PackfileStorage::index_checkpoint_path(&dir);
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&wal).unwrap();
+    store.enable_journal_for_test(&wal);
 
     // The pool creates its first pack lazily, so that first write changes the
     // pack set and takes a full checkpoint. Do it up front so the steps below
@@ -1337,8 +1338,8 @@ fn force_index_checkpoint_rewrites_with_and_without_pending_delta() {
         )
         .unwrap();
     assert!(
-        !dir.join("journal.required").exists(),
-        "a standalone journal must not mark the pool as requiring a shared WAL"
+        dir.join("journal.required").exists(),
+        "a journaled write marks the pool as requiring its WAL"
     );
     let journal = store.journal().expect("journal enabled");
     let target = journal.published_lsn();
@@ -1388,7 +1389,7 @@ fn force_index_checkpoint_rewrites_with_and_without_pending_delta() {
 fn detached_force_checkpoint_counts_like_the_synchronous_fallback() {
     let dir = test_dir("detached_force_checkpoint_metric");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(dir.join("wal.bin")).unwrap();
+    store.enable_journal_for_test(dir.join("wal.bin"));
 
     // Background off: the detached call falls back to the synchronous path,
     // which counts the write it performed.
@@ -1561,7 +1562,7 @@ fn read_committed_publish_signal_skips_the_stat_until_a_group_is_published() {
     // The writer opens the journal, which creates the publish signal, then
     // publishes one group through the coordinator (the real write path).
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -3933,7 +3934,7 @@ fn checkpoint_rewrite_budget_defers_invalidated_rewrites() {
 fn journal_sync_routes_durability_through_wal() {
     let dir = test_dir("journal_sync_routing");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(dir.join("wal.bin")).unwrap();
+    store.enable_journal_for_test(dir.join("wal.bin"));
     let id = distinct_id(7);
     store
         .put(
@@ -4015,7 +4016,7 @@ fn journal_replays_post_checkpoint_mutations_on_reopen() {
     let id = distinct_id(9);
     {
         let store = PackfileStorage::open(dir.clone()).unwrap();
-        store.enable_journal(&journal_path).unwrap();
+        store.enable_journal_for_test(&journal_path);
         store
             .put(
                 &TEST_COLLECTION,
@@ -4036,7 +4037,7 @@ fn journal_replays_post_checkpoint_mutations_on_reopen() {
         store.sync_all().unwrap();
     }
     let reopened = PackfileStorage::open(dir.clone()).unwrap();
-    reopened.enable_journal(&journal_path).unwrap();
+    reopened.enable_journal_for_test(&journal_path);
     let replayed = reopened.replay_journal().unwrap();
     assert!(
         replayed >= 1,
@@ -4056,7 +4057,7 @@ fn single_pool_reclaim_then_replay_surviving_group() {
     let surviving_id = distinct_id(11);
     {
         let store = PackfileStorage::open(dir.clone()).unwrap();
-        store.enable_journal(&journal_path).unwrap();
+        store.enable_journal_for_test(&journal_path);
         store
             .put(
                 &TEST_COLLECTION,
@@ -4074,7 +4075,13 @@ fn single_pool_reclaim_then_replay_surviving_group() {
             )
             .unwrap();
         let reclaimed_lsn = store.journal().unwrap().published_lsn();
+        // Over the trigger, so this sync covers and reclaims the group.
+        store.journal().unwrap().set_reclaim_trigger_len(1);
         store.sync_all().unwrap();
+        store
+            .journal()
+            .unwrap()
+            .set_reclaim_trigger_len(64 * 1024 * 1024);
 
         store
             .put(
@@ -4087,11 +4094,15 @@ fn single_pool_reclaim_then_replay_surviving_group() {
         let journal = store.journal().unwrap();
         let surviving_lsn = journal.published_lsn();
         assert!(surviving_lsn > reclaimed_lsn);
-        journal.reclaim_through(reclaimed_lsn).unwrap();
+        assert_eq!(
+            Journal::scan_read_only(&journal_path).unwrap().base_lsn,
+            reclaimed_lsn + 1,
+            "only the older groups were reclaimed"
+        );
     }
 
     let reopened = PackfileStorage::open(dir.clone()).unwrap();
-    reopened.enable_journal(&journal_path).unwrap();
+    reopened.enable_journal_for_test(&journal_path);
     assert_eq!(reopened.replay_journal().unwrap(), 1);
     assert!(reopened
         .get(&TEST_COLLECTION, &surviving_id)
@@ -4115,7 +4126,7 @@ fn checkpoint_records_the_committed_journal_lsn() {
     let dir = test_dir("journal_checkpoint_committed_lsn");
     let journal_path = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&journal_path).unwrap();
+    store.enable_journal_for_test(&journal_path);
 
     // Commit one mutation so the journal has a non-zero durable prefix.
     store
@@ -4229,7 +4240,7 @@ fn a_background_checkpoint_holds_the_wal_until_its_image_is_durable() {
     let dir = test_dir("bg_checkpoint_holds_wal");
     let journal_path = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&journal_path).unwrap();
+    store.enable_journal_for_test(&journal_path);
     store.set_background_checkpoint(true);
     let covered_before = store.durable_coverage();
     put_bytes(&store, 1);
@@ -4250,7 +4261,7 @@ fn a_background_checkpoint_holds_the_wal_until_its_image_is_durable() {
     // A crash now finds no new image, the old (absent) one, and the WAL.
     let crashed = copy_store_dir(&dir, "bg_checkpoint_holds_wal_crash");
     let after_crash = PackfileStorage::open(crashed.clone()).unwrap();
-    after_crash.enable_journal(crashed.join("wal.bin")).unwrap();
+    after_crash.enable_journal_for_test(crashed.join("wal.bin"));
     after_crash.replay_journal().unwrap();
     assert_all_present(&after_crash, &[1, 2]);
     drop(after_crash);
@@ -4265,7 +4276,7 @@ fn a_background_checkpoint_holds_the_wal_until_its_image_is_durable() {
     assert!(store.checkpoint_breakdown().is_some());
     drop(store);
     let reopened = PackfileStorage::open(dir.clone()).unwrap();
-    reopened.enable_journal(&journal_path).unwrap();
+    reopened.enable_journal_for_test(&journal_path);
     reopened.replay_journal().unwrap();
     assert_all_present(&reopened, &[1, 2]);
 }
@@ -4279,7 +4290,7 @@ fn a_collection_created_during_a_background_checkpoint_is_not_lost() {
     let dir = test_dir("bg_checkpoint_new_collection");
     let journal_path = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&journal_path).unwrap();
+    store.enable_journal_for_test(&journal_path);
     store.set_background_checkpoint(true);
     put_bytes(&store, 1);
     let release = hold_next_checkpoint_tail(&store, false);
@@ -4295,7 +4306,7 @@ fn a_collection_created_during_a_background_checkpoint_is_not_lost() {
     store.sync().unwrap();
     let crashed = copy_store_dir(&dir, "bg_checkpoint_new_collection_crash");
     let after_crash = PackfileStorage::open(crashed.clone()).unwrap();
-    after_crash.enable_journal(crashed.join("wal.bin")).unwrap();
+    after_crash.enable_journal_for_test(crashed.join("wal.bin"));
     after_crash.replay_journal().unwrap();
     assert!(after_crash
         .get(&SECOND_COLLECTION, &distinct_id(9))
@@ -4306,7 +4317,7 @@ fn a_collection_created_during_a_background_checkpoint_is_not_lost() {
     store.wait_for_checkpoint();
     drop(store);
     let reopened = PackfileStorage::open(dir.clone()).unwrap();
-    reopened.enable_journal(&journal_path).unwrap();
+    reopened.enable_journal_for_test(&journal_path);
     reopened.replay_journal().unwrap();
     assert_all_present(&reopened, &[1]);
     assert!(reopened
@@ -4323,7 +4334,7 @@ fn a_failed_background_checkpoint_keeps_the_wal_and_is_retried() {
         let dir = test_dir("bg_checkpoint_fails");
         let journal_path = dir.join("wal.bin");
         let store = PackfileStorage::open(dir.clone()).unwrap();
-        store.enable_journal(&journal_path).unwrap();
+        store.enable_journal_for_test(&journal_path);
         store.set_background_checkpoint(true);
         put_bytes(&store, 1);
         let release = hold_next_checkpoint_tail(&store, true);
@@ -4343,7 +4354,7 @@ fn a_failed_background_checkpoint_keeps_the_wal_and_is_retried() {
         assert!(store.durable_coverage() > 0, "the retry installed an image");
         drop(store);
         let reopened = PackfileStorage::open(dir.clone()).unwrap();
-        reopened.enable_journal(&journal_path).unwrap();
+        reopened.enable_journal_for_test(&journal_path);
         reopened.replay_journal().unwrap();
         assert_all_present(&reopened, &[1, 2]);
     };
@@ -4380,7 +4391,7 @@ fn changes_recovered_from_the_wal_are_logged_once() {
     let dir = test_dir("wal_recovery_logged");
     let journal_path = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&journal_path).unwrap();
+    store.enable_journal_for_test(&journal_path);
     put_bytes(&store, 1);
     put_bytes(&store, 2);
     drop(store);
@@ -4388,7 +4399,7 @@ fn changes_recovered_from_the_wal_are_logged_once() {
     let ((), events) = crate::test_diagnostics::capture_events(|| {
         for _ in 0..2 {
             let reopened = PackfileStorage::open(dir.clone()).unwrap();
-            reopened.enable_journal(&journal_path).unwrap();
+            reopened.enable_journal_for_test(&journal_path);
             reopened.replay_journal().unwrap();
             reopened.sync_all().unwrap();
         }
@@ -4408,7 +4419,7 @@ fn a_sync_in_the_wal_emergency_zone_waits_for_the_tail() {
     let dir = test_dir("bg_checkpoint_emergency");
     let journal_path = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&journal_path).unwrap();
+    store.enable_journal_for_test(&journal_path);
     store.set_background_checkpoint(true);
     put_bytes(&store, 1);
     let release = hold_next_checkpoint_tail(&store, false);
@@ -5687,7 +5698,7 @@ fn put_many_publishes_one_journal_group_for_the_whole_batch() {
     let dir = test_dir("put_many_one_wal_group");
     let wal = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&wal).unwrap();
+    store.enable_journal_for_test(&wal);
 
     let entries: Vec<_> = (0..64u8)
         .map(|byte| {
@@ -10288,7 +10299,7 @@ fn a_journal_sync_fsyncs_packs_once_a_budget_of_them_is_unsynced() {
         let dir = test_dir(&format!("pack_budget_{budget}"));
         let wal = dir.join("budget.wal");
         let store = PackfileStorage::open(dir.clone()).unwrap();
-        store.enable_journal(&wal).unwrap();
+        store.enable_journal_for_test(&wal);
         let collection = [0x11u8; 16];
         // The first sync is the store's first checkpoint, which fsyncs every
         // pack whatever the budget; take it before measuring the delta path.
@@ -10335,7 +10346,7 @@ fn a_checkpoint_leaves_no_pack_bytes_unsynced_whatever_the_budget() {
         let dir = test_dir(&format!("checkpoint_syncs_packs_{budget}"));
         let wal = dir.join("checkpoint.wal");
         let store = PackfileStorage::open(dir.clone()).unwrap();
-        store.enable_journal(&wal).unwrap();
+        store.enable_journal_for_test(&wal);
         store.set_pack_fsync_budget(budget);
         let collection = [0x12u8; 16];
         for index in 0..32u8 {
@@ -10366,7 +10377,7 @@ fn a_reader_sees_records_covered_only_by_a_delta_coverage_batch() {
     let key = |index: u8| [index; 16];
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     // Force the coverage step on every sync.
     writer.journal().unwrap().set_reclaim_trigger_len(1);
     writer
@@ -10438,7 +10449,7 @@ fn a_reader_attached_earlier_reloads_through_the_delta_coverage_prefix() {
     let value = |bytes: &'static [u8]| NodeData::new(bytes::Bytes::from_static(bytes));
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer.journal().unwrap().set_reclaim_trigger_len(1);
     writer.put(&collection, &key(1), &value(b"one")).unwrap();
     writer.sync().unwrap();
@@ -10502,7 +10513,7 @@ fn a_reader_reloads_through_a_burst_that_grows_the_table() {
     let wal = dir.join("wal.bin");
     let collection = [0x4D; 16];
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer.journal().unwrap().set_reclaim_trigger_len(1);
     writer
         .put(
@@ -10584,7 +10595,7 @@ fn writer_with_coverage_steps(
     records: u8,
 ) -> PackfileStorage {
     let writer = PackfileStorage::open(dir.to_path_buf()).unwrap();
-    writer.enable_journal(wal).unwrap();
+    writer.enable_journal_for_test(wal);
     writer.journal().unwrap().set_reclaim_trigger_len(1);
     for index in 1..=records {
         writer
@@ -10599,6 +10610,15 @@ fn writer_with_coverage_steps(
     writer
 }
 
+/// Attach a journal, returning the refusal instead of panicking on it.
+fn try_enable_journal(store: &PackfileStorage, wal: &std::path::Path) -> Result<(), StorageError> {
+    let (journal, scan) = Journal::open(wal).map_err(StorageError::Io)?;
+    store.enable_shared_journal(
+        std::sync::Arc::new(crate::journal::JournalCoordinator::new(journal, &scan)),
+        crate::layout::ShardType::State,
+    )
+}
+
 /// Reopen a store with a journal and check every record is served.
 fn reopen_and_read_all(
     dir: &std::path::Path,
@@ -10606,7 +10626,7 @@ fn reopen_and_read_all(
     records: u8,
 ) -> PackfileStorage {
     let reopened = PackfileStorage::open(dir.to_path_buf()).unwrap();
-    reopened.enable_journal(wal).unwrap();
+    reopened.enable_journal_for_test(wal);
     reopened.replay_journal().unwrap();
     for index in 1..=records {
         let value = reopened.get(&[0x4Du8; 16], &[index; 16]).unwrap();
@@ -10653,10 +10673,11 @@ fn a_writer_recovers_from_a_reclaim_licensed_by_a_delta_coverage_batch() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A coverage batch that is torn, or whose bytes are damaged, claims
-/// nothing. The journal was reclaimed on the strength of it and cannot help,
-/// but the packs it described are durable, so the reopen rebuilds the index
-/// from them and every record is still there.
+/// A coverage batch that is torn, or whose bytes are damaged, claims nothing.
+/// A crash cannot leave this: the batch is synced before the journal is
+/// reclaimed on the strength of it. After damage, the collection versions it
+/// carried are gone, so a writer must refuse the store rather than open it with
+/// older ones. The packs are durable, so a reader still finds every record.
 #[test]
 fn a_torn_or_damaged_coverage_batch_loses_no_records() {
     let dir = test_dir("torn_delta_coverage");
@@ -10691,11 +10712,26 @@ fn a_torn_or_damaged_coverage_batch_loses_no_records() {
             claimed == checkpoint.covered_lsn.max(last_claim),
             "{label}: coverage must come only from what still validates"
         );
-        let reopened = reopen_and_read_all(&dir, &wal, 6);
-        drop(reopened);
-        // A reopen must not have kept the damaged log going.
-        fs::write(&delta_path, &intact).unwrap();
+        let refused =
+            try_enable_journal(&PackfileStorage::open(dir.clone()).unwrap(), &wal).unwrap_err();
+        assert!(
+            refused.to_string().contains("no readable version baseline"),
+            "{label}: {refused}"
+        );
+        let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
+        for index in 1..=6_u8 {
+            let value = reader.get(&[0x4Du8; 16], &[index; 16]).unwrap();
+            assert_eq!(
+                value.map(|data| data.bytes.to_vec()),
+                Some(vec![index; 16]),
+                "{label}: record {index}"
+            );
+        }
+        drop(reader);
     }
+    // Refusing must not have changed the store: with the log back, it opens.
+    fs::write(&delta_path, &intact).unwrap();
+    drop(reopen_and_read_all(&dir, &wal, 6));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -10707,7 +10743,7 @@ fn a_sync_under_the_trigger_claims_no_coverage() {
     let dir = test_dir("no_coverage_under_trigger");
     let wal = dir.join("wal.bin");
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &[0x4Du8; 16],
@@ -12055,7 +12091,7 @@ fn read_snapshot_rejects_a_writer_restart() {
     drop(seed);
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -12078,7 +12114,7 @@ fn read_snapshot_rejects_a_writer_restart() {
     // stale view.
     drop(writer);
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -12161,7 +12197,7 @@ fn read_snapshot_survives_reclaiming_the_group_it_applied() {
     drop(seed);
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer
         .put(
             &collection,
@@ -13042,6 +13078,30 @@ fn in_class(name: &str, class: &str) -> bool {
     }
 }
 
+/// Whether a writer may refuse to open `candidate`, made by reverting the crash
+/// classes in `mask` to the previous step.
+///
+/// It may when the WAL is this step's, already reclaimed, but a file that
+/// carried the coverage for that reclaim (checkpoint, versions or delta log) is
+/// the previous step's. Each of those is synced before the WAL is rewritten, so
+/// a crash cannot leave that mix, and a store that cannot restore its collection
+/// versions must not open with older ones. The same holds when no baseline file
+/// is left at all while `journal.lsn`, written last, claims coverage.
+fn may_lack_a_version_baseline(candidate: &std::path::Path, mask: u8) -> bool {
+    let reverted = |wanted: &str| {
+        CRASH_CLASSES
+            .iter()
+            .enumerate()
+            .any(|(bit, class)| *class == wanted && mask & (1 << bit) != 0)
+    };
+    let baseline_reverted = ["index.checkpoint", "index.versions", "index.delta."]
+        .into_iter()
+        .any(reverted);
+    let no_baseline =
+        !candidate.join("index.versions").exists() && !candidate.join("index.checkpoint").exists();
+    (!reverted("wal.bin") && baseline_reverted) || no_baseline
+}
+
 /// The files in one crash class, name and bytes, for deciding whether reverting
 /// that class between two images can change anything.
 fn class_snapshot(dir: &std::path::Path, class: &str) -> Vec<(String, Vec<u8>)> {
@@ -13073,7 +13133,7 @@ fn power_loss_images_lose_no_acknowledged_record() {
     let dir = test_dir("power_loss_live");
     let wal = dir.join("wal.bin");
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer.journal().unwrap().set_reclaim_trigger_len(1);
 
     let mut images: Vec<PathBuf> = vec![copy_store(&dir, "power_loss_img0")];
@@ -13131,8 +13191,7 @@ fn power_loss_images_lose_no_acknowledged_record() {
                 || -> Result<bool, String> {
                     let reopened = PackfileStorage::open(candidate.clone())
                         .map_err(|error| error.to_string())?;
-                    reopened
-                        .enable_journal(candidate.join("wal.bin"))
+                    try_enable_journal(&reopened, &candidate.join("wal.bin"))
                         .map_err(|error| error.to_string())?;
                     reopened
                         .replay_journal()
@@ -13146,23 +13205,10 @@ fn power_loss_images_lose_no_acknowledged_record() {
                     }))
                 },
             ));
-            // One state may refuse to open instead of serving the records: the
-            // checkpoint and the versions file both gone while `journal.lsn`
-            // still claims coverage, which only exists at the first checkpoint,
-            // where there is no earlier version of either to revert to. The
-            // publication order (checkpoint and versions made durable by one
-            // directory barrier, only then `journal.lsn`) never leaves it, and a
-            // store that cannot restore its collection versions must not open
-            // with an empty baseline. So the refusal must be that explicit
-            // guard, and only when neither baseline file is left; any other
-            // error, panic or lost record is a failure.
             let refused_without_a_baseline = matches!(
                 &outcome,
-                Ok(Err(message))
-                    if message.contains("no readable version baseline")
-                        && !candidate.join("index.versions").exists()
-                        && !candidate.join("index.checkpoint").exists()
-            );
+                Ok(Err(message)) if message.contains("no readable version baseline")
+            ) && may_lack_a_version_baseline(&candidate, mask);
             if !matches!(outcome, Ok(Ok(true))) && !refused_without_a_baseline {
                 let lost: Vec<&str> = CRASH_CLASSES
                     .iter()
@@ -13253,7 +13299,7 @@ fn a_torn_unacknowledged_tail_never_costs_an_acknowledged_record() {
 
     let check = |candidate: &std::path::Path, what: &str| {
         let reopened = PackfileStorage::open(candidate.to_path_buf()).unwrap();
-        reopened.enable_journal(candidate.join("wal.bin")).unwrap();
+        reopened.enable_journal_for_test(candidate.join("wal.bin"));
         reopened.replay_journal().unwrap();
         for index in 1..=4_u8 {
             assert_eq!(
@@ -13402,7 +13448,7 @@ fn a_coverage_batch_syncs_the_directory_of_a_log_an_earlier_batch_created() {
     let dir = test_dir("delta_dirsync");
     let wal = dir.join("wal.bin");
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     let put = |i: u8| {
         writer
             .put(
@@ -13446,7 +13492,7 @@ fn a_coverage_batch_skips_the_directory_sync_once_the_log_entry_is_durable() {
     // syncs its own parent, which must not be confused with the log's entry.
     let wal = test_dir("delta_dirsync_once_wal").join("wal.bin");
     let writer = PackfileStorage::open(store_dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    writer.enable_journal_for_test(&wal);
     writer.journal().unwrap().set_reclaim_trigger_len(1);
     let put = |i: u8| {
         writer
@@ -14522,7 +14568,6 @@ fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
         logical_versions: Vec::new(),
         prepared,
         journal: None,
-        pool_tag: 0,
         durable_coverage: Arc::new(AtomicU64::new(0)),
         persisted_journal_lsn: Arc::new(AtomicU64::new(0)),
         journal_lsn_lock: Arc::new(parking_lot::Mutex::new(())),

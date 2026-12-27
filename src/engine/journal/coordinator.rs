@@ -572,6 +572,7 @@ impl JournalCoordinator {
                         // it durable through an unhooked fsync.
                         return Ok(Some(journal.skipped_reclaim()));
                     }
+                    self.run_reclaim_hook();
                     let reclaimed = journal.reclaim_through_with_blocker(covered_lsn, blocked_by);
                     if reclaimed.is_ok() {
                         self.bump_publish_signal();
@@ -685,7 +686,7 @@ impl JournalCoordinator {
     /// with no journal or persistence lock held, at most once per further
     /// eighth of the trigger of growth unless coverage moved, and never from
     /// inside another remediation.
-    pub fn remediate_blockers(&self, caller: Option<ShardType>) {
+    pub fn remediate_blockers(&self, caller: ShardType) {
         if REMEDIATING.with(std::cell::Cell::get) {
             return;
         }
@@ -709,7 +710,7 @@ impl JournalCoordinator {
         };
         REMEDIATING.with(|flag| flag.set(true));
         for pool in self.reclaim_blockers() {
-            if Some(pool) != caller {
+            if pool != caller {
                 remediate(pool);
             }
         }
@@ -1494,7 +1495,7 @@ impl JournalCoordinator {
     /// that is what un-stalls it. The emergency zone does not lift the wait:
     /// measured, it only repeated checkpoints that reclaimed nothing.
     #[must_use]
-    pub fn should_force_reclaim_checkpoint(&self, pool: Option<ShardType>) -> bool {
+    pub fn should_force_reclaim_checkpoint(&self, pool: ShardType) -> bool {
         let len = self.segment_len();
         if len <= self.reclaim_trigger_len() {
             return false;
@@ -1504,13 +1505,13 @@ impl JournalCoordinator {
 
     /// Whether a stalled reclaim (if there is one) still lets `pool`'s sync
     /// force a checkpoint at segment length `len`.
-    fn stall_permits_forcing(&self, len: u64, pool: Option<ShardType>) -> bool {
+    fn stall_permits_forcing(&self, len: u64, pool: ShardType) -> bool {
         let Some(stall) = *self.reclaim_stall.lock() else {
             return true;
         };
         self.coverage_epoch.load(Ordering::Acquire) != stall.coverage_epoch
             || len >= stall.at_len.saturating_add(self.reclaim_retry_growth())
-            || pool.is_some_and(|pool| self.reclaim_blockers().contains(&pool))
+            || self.reclaim_blockers().contains(&pool)
     }
 
     /// What the journal's in-memory group directory holds: its entry count and

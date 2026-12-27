@@ -1,3 +1,4 @@
+use crate::journal::Journal;
 use std::fs;
 
 use super::super::*;

@@ -19,10 +19,9 @@ use crate::index::redo::RedoRecord;
 use crate::index::table::BucketCandidate;
 use crate::index::table::BucketUndo;
 use crate::index::{BucketIndex, InsertError};
-use crate::journal::pool_tag;
 use crate::journal::{
-    pool_from_tag, DurabilityToken, GroupCommitConfig, Journal, JournalCoordinator,
-    Mutation as JournalMutation, TXN_STAGE_PUT_OVERHEAD_BYTES,
+    DurabilityToken, GroupCommitConfig, JournalCoordinator, Mutation as JournalMutation,
+    TXN_STAGE_PUT_OVERHEAD_BYTES,
 };
 use crate::packfile::{self, FrameMetadata, PackId, Record};
 use crate::shard;
@@ -2385,16 +2384,12 @@ pub struct PackfileStorage {
     /// Serializes checkpoint/delta persistence calls while allowing the
     /// delta-state mutex to be released during whole-index snapshot encoding.
     index_persist_lock: parking_lot::Mutex<()>,
-    /// Optional write-ahead journal coordinator. When present, every mutation
-    /// is published to it and `sync` commits a single durable group, so the
-    /// per-shard pack fsyncs and the index checkpoint can be deferred without
-    /// risking acknowledged data (see [`Self::enable_journal`]).
-    journal: parking_lot::Mutex<Option<Arc<JournalCoordinator>>>,
-    /// Pool tag this store publishes under on a shared journal, as a
-    /// [`crate::journal::pool_tag`] code (`0` = not attached to a shared journal pool). Set by
-    /// [`Self::enable_shared_journal`]; read on the publish and replay hot
-    /// paths, so it is a plain atomic rather than behind the journal mutex.
-    journal_pool: std::sync::atomic::AtomicU8,
+    /// The database's write-ahead journal and the pool this store publishes
+    /// under. When present, every mutation is published to it and `sync` commits
+    /// a single durable group, so the per-shard pack fsyncs and the index
+    /// checkpoint can be deferred without risking acknowledged data (see
+    /// [`Self::enable_shared_journal`]).
+    journal: parking_lot::Mutex<Option<PoolJournal>>,
     /// Whether the store already had collection-version history when opened.
     /// Kept separate from `requires_journal`: an empty pool may be attached to
     /// a journal before it has any version table.
@@ -2776,12 +2771,8 @@ impl PackfileStorage {
         if effective != persisted {
             write_journal_lsn_file(&self.base_dir, &self.persisted_journal_lsn, effective)?;
         }
-        if let Some(journal) = self.journal() {
-            let _ = report_coverage_and_reclaim_via(
-                &journal,
-                self.journal_pool.load(Ordering::Acquire),
-                effective,
-            );
+        if let Some(journal) = self.pool_journal() {
+            let _ = journal.report_coverage_and_reclaim(effective);
         }
         Ok(effective)
     }
@@ -5257,20 +5248,15 @@ impl PackfileStorage {
     ///
     /// # Errors
     /// Returns [`StorageError::Unsupported`] unless this store is attached to
-    /// a pool-tagged shared journal.
+    /// a shared journal.
     pub fn recheck_collection_version(
         &self,
         collection_id: &[u8; 16],
         expected: u64,
     ) -> Result<bool, StorageError> {
-        let journal = self.journal().ok_or_else(|| {
+        let PoolJournal { journal, pool } = self.pool_journal().ok_or_else(|| {
             StorageError::Unsupported(
                 "collection logical versions require an enabled shared journal".to_owned(),
-            )
-        })?;
-        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire)).ok_or_else(|| {
-            StorageError::Unsupported(
-                "collection logical versions require a pool-tagged shared journal".to_owned(),
             )
         })?;
         Ok(journal.collection_version(pool, collection_id) == expected)
@@ -6942,22 +6928,12 @@ impl PackfileStorage {
         if bindings.is_empty() {
             return;
         }
-        let Some(journal) = self.journal() else {
+        let Some(PoolJournal { journal, pool }) = self.pool_journal() else {
             return;
         };
-        let journal_through =
-            if let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
-                // `committed_lsn_for_pool` already stops below the first
-                // published group whose writes are not materialized.
-                journal.committed_lsn_for_pool(pool)
-            } else {
-                // Untagged logs have no per-pool watermark, so bound the global
-                // frontier by the first waiting group. Read the committed value
-                // first: a group published in between must not slip past the
-                // floor.
-                let committed = journal.committed_lsn();
-                committed.min(journal.unmaterialized_floor())
-            };
+        // `committed_lsn_for_pool` already stops below the first published group
+        // whose writes are not materialized.
+        let journal_through = journal.committed_lsn_for_pool(pool);
         let pack_through = self.pack_durable_coverage();
         for binding in &bindings {
             if binding.is_degraded() {
@@ -6979,10 +6955,7 @@ impl PackfileStorage {
     /// writers to reread and retry. `through` must not exceed durable coverage.
     fn prune_run_versions(&self, through: u64) {
         const PRUNE_THRESHOLD: usize = 1024;
-        let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) else {
-            return;
-        };
-        let Some(journal) = self.journal() else {
+        let Some(PoolJournal { journal, pool }) = self.pool_journal() else {
             return;
         };
         // A floor past what this handle has applied can make versioned reads
@@ -7348,19 +7321,20 @@ impl PackfileStorage {
     /// Returns a merged run or I/O error. A failure after the new run or
     /// manifest is published leaves that binding unusable until reopening.
     pub fn compact_runs(&self) -> Result<(), StorageError> {
-        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
-        let journal = self.journal();
+        let journal = self.pool_journal();
         // Combined coverage is what this handle has published; its own applied
         // position and the earliest unpublished group may still be lower.
-        // Untagged or journal-free stores can compact too; they simply have no
-        // coordinator floor to raise.
+        // A journal-free store can compact too; it simply has no coordinator
+        // floor to raise.
         let mut safe_floor = self
             .durable_coverage()
             .min(self.materialized_lsn.load(Ordering::Acquire));
         if let Some(journal) = journal.as_ref() {
-            safe_floor = safe_floor.min(journal.unmaterialized_floor());
+            safe_floor = safe_floor.min(journal.journal.unmaterialized_floor());
         }
-        let coordinator = journal.as_deref().zip(pool);
+        let coordinator = journal
+            .as_ref()
+            .map(|attached| (attached.journal.as_ref(), attached.pool));
         let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
         let mut first_error = None;
         for binding in bindings {
@@ -7580,54 +7554,6 @@ impl PackfileStorage {
             .store(bytes, Ordering::Relaxed);
     }
 
-    /// Route durability through a write-ahead journal at `path`.
-    ///
-    /// After this, every mutation (`put`/`put_many`/`delete_collection`) is
-    /// published to the journal with a monotonic LSN, and `sync` durably
-    /// commits the pending group as one sequential fsync. Packfile shard
-    /// fsyncs and the index checkpoint then become acceleration-only: a crash
-    /// that loses them replays the journal instead of rescanning every pack.
-    ///
-    /// This is opt-in for standalone stores (the store's historical behavior —
-    /// packfiles are the sync point — is unchanged until it is called).
-    ///
-    /// # Errors
-    /// Returns [`StorageError::Internal`] for a pool inside a database root;
-    /// such pools must use `enable_shared_journal`.
-    /// Propagates root-inspection, journal-open, recovery, and publish-signal
-    /// setup errors, including OS entropy failures, as [`StorageError::Io`].
-    pub fn enable_journal(&self, path: impl AsRef<std::path::Path>) -> Result<(), StorageError> {
-        self.reject_per_pool_journal_in_root()?;
-        let (journal, scan) = Journal::open(path).map_err(StorageError::Io)?;
-        self.journal_recovery.lock().clone_from(&scan.groups);
-        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
-        coordinator
-            .enable_publish_signal()
-            .map_err(StorageError::Io)?;
-        *self.journal.lock() = Some(coordinator);
-        Ok(())
-    }
-
-    /// Fail closed when a path-based per-pool journal would be attached to a
-    /// store that lives inside a database root.
-    ///
-    /// Every root is driven by one root-level pool-tagged segment through one
-    /// coordinator. Letting a caller hand such a pool a private per-pool
-    /// `wal.bin` would split the durability fence and silently diverge from the
-    /// root's WAL. A standalone store outside any root keeps the per-pool
-    /// journal path.
-    fn reject_per_pool_journal_in_root(&self) -> Result<(), StorageError> {
-        match crate::layout::enclosing_root(&self.base_dir)? {
-            Some(root) => Err(StorageError::Internal(format!(
-                "{} is inside database root {}; attach it to the root coordinator \
-                 with PackfileStorage::enable_shared_journal instead of a per-pool journal",
-                self.base_dir.display(),
-                root.display()
-            ))),
-            None => Ok(()),
-        }
-    }
-
     /// Attach this store to a shared, multi-pool journal coordinator.
     ///
     /// Every mutation this store publishes is tagged with `pool`, so recovery
@@ -7637,9 +7563,10 @@ impl PackfileStorage {
     /// instead of each pool paying its own WAL fsync.
     ///
     /// The coordinator must be built from a pool-tagged segment (see
-    /// [`Journal::open_shared`]) and the caller must hold the root writer lock
-    /// ([`crate::journal::SharedWalLock`]). This is opt-in; a store that never
-    /// calls it keeps its private per-pool journal path unchanged.
+    /// [`crate::journal::Journal::open_shared`]) and the caller must hold the root writer lock
+    /// ([`crate::journal::SharedWalLock`]). [`crate::database::Database`] does
+    /// both. A store that never calls this has no journal: its pack fsyncs are
+    /// the durability point.
     ///
     /// The store's existing durable coverage (the `journal.lsn` written beside
     /// its last checkpoint) is reported to the coordinator on attach. Without
@@ -7714,10 +7641,9 @@ impl PackfileStorage {
         if let Some(table) = delta_versions {
             journal.restore_collection_versions(pool, &table.entries);
         }
-        self.journal_pool.store(pool_tag(pool), Ordering::Release);
         journal.report_pool_coverage(pool, self.durable_coverage());
         journal.enable_publish_signal().map_err(StorageError::Io)?;
-        *slot = Some(journal);
+        *slot = Some(PoolJournal { journal, pool });
         Ok(())
     }
 
@@ -7767,9 +7693,9 @@ impl PackfileStorage {
     /// # Errors
     /// Propagates any write failure from re-applying a mutation.
     pub fn replay_journal(&self) -> Result<u64, StorageError> {
-        if self.journal().is_none() {
+        let Some(PoolJournal { pool, .. }) = self.pool_journal() else {
             return Ok(0);
-        }
+        };
         // Replaying into a lagging attached run must not duplicate pack
         // frames that are already in the durable pack checkpoint.
         let covered = self.pack_durable_coverage();
@@ -7780,18 +7706,14 @@ impl PackfileStorage {
         let mut applied = 0u64;
         let result = (|| -> Result<u64, StorageError> {
             let mut replayed = 0u64;
-            // On a shared journal, replay only this pool's frames; the other
-            // pools' mutations are replayed by their own stores.
-            let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
+            // Replay only this pool's frames; the other pools' mutations are
+            // replayed by their own stores.
             for group in &groups {
                 // Whether any entry of this pool is in the group, replayed or
                 // already covered by the pool's checkpoint.
-                let touches_pool = group
-                    .entries
-                    .iter()
-                    .any(|entry| pool.is_none_or(|pool| entry.pool == pool));
+                let touches_pool = group.entries.iter().any(|entry| entry.pool == pool);
                 for entry in &group.entries {
-                    if pool.is_some_and(|pool| entry.pool != pool) {
+                    if entry.pool != pool {
                         continue;
                     }
                     let run_collection = *entry.mutation.collection_id();
@@ -7838,10 +7760,24 @@ impl PackfileStorage {
         Ok(replayed)
     }
 
-    /// The journal coordinator, if [`Self::enable_journal`] was called.
+    /// The journal coordinator, if [`Self::enable_shared_journal`] was called.
     #[must_use]
     pub fn journal(&self) -> Option<Arc<JournalCoordinator>> {
+        self.pool_journal().map(|attached| attached.journal)
+    }
+
+    /// The journal and the pool this store publishes under.
+    fn pool_journal(&self) -> Option<PoolJournal> {
         self.journal.lock().clone()
+    }
+
+    /// Attach a journal at `path` that only this store uses, as the state pool.
+    #[cfg(test)]
+    pub(crate) fn enable_journal_for_test(&self, path: impl AsRef<Path>) {
+        let (journal, scan) = crate::journal::Journal::open(path).unwrap();
+        let journal = Arc::new(JournalCoordinator::new(journal, &scan));
+        self.enable_shared_journal(journal, crate::layout::ShardType::State)
+            .unwrap();
     }
 
     /// Start a bounded background WAL group committer on this store's journal.
@@ -8052,19 +7988,14 @@ impl PackfileStorage {
         {
             return Ok(None);
         }
-        let Some(journal) = self.journal() else {
+        let Some(PoolJournal { journal, pool }) = self.pool_journal() else {
             self.record_published_mutation(started);
             return Ok(None);
         };
-        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
-        if pool.is_some() {
-            self.require_shared_journal().map_err(StorageError::Io)?;
-        }
-        let result = match pool {
-            Some(pool) => journal.publish_group_tagged(pool, mutations),
-            None => journal.publish_group(mutations),
-        }
-        .map_err(StorageError::Io)?;
+        self.require_shared_journal().map_err(StorageError::Io)?;
+        let result = journal
+            .publish_group_tagged(pool, mutations)
+            .map_err(StorageError::Io)?;
         self.record_published_mutation(started);
         Ok(Some(Published {
             first_lsn: result.first_lsn,
@@ -8408,18 +8339,18 @@ impl PackfileStorage {
     /// compaction costs disk, never correctness (the coverage is already
     /// durable).
     fn report_coverage_and_reclaim(&self, lsn: u64) -> Option<crate::journal::Reclaim> {
-        let journal = self.journal()?;
+        let journal = self.pool_journal()?;
         // Never let the packs' position speak for a run store that is behind.
         let lsn = lsn.min(self.durable_coverage());
-        report_coverage_and_reclaim_via(&journal, self.journal_pool.load(Ordering::Acquire), lsn)
+        journal.report_coverage_and_reclaim(lsn)
     }
 
     /// After a sync (no lock held): if a shared-WAL reclaim is stalled in the
     /// emergency zone, make the pools holding it back checkpoint. Which pools,
     /// and how, is decided by the coordinator and whoever owns the pools.
     fn remediate_lagging_pools(&self) {
-        if let Some(journal) = self.journal() {
-            journal.remediate_blockers(pool_from_tag(self.journal_pool.load(Ordering::Acquire)));
+        if let Some(PoolJournal { journal, pool }) = self.pool_journal() {
+            journal.remediate_blockers(pool);
         }
     }
 
@@ -8429,19 +8360,11 @@ impl PackfileStorage {
     /// gains nothing from a rewrite and never holds the segment back, since its
     /// earlier coverage is already reported.
     fn journal_needs_reclaim_checkpoint(&self) -> bool {
-        let Some(journal) = self.journal() else {
-            return false;
-        };
-        {
-            let this_pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
-            if !journal.should_force_reclaim_checkpoint(this_pool) {
-                return false;
-            }
-            match this_pool {
-                Some(pool) => journal.committed_lsn_for_pool(pool) > self.durable_coverage(),
-                None => true,
-            }
-        }
+        self.pool_journal()
+            .is_some_and(|PoolJournal { journal, pool }| {
+                journal.should_force_reclaim_checkpoint(pool)
+                    && journal.committed_lsn_for_pool(pool) > self.durable_coverage()
+            })
     }
 
     /// Whether a delta log continues the checkpoint this session is based on, so
@@ -9445,37 +9368,23 @@ fn retire_delta_epoch_file(
     let _ = fs::remove_file(&path);
 }
 
-/// Tell the journal a pool's packs durably cover its frames through `lsn`, and
-/// reclaim what that lets go of. `tag` is the pool's journal tag.
-/// Report this pool's durable coverage and reclaim the journal, returning the
-/// reclaim's phase breakdown when one ran (for the sync-path timings).
-fn report_coverage_and_reclaim_via(
-    journal: &JournalCoordinator,
-    tag: u8,
-    lsn: u64,
-) -> Option<crate::journal::Reclaim> {
-    match pool_from_tag(tag) {
-        // A per-pool segment holds only this pool's frames, so this coverage
-        // means the segment can drop everything at or below `lsn`.
-        None => match journal.reclaim_through(lsn) {
-            Ok(reclaim) => Some(reclaim),
-            Err(error) => {
-                crate::diagnostics::error!("journal reclaim through LSN {lsn} failed: {error}");
-                None
-            }
-        },
-        // A shared segment also holds other pools' frames. Record this pool's
-        // coverage and reclaim only what every contributing pool has covered.
-        Some(pool) => {
-            journal.report_pool_coverage(pool, lsn);
-            match journal.reclaim_shared() {
-                Ok(reclaim) => reclaim,
-                Err(error) => {
-                    crate::diagnostics::error!("shared journal reclaim failed: {error}");
-                    None
-                }
-            }
-        }
+/// The database's journal, and the pool one store publishes to it under.
+#[derive(Clone)]
+struct PoolJournal {
+    journal: Arc<JournalCoordinator>,
+    pool: crate::layout::ShardType,
+}
+
+impl PoolJournal {
+    /// Tell the journal this pool's packs durably cover its frames through
+    /// `lsn`, then reclaim what every contributing pool has covered. Returns the
+    /// reclaim's phase breakdown when one ran, for the sync-path timings.
+    fn report_coverage_and_reclaim(&self, lsn: u64) -> Option<crate::journal::Reclaim> {
+        self.journal.report_pool_coverage(self.pool, lsn);
+        self.journal.reclaim_shared().unwrap_or_else(|error| {
+            crate::diagnostics::error!("shared journal reclaim failed: {error}");
+            None
+        })
     }
 }
 
@@ -9491,8 +9400,7 @@ struct CheckpointTail {
     covered_lsn: Option<u64>,
     logical_versions: Vec<([u8; 16], u64)>,
     prepared: PreparedCheckpoint,
-    journal: Option<Arc<JournalCoordinator>>,
-    pool_tag: u8,
+    journal: Option<PoolJournal>,
     durable_coverage: Arc<AtomicU64>,
     persisted_journal_lsn: Arc<AtomicU64>,
     journal_lsn_lock: Arc<parking_lot::Mutex<()>>,
@@ -9598,7 +9506,7 @@ impl CheckpointTail {
             }
             done.journal_lsn = lsn_started.elapsed();
             let reclaim_started = std::time::Instant::now();
-            let _ = report_coverage_and_reclaim_via(journal, self.pool_tag, effective);
+            let _ = journal.report_coverage_and_reclaim(effective);
             done.reclaim = reclaim_started.elapsed();
         }
         let retire_started = std::time::Instant::now();

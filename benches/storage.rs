@@ -14,11 +14,11 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use mtxdb::storage::{NodeData, NodeId, NodeRef, StorageEngine};
-use mtxdb::PackfileStorage;
+use mtxdb::{PackfileStorage, ShardType};
 
 const ROOM: [u8; 16] = [0xAB; 16];
 
@@ -1646,7 +1646,7 @@ fn run_read_committed_reload_benchmark(
     read_ops: usize,
     force: bool,
 ) {
-    use mtxdb::journal::Journal;
+    use mtxdb::journal::{Journal, JournalCoordinator};
     use mtxdb::storage::StorageError;
 
     let dir = bench_root().join(format!(
@@ -1684,7 +1684,13 @@ fn run_read_committed_reload_benchmark(
     reader.enable_read_journal(&wal).unwrap();
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
-    writer.enable_journal(&wal).unwrap();
+    let (journal, scan) = Journal::open(&wal).unwrap();
+    writer
+        .enable_shared_journal(
+            Arc::new(JournalCoordinator::new(journal, &scan)),
+            ShardType::State,
+        )
+        .unwrap();
 
     let read_ids: Vec<NodeId> = records.iter().map(|(id, _)| *id).collect();
     let done = AtomicBool::new(false);

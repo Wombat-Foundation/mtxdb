@@ -1118,7 +1118,6 @@ impl PackfileStorage {
             #[cfg(test)]
             delta_snapshot_lock_hook: parking_lot::Mutex::new(None),
             journal: parking_lot::Mutex::new(None),
-            journal_pool: std::sync::atomic::AtomicU8::new(0),
             requires_journal,
             journal_marker_durable: AtomicBool::new(false),
             has_saved_versions,

@@ -6,11 +6,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use super::PoolJournal;
 use crate::index::checkpoint::{CheckpointWrite, PreparedCheckpoint};
 use crate::index::delta::{self, DeltaOperation, DELTA_LOG_HEADER_LEN};
 use crate::index::redo::{RedoOp, RedoRecord};
 use crate::index::BucketIndex;
-use crate::journal::pool_from_tag;
 use crate::packfile::PackId;
 use crate::storage::StorageError;
 
@@ -118,8 +118,7 @@ impl PackfileStorage {
     }
 
     /// The journal LSN this store's checkpoint covers: its own pool's committed
-    /// watermark on a shared segment (one group can interleave other pools'
-    /// frames), or the global committed LSN for a per-pool segment. `None` when
+    /// watermark, since one group can interleave other pools' frames. `None` when
     /// no journal is enabled.
     ///
     /// The value is floored by the durable coverage already recorded beside the
@@ -128,20 +127,16 @@ impl PackfileStorage {
     /// zero for it; writing that zero would erase the durable coverage and make
     /// the next replay start from a stale bound. Coverage only ever advances.
     pub(super) fn checkpoint_covered_lsn(&self) -> Option<u64> {
-        self.journal().map(|journal| {
-            let committed = match pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
-                Some(pool) => journal.committed_lsn_for_pool(pool),
-                None => journal.committed_lsn(),
-            };
+        self.pool_journal().map(|PoolJournal { journal, pool }| {
+            let committed = journal.committed_lsn_for_pool(pool);
             // The shared-WAL coverage batch and the full checkpoint both run
             // `sync_all` after capturing this and before recording it, so a
             // frame at or below `committed` that has been applied is covered.
             // `a_power_cut_image_never_loses_a_record_a_claim_covered` checks
             // it for autocommit writes and shared-WAL transactions, on records
             // made durable by a full sync of both pools (an inflated claim
-            // fails it). A pool synced alone while another stays silent, and
-            // per-pool coordinators, are not exercised. `max` only keeps the
-            // value from moving backwards.
+            // fails it). A pool synced alone while another stays silent is not
+            // exercised. `max` only keeps the value from moving backwards.
             let saved_coverage = self.pack_durable_coverage();
             committed.max(saved_coverage)
         })
@@ -159,17 +154,12 @@ impl PackfileStorage {
         &self,
         covered_lsn: Option<u64>,
     ) -> Option<Vec<([u8; 16], u64)>> {
-        let journal = self.journal()?;
-        let (Some(pool), Some(covered_lsn)) = (
-            pool_from_tag(self.journal_pool.load(Ordering::Acquire)),
-            covered_lsn,
-        ) else {
-            // A journal with no pool tag (or no coverage yet) has no
-            // pool-scoped table, but it is still a live version source: keep
-            // the empty snapshot so coverage still advances with the journal.
-            return Some(Vec::new());
-        };
-        Some(journal.collection_versions_through(pool, covered_lsn))
+        let PoolJournal { journal, pool } = self.pool_journal()?;
+        // Without coverage there is no version to claim, but the journal is
+        // still a live version source: keep the empty snapshot.
+        Some(covered_lsn.map_or_else(Vec::new, |covered_lsn| {
+            journal.collection_versions_through(pool, covered_lsn)
+        }))
     }
 
     /// The saved version table to carry forward when no journal is enabled, or
@@ -568,8 +558,7 @@ impl PackfileStorage {
             covered_lsn,
             logical_versions,
             prepared,
-            journal: self.journal(),
-            pool_tag: self.journal_pool.load(Ordering::Acquire),
+            journal: self.pool_journal(),
             durable_coverage: Arc::clone(&self.durable_coverage),
             persisted_journal_lsn: Arc::clone(&self.persisted_journal_lsn),
             journal_lsn_lock: Arc::clone(&self.journal_lsn_lock),

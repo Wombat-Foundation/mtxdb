@@ -1374,7 +1374,7 @@ fn remove_record_publishes_to_an_enabled_journal() {
     std::fs::create_dir_all(&dir).unwrap();
     let wal = dir.join("wal.bin");
     let store = PackfileStorage::open(dir.clone()).unwrap();
-    store.enable_journal(&wal).unwrap();
+    store.enable_journal_for_test(&wal);
     let collection = [0xb4; 16];
     store
         .put(&collection, &node(1), &NodeData::from_slice(b"v"))

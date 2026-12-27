@@ -3318,22 +3318,6 @@ fn a_second_writer_on_one_root_is_refused() {
 }
 
 #[test]
-fn a_per_pool_journal_is_refused_inside_a_shared_root() {
-    let root = test_root("per_pool_gate");
-    let db = Database::open(root.clone()).unwrap();
-    let err = db
-        .pool(ShardType::State)
-        .enable_journal(root.join("mtpl-state/wal.bin"))
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("inside database root"),
-        "unexpected error: {err}"
-    );
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
 fn open_uses_default_pool_policies_enabling_compression() {
     let root = test_root("default_policies");
     let db = Database::open(root.clone()).unwrap();

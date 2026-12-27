@@ -1550,8 +1550,7 @@ impl PackfileStorage {
         ) -> Result<Option<T>, StorageError>,
     ) -> Result<(Vec<Option<NodeData>>, T), StorageError> {
         const ATTEMPTS: usize = 64;
-        let pool = crate::journal::pool_from_tag(self.journal_pool.load(Ordering::Acquire));
-        let Some((pool, journal)) = pool.zip(self.journal()) else {
+        let Some(super::PoolJournal { journal, pool }) = self.pool_journal() else {
             return Ok((self.get_read_committed(collection_id, ids)?, unversioned));
         };
         let version = journal.collection_version(pool, collection_id);

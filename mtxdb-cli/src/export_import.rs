@@ -89,7 +89,7 @@ pub(crate) fn reclaim_journal(db: &Database) -> anyhow::Result<()> {
     reclaim_journal_with(
         coordinator.segment_len(),
         coordinator.reclaim_trigger_len(),
-        |pool| coordinator.should_force_reclaim_checkpoint(Some(pool)),
+        |pool| coordinator.should_force_reclaim_checkpoint(pool),
         |pool| {
             let segment_before = coordinator.segment_len();
             let started = std::time::Instant::now();
