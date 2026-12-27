@@ -97,3 +97,54 @@ fn a_sidecar_failure_after_the_wal_sync_fails_the_database() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A deferred delete followed by recreation in the same group must retain
+/// the new record and never recover records from the old generation.
+#[test]
+fn a_batched_delete_and_recreate_keeps_only_the_new_generation() {
+    let root = test_root("delete-recreate");
+    let collection = [0x65; 16];
+    let old_id = [1; 16];
+    let new_id = [2; 16];
+    let db = Database::open(root.clone()).unwrap();
+    let pool = db.pool(ShardType::State);
+    pool.put(
+        &collection,
+        &old_id,
+        &NodeData::new(bytes::Bytes::from_static(b"old")),
+    )
+    .unwrap();
+    pool.sync_all().unwrap();
+
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::State, collection).unwrap();
+    txn.put(
+        ShardType::State,
+        collection,
+        new_id,
+        &NodeData::new(bytes::Bytes::from_static(b"new")),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    drop(txn);
+    drop(db);
+
+    let reopened = Database::open(root.clone()).unwrap();
+    let pool = reopened.pool(ShardType::State);
+    assert!(pool.get(&collection, &old_id).unwrap().is_none());
+    assert_eq!(
+        pool.get(&collection, &new_id).unwrap().unwrap().bytes,
+        "new"
+    );
+    pool.sync_all().unwrap();
+    drop(reopened);
+    let snapshot =
+        crate::packfile::storage::PackfileStorage::open_read_only(root.join("mtpl-state")).unwrap();
+    assert!(snapshot.get(&collection, &old_id).unwrap().is_none());
+    assert_eq!(
+        snapshot.get(&collection, &new_id).unwrap().unwrap().bytes,
+        "new"
+    );
+    drop(snapshot);
+    let _ = std::fs::remove_dir_all(&root);
+}
