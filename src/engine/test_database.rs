@@ -1422,7 +1422,13 @@ fn commit_batch(
 /// and its emergency line 768 KiB.
 fn small_segment_database(name: &str) -> (Database, PathBuf) {
     let root = test_root(name);
-    let db = Database::open(root.clone()).unwrap();
+    // These tests drive syncs and coverage by hand, including pools that must
+    // stay silent; keep the automatic maintenance thread out of the way.
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
     db.coordinator().set_segment_cap(1 << 20);
     (db, root)
 }
