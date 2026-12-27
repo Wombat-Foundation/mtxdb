@@ -134,6 +134,9 @@ pub mod lattice;
 /// Database-root layout and named independent packfile pools.
 #[path = "engine/layout.rs"]
 pub mod layout;
+/// Required per-pool collection lifecycle table.
+#[path = "engine/lifecycle.rs"]
+pub mod lifecycle;
 /// mtxdb's optional tracing API and bundled stderr subscriber.
 #[cfg(feature = "logging")]
 pub mod logging;

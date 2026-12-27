@@ -50,6 +50,7 @@ pub struct OpenOptions {
     checksum_policy: packfile::ChecksumPolicy,
     max_shard_bytes: Option<u64>,
     run_collection: Option<RunCollectionConfig>,
+    lifecycle_override: Option<crate::lifecycle::LifecycleMap>,
 }
 
 impl Default for OpenOptions {
@@ -60,6 +61,7 @@ impl Default for OpenOptions {
             checksum_policy: packfile::ChecksumPolicy::Full,
             max_shard_bytes: None,
             run_collection: None,
+            lifecycle_override: None,
         }
     }
 }
@@ -118,6 +120,17 @@ impl OpenOptions {
         self.run_collection = Some(run);
         self
     }
+
+    /// Supply the collection lifecycle table explicitly instead of reading the
+    /// pool's lifecycle file. Only a read-only open accepts this; used by
+    /// migration for stores that predate the lifecycle file and still carry the
+    /// legacy sidecars. The caller must derive this table from the matching
+    /// sidecars of a stopped store: an incorrect table can expose deleted
+    /// collections or records from an earlier incarnation.
+    pub fn legacy_lifecycle(mut self, lifecycle: crate::lifecycle::LifecycleMap) -> Self {
+        self.lifecycle_override = Some(lifecycle);
+        self
+    }
 }
 
 impl PackfileStorage {
@@ -153,6 +166,7 @@ impl PackfileStorage {
             checksum_policy,
             max_shard_bytes,
             run_collection,
+            lifecycle_override,
         } = options;
         config.validate().map_err(std::io::Error::from)?;
         let writable = access == Access::Write;
@@ -161,6 +175,24 @@ impl PackfileStorage {
                 std::io::ErrorKind::Unsupported,
                 "only a Database can write a pool that keeps a collection in sorted runs",
             )));
+        }
+        if access != Access::ReadOnly && lifecycle_override.is_some() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only an offline read-only open can use a legacy lifecycle table",
+            )));
+        }
+        if lifecycle_override.is_some() {
+            match fs::symlink_metadata(crate::lifecycle::path(&base_dir)) {
+                Ok(_) => {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "a legacy lifecycle table cannot override an existing lifecycle file",
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(StorageError::Io(error)),
+            }
         }
         let store = Self::open_locked(
             base_dir,
@@ -174,6 +206,7 @@ impl PackfileStorage {
             checksum_policy,
             true,
             run_collection.iter().map(|run| run.collection_id).collect(),
+            lifecycle_override,
         )?;
         store.set_stats_enabled(config.stats_enabled);
         store.set_point_random_mmap(config.point_random_mmap);
@@ -350,6 +383,7 @@ impl PackfileStorage {
             packfile::ChecksumPolicy::Full,
             true,
             omitted_index_collections,
+            None,
         )
     }
 
@@ -374,6 +408,7 @@ impl PackfileStorage {
             checksum_policy,
             false,
             omitted_index_collections,
+            None,
         )
     }
 
@@ -392,6 +427,7 @@ impl PackfileStorage {
         checksum_policy: packfile::ChecksumPolicy,
         take_writer_lock: bool,
         omitted_index_collections: HashSet<[u8; 16]>,
+        lifecycle_override: Option<crate::lifecycle::LifecycleMap>,
     ) -> Result<Self, std::io::Error> {
         // A standalone writer creates its directory here. Shared members
         // create theirs with their first pack; readers never create anything.
@@ -475,10 +511,11 @@ impl PackfileStorage {
         // A checkpoint from the previous session's last sync lets us skip the
         // rescan and index rebuild entirely. It is only trusted when every
         // pack on disk still matches the fingerprint it was written against.
-        let deleted_collections_ledger = Self::load_deleted_collections(&base_dir)?;
-        let mut deleted_collections = deleted_collections_ledger.clone().unwrap_or_default();
-        let generation_fences_ledger = Self::load_collection_generation_fences(&base_dir)?;
-        let mut collection_generation_fences = generation_fences_ledger.clone().unwrap_or_default();
+        let lifecycle_ledger = match lifecycle_override {
+            Some(table) => Some(table),
+            None => Self::load_lifecycle(&base_dir)?,
+        };
+        let mut lifecycle = lifecycle_ledger.clone().unwrap_or_default();
         // Capture the journal coverage *before* loading the index, so the bound
         // can never be newer than the index this handle builds. A writer writes
         // `journal.lsn` only after its covering checkpoint, so reading it first
@@ -503,8 +540,7 @@ impl PackfileStorage {
         // Only a pool that has never held this collection may be granted a
         // fresh proof. Everything else needs an explicit checked migration.
         let pool_empty = open_shards.is_empty()
-            && deleted_collections.is_empty()
-            && collection_generation_fences.is_empty()
+            && lifecycle.is_empty()
             && read_covered == 0
             && !Self::journal_required_path(&base_dir).exists()
             && !base_dir.join("journal.lsn").exists()
@@ -512,46 +548,32 @@ impl PackfileStorage {
             && !Self::index_checkpoint_path(&base_dir).exists()
             && !base_dir.join("index.omitted").exists()
             && !base_dir.join("pack.backing").exists()
-            && !base_dir.join("collection.generations").exists()
+            && !base_dir.join(crate::lifecycle::FILE_NAME).exists()
             && !has_delta_history
             && runs_empty;
-        // Both lifecycle sidecars are required for any initialized pool.
-        // Decide this before `promote_delta_versions`, which can write. A
-        // pristine writable pool whose directory already exists gets empty
-        // files now; a lazy shared pool gets them in `create_pool_dir` on its
-        // first write. An initialized pool that lost either file is refused,
-        // never silently treated as empty. Re-read once first, in case a
-        // writer is finishing initialization concurrently.
-        if deleted_collections_ledger.is_none() || generation_fences_ledger.is_none() {
+        // The lifecycle file is required for any initialized pool. Decide this
+        // before `promote_delta_versions`, which can write. A pristine writable
+        // pool whose directory already exists gets the empty file now; a lazy
+        // shared pool gets it in `create_pool_dir` on its first write. An
+        // initialized pool that lost the file is refused, never silently
+        // treated as empty. Re-read once first, in case a writer is finishing
+        // initialization concurrently.
+        if lifecycle_ledger.is_none() {
             if !pool_empty {
-                if deleted_collections_ledger.is_none() {
-                    if let Some(ledger) = Self::load_deleted_collections(&base_dir)? {
-                        deleted_collections = ledger;
-                    } else {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            Self::missing_deletion_ledger_message(&Self::deleted_collections_path(
-                                &base_dir,
-                            )),
-                        ));
-                    }
-                }
-                if generation_fences_ledger.is_none() {
-                    if let Some(fences) = Self::load_collection_generation_fences(&base_dir)? {
-                        collection_generation_fences = fences;
-                    } else {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            Self::missing_collection_generations_message(
-                                &Self::collection_generation_fences_path(&base_dir),
-                            ),
-                        ));
-                    }
+                if let Some(table) = Self::load_lifecycle(&base_dir)? {
+                    lifecycle = table;
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        crate::lifecycle::missing_message(&Self::lifecycle_path(&base_dir)),
+                    ));
                 }
             } else if writable && base_dir.is_dir() {
                 crate::shard::create_pool_dir(&base_dir)?;
             }
         }
+        let deleted_collections = crate::lifecycle::deleted_ids(&lifecycle);
+        let collection_generation_fences = crate::lifecycle::live_floors(&lifecycle);
         // Every writable open that can delete a delta log (the pack-set and
         // fingerprint gates, and the rescan below) must first make the log's
         // version table durable elsewhere. Do it once, up front, so no
@@ -617,8 +639,7 @@ impl PackfileStorage {
                 shards,
                 scan_out,
                 collection_order,
-                deleted_collections,
-                collection_generation_fences,
+                lifecycle,
                 base_dir,
                 cache_capacity,
                 cache_budget,
@@ -745,8 +766,7 @@ impl PackfileStorage {
             shards,
             scan_out,
             collection_order,
-            deleted_collections,
-            collection_generation_fences,
+            lifecycle,
             base_dir,
             cache_capacity,
             cache_budget,
@@ -783,8 +803,7 @@ impl PackfileStorage {
         shards: ShardPool,
         scan_out: CollectionScanOutput,
         collection_order: Vec<[u8; 16]>,
-        deleted_collections: HashSet<[u8; 16]>,
-        collection_generation_fences: HashMap<[u8; 16], u32>,
+        lifecycle: crate::lifecycle::LifecycleMap,
         base_dir: PathBuf,
         cache_capacity: usize,
         cache_budget: Option<Arc<crate::cache::CacheBudget>>,
@@ -794,8 +813,8 @@ impl PackfileStorage {
         initial_durable_fp: u64,
         omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Self {
-        for (collection_id, floor) in &collection_generation_fences {
-            shards.set_collection_floor(collection_id, *floor);
+        for (collection_id, entry) in &lifecycle {
+            shards.set_collection_floor(collection_id, entry.floor_seq);
         }
         let initial_index_identity_reads = scan_out.index_identity_reads;
         let index_config = crate::index::IndexConfig {
@@ -845,9 +864,8 @@ impl PackfileStorage {
             last_refresh_fingerprint: parking_lot::Mutex::new(initial_fingerprints),
             initial_durable_fingerprint: initial_durable_fp,
             collection_creation: parking_lot::RwLock::new(()),
-            deleted_collections: parking_lot::Mutex::new(deleted_collections),
-            collection_generation_fences: parking_lot::Mutex::new(collection_generation_fences),
-            deleted_collections_cache: parking_lot::Mutex::new(None),
+            lifecycle: parking_lot::Mutex::new(lifecycle),
+            lifecycle_cache: parking_lot::Mutex::new(None),
             live_roots: RwLock::new(HashMap::new()),
             cache_capacity,
             cache_budget,
@@ -969,5 +987,58 @@ impl PackfileStorage {
             delta_state: parking_lot::Mutex::new(delta_state),
             index_persist_lock: parking_lot::Mutex::new(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_override_tests {
+    use super::{OpenOptions, PackfileStorage};
+    use crate::layout::ShardType;
+    use crate::storage::StorageError;
+    use std::collections::HashMap;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn legacy_lifecycle_override_rejects_writers_and_live_followers() {
+        let path = crate::test_scratch::root().join("legacy-override-must-not-create");
+        let options = [
+            OpenOptions::default().legacy_lifecycle(HashMap::new()),
+            OpenOptions::read_committed(path.join("wal.bin"), ShardType::State)
+                .legacy_lifecycle(HashMap::new()),
+        ];
+        for option in options {
+            let error = PackfileStorage::open_with(path.clone(), option)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, StorageError::Io(error) if error.kind() == ErrorKind::Unsupported),
+                "legacy lifecycle overrides must be limited to read-only snapshots"
+            );
+        }
+        assert!(!path.exists(), "rejected opens must not create the pool");
+    }
+
+    #[test]
+    fn legacy_lifecycle_override_cannot_hide_an_existing_file() {
+        let path = crate::test_scratch::root().join("legacy-override-existing-lifecycle");
+        std::fs::create_dir_all(&path).unwrap();
+        let lifecycle = path.join("collection.lifecycle");
+        std::fs::write(&lifecycle, b"damaged").unwrap();
+        let error = PackfileStorage::open_with(
+            path.clone(),
+            OpenOptions::read_only().legacy_lifecycle(HashMap::new()),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error, StorageError::Io(error) if error.kind() == ErrorKind::InvalidInput),
+            "a legacy override must not hide an existing lifecycle file"
+        );
+        assert_eq!(
+            std::fs::read(lifecycle).unwrap(),
+            b"damaged",
+            "rejected opens must not change the lifecycle file"
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

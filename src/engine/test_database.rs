@@ -923,7 +923,12 @@ fn a_pool_in_a_background_checkpoint_holds_only_its_own_coverage() {
 #[test]
 fn remediating_a_pool_with_a_tail_running_starts_no_second_tail() {
     let root = test_root("shared_wal_remediation_with_tail");
-    let db = Database::open(root.clone()).unwrap();
+    // This test holds a checkpoint tail and drives remediation explicitly.
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
     let collection = [0x5C; 16];
     let state = db.pool(ShardType::State);
     let events = db.pool(ShardType::EventDag);
@@ -3292,10 +3297,9 @@ fn a_missing_wal_is_seeded_above_the_pools_recorded_coverage() {
     let root = test_root("seed_missing_wal");
     drop(crate::layout::DatabaseLayout::open(root.clone()).unwrap());
     std::fs::create_dir_all(root.join("mtpl-state")).unwrap();
-    std::fs::write(root.join("mtpl-state/deleted.collections"), []).unwrap();
     std::fs::write(
-        root.join("mtpl-state/collection.generations"),
-        crate::shard::empty_generation_fences(),
+        root.join("mtpl-state/collection.lifecycle"),
+        crate::lifecycle::empty_bytes(),
     )
     .unwrap();
     std::fs::write(root.join("mtpl-state/journal.lsn"), 7u64.to_le_bytes()).unwrap();
@@ -4276,8 +4280,8 @@ fn pools_are_created_by_their_first_write() {
         .unwrap();
     assert_eq!(pool_dirs(&root), vec!["mtpl-srvinfo".to_owned()]);
     assert!(
-        root.join("mtpl-srvinfo/deleted.collections").is_file(),
-        "the first write leaves an empty deletion ledger"
+        root.join("mtpl-srvinfo/collection.lifecycle").is_file(),
+        "the first write leaves an empty collection lifecycle file"
     );
     database.coordinator().sync().unwrap();
     drop(database);
@@ -4312,9 +4316,9 @@ fn a_shared_store_with_an_unwritten_pool_reopens_writable_and_read_only() {
     assert!(
         layout
             .pool_path(ShardType::State)
-            .join("deleted.collections")
+            .join("collection.lifecycle")
             .is_file(),
-        "the written pool has its deletion ledger"
+        "the written pool has its collection lifecycle file"
     );
     for shard in [ShardType::EventDag, ShardType::ServerInfo] {
         let pool_dir = layout.pool_path(shard);
@@ -6438,7 +6442,12 @@ fn an_unsynced_shared_wal_commit_blocks_offline_pool_writes() {
     let collection = [0xE9; 16];
     let key = node(2);
     let (pool_dir, wal_path, token) = {
-        let db = Database::open(root.clone()).unwrap_or_else(|error| {
+        // The test requires history to remain only in the WAL until close.
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap_or_else(|error| {
             panic!(
                 "initial database open at {} failed: {error:?}",
                 root.display()
@@ -7701,7 +7710,12 @@ fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
     let collection = [0xD6; 16];
     let packed = [0xD7; 16];
     let policies = run_collection_policies(collection);
-    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    // Keep runs deliberately behind packs until the lost-WAL checks finish.
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_policies_and_config(root.clone(), policies, config).unwrap();
     commit_run_puts(&db, collection, &[(1, b"11111111")]);
     let pool = db.pool(ShardType::State);
     pool.sync_all().unwrap();
@@ -7970,7 +7984,7 @@ fn a_power_cut_never_splits_a_transactional_delete() {
 fn a_delete_whose_wal_sync_fails_leaves_the_ledger_alone() {
     for transactional in [false, true] {
         let root = test_root("delete_wal_sync_fails");
-        let ledger = root.join("mtpl-event/deleted.collections");
+        let ledger = root.join("mtpl-event/collection.lifecycle");
         let collection = [0x73_u8; 16];
         let db = Database::open(root.clone()).unwrap();
         let txn = db.begin_transaction();

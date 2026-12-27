@@ -20,7 +20,7 @@ use super::leftovers::find_leftovers;
 use super::old_edges::{check_edge_locators, check_prev_collection};
 use super::old_room_prefix;
 use super::redactions::decode_recorded_redaction;
-use super::source_scan::scan_pool;
+use super::source_scan::scan_pool_with_options;
 use super::statuses::{self, StoredEvent};
 use super::steps::Steps;
 
@@ -75,9 +75,15 @@ impl StateReport {
     }
 }
 
-fn read_events(root: &Path, namespace: &str) -> anyhow::Result<Vec<Event>> {
+fn read_events(
+    root: &Path,
+    namespace: &str,
+    allow_missing_source_ledger: bool,
+) -> anyhow::Result<Vec<Event>> {
     let mut events = Vec::new();
-    for records in scan_pool(root, ShardType::EventDag)?.values() {
+    for records in
+        scan_pool_with_options(root, ShardType::EventDag, allow_missing_source_ledger)?.values()
+    {
         for (node, bytes) in records {
             let Ok((version, metadata, body)) = crate::auth_check::event_record_parts(bytes) else {
                 continue;
@@ -247,21 +253,33 @@ fn check_state(
 ///
 /// # Errors
 /// Fails if the store cannot be read.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn check_state_side(
     store: &Path,
     server_name: &str,
     namespace: &str,
 ) -> anyhow::Result<StateReport> {
+    check_state_side_with_options(store, server_name, namespace, false)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn check_state_side_with_options(
+    store: &Path,
+    server_name: &str,
+    namespace: &str,
+    allow_missing_source_ledger: bool,
+) -> anyhow::Result<StateReport> {
     let mut steps = Steps::start();
-    let events = read_events(store, namespace)?;
+    let events = read_events(store, namespace, allow_missing_source_ledger)?;
     steps.done("read the events and work out their ids");
-    let state = scan_pool(store, ShardType::State)?;
+    let state = scan_pool_with_options(store, ShardType::State, allow_missing_source_ledger)?;
     let index = read_old_room_index(store, namespace)?;
     steps.done("read the state pool and room index");
     let mut report = StateReport::default();
 
-    for (collection, records) in scan_pool(store, ShardType::ServerInfo)? {
+    for (collection, records) in
+        scan_pool_with_options(store, ShardType::ServerInfo, allow_missing_source_ledger)?
+    {
         for (node, bytes) in &records {
             report.problem(
                 "server-info record has no mapping",
@@ -402,9 +420,15 @@ pub(crate) fn check_state_side(
 ///
 /// # Errors
 /// Fails if the store cannot be read or a record has no verified mapping.
-pub(crate) fn cmd_check(root: &Path, server_name: &str, namespace: &str) -> anyhow::Result<()> {
+pub(crate) fn cmd_check_with_options(
+    root: &Path,
+    server_name: &str,
+    namespace: &str,
+    allow_missing_source_ledger: bool,
+) -> anyhow::Result<()> {
     println!("\nState and server-info pools");
-    let report = check_state_side(root, server_name, namespace)?;
+    let report =
+        check_state_side_with_options(root, server_name, namespace, allow_missing_source_ledger)?;
     report.print();
     let problems: usize = report.problems.values().map(Vec::len).sum();
     if problems > 0 {

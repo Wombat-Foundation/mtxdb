@@ -6,7 +6,7 @@ use super::*;
 use crate::migrations::blake3_format::{
     check, cmd_check, old_event_node_id, recover_event_id, split_metadata_node_id,
 };
-use crate::migrations::blake3_migrate::migrate;
+use crate::migrations::blake3_migrate::{migrate, migrate_with_options};
 use crate::migrations::old_room_prefix;
 use sha2::{Digest as _, Sha256};
 
@@ -1576,52 +1576,74 @@ fn statuses_are_worked_out_from_the_store() {
 }
 
 /// `migrate-synapse` must refuse a source whose initialized pool lost its
-/// deletion ledger, succeed once the ledger is restored, and create a ledger
-/// in every destination pool.
+/// lifecycle file, succeed once the file is restored, and create a lifecycle
+/// file in every destination pool.
 #[test]
-fn migration_requires_a_source_deletion_ledger_and_initializes_every_destination_pool() {
+fn migration_requires_a_source_lifecycle_and_initializes_every_destination_pool() {
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("source");
     write_old_store(&source);
 
-    let source_ledger = source.join("mtpl-event/deleted.collections");
+    let source_lifecycle = source.join("mtpl-event/collection.lifecycle");
     assert!(
-        source_ledger.is_file(),
-        "writing the source pool creates its ledger"
+        source_lifecycle.is_file(),
+        "writing the source pool creates its lifecycle file"
     );
-    std::fs::remove_file(&source_ledger).unwrap();
+    std::fs::remove_file(&source_lifecycle).unwrap();
 
     let dest = root.join("dest");
     let error = migrate(&source, &dest, SERVER, SERVER).unwrap_err();
     let error = format!("{error:#}");
     assert!(
-        error.contains("deleted.collections") && error.contains("matched backup"),
+        error.contains("collection.lifecycle") && error.contains("matched backup"),
         "{error}"
     );
 
     // The source never deleted a collection, so an operator-reviewed empty
-    // ledger lets the migration proceed.
-    std::fs::write(&source_ledger, []).unwrap();
+    // lifecycle table lets the migration proceed.
+    std::fs::write(
+        &source_lifecycle,
+        mtxdb::lifecycle::encode(&mtxdb::lifecycle::LifecycleMap::new()),
+    )
+    .unwrap();
     migrate(&source, &dest, SERVER, SERVER).unwrap();
 
     let layout = DatabaseLayout::open_read_only(dest).unwrap();
     for pool in ShardType::ALL {
-        let ledger = layout.pool_path(pool).join("deleted.collections");
-        assert!(ledger.is_file(), "{pool:?} destination pool lacks a ledger");
+        let lifecycle = layout.pool_path(pool).join("collection.lifecycle");
+        assert!(
+            lifecycle.is_file(),
+            "{pool:?} destination pool lacks a lifecycle file"
+        );
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// Losing the generation fence is not equivalent to an empty fence: an old
-/// collection incarnation could otherwise be read again during a pack scan.
+/// Turn one source pool into the legacy two-sidecar layout the new lifecycle
+/// file replaced. `deleted` is written raw; the caller may remove a file again
+/// to exercise the missing-legacy-file gates.
+fn write_legacy_source_pool(pool: &Path, deleted: &[[u8; 16]]) {
+    let lifecycle = mtxdb::lifecycle::path(pool);
+    if lifecycle.exists() {
+        std::fs::remove_file(&lifecycle).unwrap();
+    }
+    let ids: Vec<u8> = deleted.iter().flatten().copied().collect();
+    std::fs::write(pool.join("deleted.collections"), ids).unwrap();
+    std::fs::write(pool.join("collection.generations"), []).unwrap();
+}
+
+/// Losing the legacy generation fence is not equivalent to an empty fence: an
+/// old collection incarnation could otherwise be read again during a pack scan.
 #[test]
-fn migration_refuses_a_source_with_a_missing_generation_fence() {
+fn migration_refuses_a_legacy_source_with_a_missing_generation_fence() {
     let root = unique_temp_dir();
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("source");
     write_old_store(&source);
-    let fence = source.join("mtpl-event/collection.generations");
+    let pool = source.join("mtpl-event");
+    write_legacy_source_pool(&pool, &[]);
+    let fence = pool.join("collection.generations");
     std::fs::remove_file(&fence).unwrap();
 
     let error = migrate(&source, &root.join("dest"), SERVER, SERVER).unwrap_err();
@@ -1632,6 +1654,61 @@ fn migration_refuses_a_source_with_a_missing_generation_fence() {
     assert!(
         !fence.exists(),
         "the source must not be repaired implicitly"
+    );
+
+    // The explicit operator-review flag permits the missing legacy files.
+    migrate_with_options(&source, &root.join("dest-flag"), SERVER, SERVER, true).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A legacy source missing both sidecars is refused by default and allowed
+/// only with the operator-review flag; a legacy deleted collection stays out
+/// of the converted store.
+#[test]
+fn migration_handles_a_legacy_source_without_sidecars_and_skips_deleted_collections() {
+    use mtxdb::lifecycle::{LifecycleEntry, LifecycleState};
+
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    write_old_store(&source);
+
+    let pool = source.join("mtpl-event");
+    let lifecycle = mtxdb::lifecycle::load(&pool).unwrap().unwrap();
+    assert!(lifecycle.is_empty(), "the fresh source has no deletes");
+    write_legacy_source_pool(&pool, &[]);
+    std::fs::remove_file(pool.join("deleted.collections")).unwrap();
+    std::fs::remove_file(pool.join("collection.generations")).unwrap();
+
+    let error = migrate(&source, &root.join("dest-missing"), SERVER, SERVER).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("deleted.collections"),
+        "{error:#}"
+    );
+    migrate_with_options(&source, &root.join("dest-flag"), SERVER, SERVER, true).unwrap();
+
+    // Mark one event collection deleted in both the new lifecycle file and the
+    // legacy sidecars, and confirm the source scan omits it.
+    let deleted_collection = event_collection("!v1:old.example");
+    let mut lifecycle = mtxdb::lifecycle::LifecycleMap::new();
+    lifecycle.insert(
+        deleted_collection,
+        LifecycleEntry {
+            floor_seq: 1,
+            state: LifecycleState::Deleted,
+        },
+    );
+    mtxdb::lifecycle::write_atomic(&pool, &lifecycle).unwrap();
+    write_legacy_source_pool(&pool, &[deleted_collection]);
+    let converted =
+        crate::migrations::source_scan::scan_pool(&source, ShardType::EventDag).unwrap();
+    assert!(
+        !converted.contains_key(&deleted_collection),
+        "the deleted legacy collection must not be scanned"
+    );
+    assert!(
+        converted.contains_key(&event_collection("!v11:old.example")),
+        "the live legacy collections must still be scanned"
     );
     std::fs::remove_dir_all(&root).unwrap();
 }

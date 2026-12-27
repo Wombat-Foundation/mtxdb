@@ -312,6 +312,7 @@ pub(crate) enum Commands {
         server_name: String,
         namespace: Option<String>,
         check: bool,
+        allow_missing_source_ledger: bool,
     },
     Init,
 }
@@ -841,6 +842,16 @@ fn sub_migrate_synapse() -> Command {
                 .long("check")
                 .action(ArgAction::SetTrue)
                 .help("Only check; write nothing"),
+        )
+        .arg(
+            Arg::new("allow-missing-source-ledger")
+                .long("allow-missing-source-ledger")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Allow a legacy source pool missing deleted.collections or \
+                     collection.generations; only after verifying it never deleted or \
+                     recreated a collection",
+                ),
         )
 }
 
@@ -1912,6 +1923,7 @@ fn parse_cli() -> Cli {
             server_name: m.get_one::<String>("server-name").unwrap().clone(),
             namespace: m.get_one::<String>("namespace").cloned(),
             check: m.get_flag("check"),
+            allow_missing_source_ledger: m.get_flag("allow-missing-source-ledger"),
         },
         Some(("init", _)) => Commands::Init,
         _ => {

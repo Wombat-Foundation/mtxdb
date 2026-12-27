@@ -305,10 +305,20 @@ fn build_migration(
     source: &Path,
     server_name: &str,
     namespace: &str,
+    allow_missing_source_ledger: bool,
 ) -> anyhow::Result<MigrationOutput> {
-    let source_event_pool = scan_pool(source, ShardType::EventDag)?;
-    let source_state_pool = scan_pool(source, ShardType::State)?;
-    let source_server_pool = scan_pool(source, ShardType::ServerInfo)?;
+    let source_event_pool = source_scan::scan_pool_with_options(
+        source,
+        ShardType::EventDag,
+        allow_missing_source_ledger,
+    )?;
+    let source_state_pool =
+        source_scan::scan_pool_with_options(source, ShardType::State, allow_missing_source_ledger)?;
+    let source_server_pool = source_scan::scan_pool_with_options(
+        source,
+        ShardType::ServerInfo,
+        allow_missing_source_ledger,
+    )?;
     if !source_server_pool.is_empty() {
         bail!(
             "source has {} ServerInfo pool collection(s); this converter does not re-key server-info records",
@@ -1655,12 +1665,23 @@ fn verify_destination(
 }
 
 /// Run the full offline conversion from `source` to a fresh `dest`.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn migrate(
     source: &Path,
     dest: &Path,
     server_name: &str,
     namespace: &str,
+) -> anyhow::Result<()> {
+    migrate_with_options(source, dest, server_name, namespace, false)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn migrate_with_options(
+    source: &Path,
+    dest: &Path,
+    server_name: &str,
+    namespace: &str,
+    allow_missing_source_ledger: bool,
 ) -> anyhow::Result<()> {
     if source == dest {
         bail!("--from and --to must be different directories");
@@ -1691,7 +1712,7 @@ pub(crate) fn migrate(
     let mut steps = Steps::start();
     let result = (|| -> anyhow::Result<()> {
         let (source_dag, source_state, _source_server, index, mut events, state_writes) =
-            build_migration(source, server_name, namespace)?;
+            build_migration(source, server_name, namespace, allow_missing_source_ledger)?;
         steps.done("read the source and convert its records");
         let source_digest = digest_records(&[(0, source_dag.clone()), (1, source_state.clone())]);
         let _ = source_dag;
@@ -1701,7 +1722,7 @@ pub(crate) fn migrate(
             .map_err(|error| anyhow!("creating destination {}: {error}", temp.display()))?;
         for pool in ShardType::ALL {
             db.pool(pool)
-                .initialize_deletion_ledger()
+                .initialize_lifecycle()
                 .map_err(|error| anyhow!("initializing destination {pool:?} pool: {error}"))?;
         }
         write_writes(&db, ShardType::State, &state_writes)?;

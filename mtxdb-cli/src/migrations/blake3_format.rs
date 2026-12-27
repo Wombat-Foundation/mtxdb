@@ -232,8 +232,21 @@ fn describe_unknown(server_name: &str, node: &[u8; 16], bytes: &[u8]) -> String 
 ///
 /// # Errors
 /// Fails if the store cannot be read or a record cannot be decoded.
+#[cfg(test)]
 pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckReport> {
-    let pool = source_scan::scan_pool(root, ShardType::EventDag)?;
+    check_with_options(root, server_name, false)
+}
+
+pub(crate) fn check_with_options(
+    root: &Path,
+    server_name: &str,
+    allow_missing_source_ledger: bool,
+) -> anyhow::Result<CheckReport> {
+    let pool = source_scan::scan_pool_with_options(
+        root,
+        ShardType::EventDag,
+        allow_missing_source_ledger,
+    )?;
 
     let locator_collections = locator_collections();
 
@@ -300,8 +313,17 @@ pub(crate) fn check(root: &Path, server_name: &str) -> anyhow::Result<CheckRepor
 /// # Errors
 /// Fails if the store cannot be read, any event id cannot be recovered, or the
 /// events and their locators do not match.
+#[cfg(test)]
 pub(crate) fn cmd_check(root: &Path, server_name: &str) -> anyhow::Result<()> {
-    let report = check(root, server_name)?;
+    cmd_check_with_options(root, server_name, false)
+}
+
+pub(crate) fn cmd_check_with_options(
+    root: &Path,
+    server_name: &str,
+    allow_missing_source_ledger: bool,
+) -> anyhow::Result<()> {
+    let report = check_with_options(root, server_name, allow_missing_source_ledger)?;
     println!("Event ids recovered:     {}", report.recovered);
     println!("  rooms:                 {}", report.rooms);
     println!("  soft-failed:           {}", report.soft_failed);

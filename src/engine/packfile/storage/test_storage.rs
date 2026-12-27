@@ -2022,7 +2022,7 @@ fn test_delete_collection_does_not_resurrect_on_reopen() {
         store.sync_all().unwrap();
     }
 
-    // Reopen from scratch: the on-disk deleted.collections marker must make
+    // Reopen from scratch: the on-disk lifecycle entry must make
     // the startup scan skip OTHER_COLLECTION's leftover packfile records,
     // rather than resurrecting them into a fresh index.
     let store = PackfileStorage::open(dir).unwrap();
@@ -2030,11 +2030,11 @@ fn test_delete_collection_does_not_resurrect_on_reopen() {
     assert!(store.generation(&OTHER_COLLECTION).is_none());
 }
 
-/// Opening with an unusable `deleted.collections` as if it were empty could
+/// Opening with an unusable `collection.lifecycle` as if it were empty could
 /// bring deleted collections back, so it must fail, leave the file alone, and
 /// say how to recover.
 #[test]
-fn an_unusable_deleted_collections_file_stops_the_open() {
+fn an_unusable_collection_lifecycle_file_stops_the_open() {
     let dir = test_dir("deleted_collections_unusable");
     let id = [0x01u8; 16];
     {
@@ -2044,7 +2044,7 @@ fn an_unusable_deleted_collections_file_stops_the_open() {
         store.delete_collection(&OTHER_COLLECTION).unwrap();
         store.sync_all().unwrap();
     }
-    let path = PackfileStorage::deleted_collections_path(&dir);
+    let path = crate::lifecycle::path(&dir);
     let good = std::fs::read(&path).unwrap();
     let open_error = || {
         let error = PackfileStorage::open(dir.clone())
@@ -6802,10 +6802,9 @@ fn test_scan_existing_skips_malformed_filenames() {
     )
     .unwrap();
     std::fs::write(&valid_path, &buf).unwrap();
-    std::fs::write(PackfileStorage::deleted_collections_path(&dir), []).unwrap();
     std::fs::write(
-        dir.join("collection.generations"),
-        crate::shard::empty_generation_fences(),
+        crate::lifecycle::path(&dir),
+        crate::lifecycle::empty_bytes(),
     )
     .unwrap();
 
@@ -14566,10 +14565,9 @@ fn retiring_a_delta_epoch_never_unlinks_the_live_log() {
 fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
     let dir = test_dir("checkpoint_tail_delta_sweep");
     let _cleanup = RemoveDirOnDrop(dir.clone());
-    fs::write(dir.join("deleted.collections"), []).unwrap();
     fs::write(
-        dir.join("collection.generations"),
-        crate::shard::empty_generation_fences(),
+        crate::lifecycle::path(&dir),
+        crate::lifecycle::empty_bytes(),
     )
     .unwrap();
     let live_fingerprint = 0x22;
@@ -15598,10 +15596,10 @@ fn delete_recreate_fence_survives_reopen() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A lost generation-fence ledger must stop the open, not silently let the
-/// old incarnation's pack frames back into the index.
+/// A lost lifecycle file must stop the open, not silently let the old
+/// incarnation's pack frames back into the index.
 #[test]
-fn a_missing_collection_generation_fence_stops_the_open() {
+fn a_missing_collection_lifecycle_file_stops_the_open() {
     let dir = test_dir("missing_generation_fence");
     let old = distinct_id(3);
     let new = distinct_id(4);
@@ -15625,26 +15623,29 @@ fn a_missing_collection_generation_fence_stops_the_open() {
             .unwrap();
         store.sync_all().unwrap();
     }
-    let fences = dir.join("collection.generations");
-    assert!(fences.is_file(), "a recreation writes the generation fence");
-    std::fs::remove_file(&fences).unwrap();
+    let lifecycle = crate::lifecycle::path(&dir);
+    assert!(
+        lifecycle.is_file(),
+        "a recreation writes the lifecycle entry"
+    );
+    std::fs::remove_file(&lifecycle).unwrap();
 
     let error = PackfileStorage::open(dir.clone())
         .err()
         .expect("the open must be refused")
         .to_string();
     assert!(
-        error.contains("collection.generations") && error.contains("matched backup"),
+        error.contains("collection.lifecycle") && error.contains("matched backup"),
         "{error}"
     );
-    assert!(!fences.exists(), "the refused open must not recreate it");
+    assert!(!lifecycle.exists(), "the refused open must not recreate it");
     assert!(
         PackfileStorage::open_read_only(dir.clone()).is_err(),
         "read-only opens must refuse it too"
     );
 
-    // What the error tells an operator to create, once they have checked.
-    fs::write(&fences, b"").unwrap();
+    // A checksummed empty table is valid once an operator has checked the pool.
+    fs::write(&lifecycle, crate::lifecycle::empty_bytes()).unwrap();
     drop(PackfileStorage::open_read_only(dir.clone()).unwrap());
     drop(PackfileStorage::open(dir.clone()).unwrap());
     let _ = fs::remove_dir_all(&dir);
@@ -15785,10 +15786,9 @@ fn resident_checkpoint_refreshes_a_stale_versions_file() {
     let wal = wal_dir.join("shared.wal");
 
     fs::create_dir_all(&store_dir).unwrap();
-    fs::write(PackfileStorage::deleted_collections_path(&store_dir), []).unwrap();
     fs::write(
-        store_dir.join("collection.generations"),
-        crate::shard::empty_generation_fences(),
+        crate::lifecycle::path(&store_dir),
+        crate::lifecycle::empty_bytes(),
     )
     .unwrap();
     crate::index::versions::write_versions(
@@ -17855,7 +17855,7 @@ fn a_reader_refresh_never_rewrites_the_deletion_ledger() {
     writer.delete_collection(&b).unwrap();
     writer.sync().unwrap();
 
-    let ledger = dir.join("deleted.collections");
+    let ledger = crate::lifecycle::path(&dir);
     let before = std::fs::read(&ledger).unwrap();
     reader.refresh_collection(&a).unwrap();
     assert_eq!(std::fs::read(&ledger).unwrap(), before);

@@ -472,6 +472,7 @@ dependencies = [
  "bytes",
  "clap",
  "clap_complete",
+ "crc32fast",
  "hex",
  "mimalloc",
  "mtxdb",

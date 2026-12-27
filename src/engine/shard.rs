@@ -88,34 +88,12 @@ pub(crate) fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// File name of a pool's deletion ledger.
-pub(crate) const DELETION_LEDGER_FILE: &str = "deleted.collections";
-
-/// File name of a pool's collection-generation fences.
-pub(crate) const GENERATION_FENCE_FILE: &str = "collection.generations";
-
-/// Empty generation-fence table: magic, count 0, CRC32 over the header.
-pub(crate) fn empty_generation_fences() -> [u8; 16] {
-    let mut bytes = [0_u8; 16];
-    bytes[..8].copy_from_slice(b"MTXGEN1\0");
-    let crc = crc32fast::hash(&bytes[..12]);
-    bytes[12..].copy_from_slice(&crc.to_le_bytes());
-    bytes
-}
-
-fn missing_generation_fences_message(path: &Path) -> String {
-    format!(
-        "{} is missing. This pool holds data, so its collection-generation ledger must exist: \
-         restore it from a matched backup. Only if you have verified that this pool never deleted \
-         and recreated a collection may you create an empty file at that path; an empty fence \
-         table would let old records come back after a recreation",
-        path.display()
-    )
-}
-
 /// Whether a pool directory holds anything that records past writes. Such a
-/// pool must already have its deletion ledger.
-pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
+/// pool must already have its collection lifecycle file.
+///
+/// # Errors
+/// Returns an I/O error if the directory cannot be read.
+pub fn pool_has_history(dir: &Path) -> io::Result<bool> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -133,9 +111,9 @@ pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
                 | "index.checkpoint"
                 | "index.omitted"
                 | "pack.backing"
-                | "collection.generations"
                 | "index.delta"
-        ) || name.starts_with("index.delta.")
+        ) || name == crate::lifecycle::FILE_NAME
+            || name.starts_with("index.delta.")
             || Path::new(name).extension().is_some_and(|ext| ext == "pack")
             || (name.starts_with("pack_") && name.contains(".tmp."))
             || (name == "runs" && fs::read_dir(entry.path())?.next().is_some());
@@ -146,67 +124,46 @@ pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Create a pool directory, giving a pool with no history its empty deletion
-/// ledger. Everything that may be the first to write into a pool goes through
-/// here, so no history can exist without a ledger.
+/// Create a pool directory, giving a pool with no history its empty lifecycle
+/// file. Everything that may be the first to write into a pool goes through
+/// here, so no history can exist without the file.
 ///
-/// A ledger is never replaced, and a pool that has history but no ledger is
-/// refused: that ledger was lost.
+/// The lifecycle file is never replaced, and a pool that has history but no
+/// lifecycle file is refused: that file was lost.
 pub(crate) fn create_pool_dir(dir: &Path) -> io::Result<()> {
     // Another thread may be making this pool's first write. Without the lock it
-    // could create the ledgers and a pack between the two checks below, and the
-    // ledgers would look lost. No other process writes to the pool.
+    // could create the lifecycle file and a pack between the two checks below,
+    // and the file would look lost. No other process writes to the pool.
     static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     create_dir_all_durable(dir)?;
-    let ledger = dir.join(DELETION_LEDGER_FILE);
-    let fences = dir.join(GENERATION_FENCE_FILE);
-    let ledger_exists = ledger.try_exists()?;
-    let fences_exists = fences.try_exists()?;
-    if ledger_exists && fences_exists {
+    let lifecycle = crate::lifecycle::path(dir);
+    if lifecycle.try_exists()? {
         return Ok(());
     }
     let _create = CREATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ledger_exists = ledger.try_exists()?;
-    let fences_exists = fences.try_exists()?;
-    if ledger_exists && fences_exists {
+    if lifecycle.try_exists()? {
         return Ok(());
     }
     if pool_has_history(dir)? {
-        let message = if ledger_exists {
-            missing_generation_fences_message(&fences)
-        } else {
-            format!(
-                "{} is missing. This pool holds data, so its deletion ledger must exist: restore \
-                 it from a matched backup. Only if you have verified that this pool never deleted \
-                 a collection may you create an empty file at that path; an empty ledger would \
-                 make deleted collections visible again",
-                ledger.display()
-            )
-        };
-        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::lifecycle::missing_message(&lifecycle),
+        ));
     }
-    for (path, bytes) in [
-        (&ledger, Vec::new()),
-        (&fences, empty_generation_fences().to_vec()),
-    ] {
-        if path.try_exists()? {
-            continue;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lifecycle)
+    {
+        Ok(mut file) => {
+            std::io::Write::write_all(&mut file, &crate::lifecycle::empty_bytes())?;
+            file.sync_all()?;
         }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => {
-                std::io::Write::write_all(&mut file, &bytes)?;
-                file.sync_all()?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
     sync_directory(dir)
 }
@@ -3619,26 +3576,20 @@ impl ShardPool {
         self.rotate_locked()
     }
 
-    /// Start a new physical generation for a collection after it was deleted.
-    /// The returned creation sequence is a durable-scan fence: records in
-    /// older packs belong to the deleted generation and must not be restored
-    /// when the collection is rebuilt from packfiles.
-    pub(crate) fn start_collection_generation(&self, collection_id: &[u8; 16]) -> io::Result<u32> {
+    /// Atomically reserve a fresh pack creation sequence as a collection's
+    /// floor. Frames in older packs belong to the deleted incarnation; the next
+    /// write to the collection must use a pack at or above this floor, which
+    /// the write-routing guard enforces.
+    pub(crate) fn reserve_collection_floor(&self, collection_id: &[u8; 16]) -> io::Result<u32> {
         if !self.writable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "a read-only pool cannot start a collection generation",
+                "a read-only pool cannot reserve a collection floor",
             ));
         }
-        let _guard = self.rotation_lock.lock();
-        let previous = *self.active_write.lock();
-        self.rotate_locked()?;
-        let slot = *self.active_write.lock();
-        self.collection_home.write().insert(*collection_id, slot);
-        self.maybe_seal_pack(previous);
-        self.get_shard(slot)
-            .map(|shard| shard.creation_seq)
-            .ok_or_else(|| io::Error::other("new collection generation shard disappeared"))
+        let floor = self.next_creation_seq()?;
+        self.set_collection_floor(collection_id, floor);
+        Ok(floor)
     }
 
     /// Stop future appends to the old pack before moving writes elsewhere.

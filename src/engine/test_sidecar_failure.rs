@@ -183,12 +183,12 @@ fn a_later_pool_ledger_failure_recovers_all_transaction_deletes() {
     crate::shard::clear_directory_sync_failure(&event_dir);
     assert!(result.is_err(), "the second pool's ledger write must fail");
     assert!(db.coordinator().apply_failure().is_some());
-    let state_ledger = std::fs::read(root.join("mtpl-state/deleted.collections")).unwrap();
+    let state_lifecycle = crate::lifecycle::load(&root.join("mtpl-state"))
+        .unwrap()
+        .expect("the first pool's lifecycle file must have been written");
     assert!(
-        state_ledger
-            .chunks_exact(16)
-            .any(|id| id == state_collection),
-        "the first pool's ledger must have been written before the failure"
+        crate::lifecycle::deleted_ids(&state_lifecycle).contains(&state_collection),
+        "the first pool's lifecycle must mark its delete before the failure"
     );
     drop(txn);
     drop(db);

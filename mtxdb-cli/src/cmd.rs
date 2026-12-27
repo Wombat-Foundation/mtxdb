@@ -725,6 +725,7 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
             server_name,
             namespace,
             check,
+            allow_missing_source_ledger,
         } => {
             if *check {
                 if to.is_some() {
@@ -733,15 +734,30 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
                     );
                 }
                 let namespace = namespace.as_deref().unwrap_or(server_name);
-                let events = crate::migrations::blake3_format::cmd_check(from, server_name);
-                let state = crate::migrations::state_check::cmd_check(from, server_name, namespace);
+                let events = crate::migrations::blake3_format::cmd_check_with_options(
+                    from,
+                    server_name,
+                    *allow_missing_source_ledger,
+                );
+                let state = crate::migrations::state_check::cmd_check_with_options(
+                    from,
+                    server_name,
+                    namespace,
+                    *allow_missing_source_ledger,
+                );
                 events.and(state)
             } else {
                 let to = to.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("migrate-synapse needs --to <dir> unless --check is passed")
                 })?;
                 let namespace = namespace.as_deref().unwrap_or(server_name);
-                crate::migrations::blake3_migrate::migrate(from, to, server_name, namespace)
+                crate::migrations::blake3_migrate::migrate_with_options(
+                    from,
+                    to,
+                    server_name,
+                    namespace,
+                    *allow_missing_source_ledger,
+                )
             }
         }
         Commands::Init => {
@@ -15118,38 +15134,16 @@ fn matrix_create_collections_on_disk(dir: &Path) -> anyhow::Result<HashSet<[u8; 
     if !dir.exists() || glob_pack_files(dir)?.is_empty() {
         return Ok(established);
     }
-    let deleted_path = dir.join("deleted.collections");
+    let lifecycle_path = mtxdb::lifecycle::path(dir);
     // Packs exist (the caller returned early otherwise), so this pool is
-    // initialized and its deletion ledger is required. A missing ledger is a
+    // initialized and its lifecycle file is required. A missing file is a
     // loss, not proof that nothing was deleted; refuse rather than resurrect.
-    let deleted_bytes = match fs::read(&deleted_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!(
-                "{} is missing. This pool holds data, so its deletion ledger must exist: restore \
-                 it from a matched backup. Only if you have verified that this pool never deleted \
-                 a collection may you create an empty file at that path; an empty ledger would \
-                 make deleted collections visible again",
-                deleted_path.display()
-            );
-        }
-        Err(error) => {
-            bail!(
-                "cannot read {}: {error}. Restore it from a matched backup",
-                deleted_path.display()
-            );
-        }
+    let lifecycle = match mtxdb::lifecycle::load(dir) {
+        Ok(Some(table)) => table,
+        Ok(None) => bail!("{}", mtxdb::lifecycle::missing_message(&lifecycle_path)),
+        Err(error) => bail!("{error}"),
     };
-    let (deleted_ids, partial) = deleted_bytes.as_chunks::<16>();
-    if !partial.is_empty() {
-        bail!(
-            "{} is damaged: its length, {} bytes, is not a multiple of 16. Restore it from a \
-             matched backup, or trim the incomplete last entry",
-            deleted_path.display(),
-            deleted_bytes.len()
-        );
-    }
-    let deleted: HashSet<[u8; 16]> = deleted_ids.iter().copied().collect();
+    let deleted = mtxdb::lifecycle::deleted_ids(&lifecycle);
     let pool = ShardPool::open_read_only(dir.into())
         .context("opening shard store for Matrix create validation")?;
     for (_, shard) in pool.all_shards() {

@@ -13337,7 +13337,7 @@ fn cli_snapshot_publication_uses_record_version_cas() {
 }
 
 #[test]
-fn matrix_create_validation_rejects_an_unusable_deleted_collections_file() {
+fn matrix_create_validation_rejects_an_unusable_collection_lifecycle_file() {
     let dir = unique_temp_dir();
     {
         let store = PackfileStorage::open(dir.clone()).unwrap();
@@ -13350,7 +13350,7 @@ fn matrix_create_validation_rejects_an_unusable_deleted_collections_file() {
             .unwrap();
         store.sync_all().unwrap();
     }
-    let path = dir.join("deleted.collections");
+    let path = mtxdb::lifecycle::path(&dir);
 
     std::fs::write(&path, [0x11; 20]).unwrap();
     let error = super::matrix_create_collections_on_disk(&dir).unwrap_err();
