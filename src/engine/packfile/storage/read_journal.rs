@@ -940,12 +940,9 @@ impl PackfileStorage {
                 }
             }
         }
-        let deleted_collections = match self.load_deleted_collections_cached() {
-            Ok(deleted) => deleted,
-            Err(_) => {
-                self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
+        let Ok(deleted_collections) = self.load_deleted_collections_cached() else {
+            self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
+            return false;
         };
         let mut timings = OpenTimings::default();
         let Some((scan_out, collection_order, _delta_state, checkpoint_covered)) =

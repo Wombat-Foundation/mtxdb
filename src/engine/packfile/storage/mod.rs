@@ -8140,7 +8140,7 @@ impl PackfileStorage {
         &self,
         mutation: &JournalMutation,
         write_lsn: u64,
-        mut deferred: Option<&mut Vec<[u8; 16]>>,
+        deferred: Option<&mut Vec<[u8; 16]>>,
     ) -> Result<(), StorageError> {
         // Packs are authoritative. Hold the collection lock across the pack
         // write and the run update so two commits cannot apply in opposite
@@ -8149,7 +8149,7 @@ impl PackfileStorage {
         let collection_id = mutation.collection_id();
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
-        self.apply_pack_mutation_locked_inner(mutation, write_lsn, deferred.as_deref_mut())?;
+        self.apply_pack_mutation_locked_inner(mutation, write_lsn, deferred)?;
         if let Some(binding) = self.run_binding(collection_id) {
             if !binding.is_degraded() {
                 if let Err(error) = binding.apply(write_lsn, mutation) {
@@ -8242,7 +8242,7 @@ impl PackfileStorage {
         &self,
         mutation: &JournalMutation,
         write_lsn: u64,
-        mut deferred: Option<&mut Vec<[u8; 16]>>,
+        deferred: Option<&mut Vec<[u8; 16]>>,
     ) -> Result<(), StorageError> {
         let put = |collection_id, node_id, payload, removed| {
             let metadata = FrameMetadata {
@@ -8275,7 +8275,7 @@ impl PackfileStorage {
                     node_id,
                 } => put(collection_id, node_id, bytes::Bytes::new(), true),
                 JournalMutation::DeleteCollection { collection_id } => {
-                    self.delete_collection_locked_inner(collection_id, deferred.as_deref_mut())
+                    self.delete_collection_locked_inner(collection_id, deferred)
                 }
             };
             suppressed.set(previous);
