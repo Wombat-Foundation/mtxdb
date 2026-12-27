@@ -1686,6 +1686,16 @@ fn migration_handles_a_legacy_source_without_sidecars_and_skips_deleted_collecti
         "{error:#}"
     );
     migrate_with_options(&source, &root.join("dest-flag"), SERVER, SERVER, true).unwrap();
+    for sidecar in [
+        "collection.lifecycle",
+        "deleted.collections",
+        "collection.generations",
+    ] {
+        assert!(
+            !pool.join(sidecar).exists(),
+            "migration must not create {sidecar} in the source"
+        );
+    }
 
     // Mark one event collection deleted in both the new lifecycle file and the
     // legacy sidecars, and confirm the source scan omits it.
