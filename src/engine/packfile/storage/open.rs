@@ -15,9 +15,8 @@ use crate::storage::StorageError;
 use super::{
     pack_backing, persisted_collection_order, CheckpointReject, CollectionScanOutput,
     DeltaLogState, IndexTables, OpenPath, OpenTimings, OperationTimings, PackfileStorage,
-    ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics,
-    SyncTotals, DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES,
-    DEFAULT_PACK_FSYNC_BUDGET_BYTES,
+    ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SyncDiagnostics, SyncTotals,
+    DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
 };
 
 impl PackfileStorage {
@@ -29,7 +28,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
-            None,
             true,
             None,
             true,
@@ -56,7 +54,6 @@ impl PackfileStorage {
             config
                 .cache_bytes
                 .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes))),
-            None,
             true,
             None,
             true,
@@ -124,7 +121,6 @@ impl PackfileStorage {
             config
                 .cache_bytes
                 .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes))),
-            None,
             false,
             None,
             true,
@@ -153,7 +149,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
-            None,
             true,
             None,
             compress,
@@ -178,7 +173,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             cache_capacity,
-            None,
             true,
             None,
             compress,
@@ -203,7 +197,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
-            None,
             true,
             Some(max_shard_bytes),
             true,
@@ -227,7 +220,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
-            None,
             false,
             None,
             true,
@@ -249,7 +241,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
-            None,
             false,
             None,
             true,
@@ -270,15 +261,7 @@ impl PackfileStorage {
         cache_capacity: usize,
         checksum_policy: packfile::ChecksumPolicy,
     ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            cache_capacity,
-            None,
-            false,
-            None,
-            true,
-            checksum_policy,
-        )
+        Self::open_with_options(base_dir, cache_capacity, false, None, true, checksum_policy)
     }
 
     /// Open a read-only observer with the read-committed journal overlay
@@ -369,27 +352,6 @@ impl PackfileStorage {
         Self::open_with_options(
             base_dir,
             cache_capacity,
-            None,
-            true,
-            None,
-            true,
-            packfile::ChecksumPolicy::Full,
-        )
-    }
-
-    /// Open a packfile storage with a swizzle callback for in-cache pointer resolution.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if the base directory cannot be created or read.
-    pub fn open_with_swizzle(
-        base_dir: PathBuf,
-        cache_capacity: usize,
-        swizzle: SwizzleFn,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            cache_capacity,
-            Some(swizzle),
             true,
             None,
             true,
@@ -401,7 +363,6 @@ impl PackfileStorage {
     fn open_with_options(
         base_dir: PathBuf,
         cache_capacity: usize,
-        swizzle: Option<SwizzleFn>,
         writable: bool,
         max_shard_bytes: Option<u64>,
         compress: bool,
@@ -410,7 +371,6 @@ impl PackfileStorage {
         Self::open_with_options_omitting(
             base_dir,
             cache_capacity,
-            swizzle,
             writable,
             max_shard_bytes,
             compress,
@@ -569,7 +529,6 @@ impl PackfileStorage {
     fn open_with_options_omitting(
         base_dir: PathBuf,
         cache_capacity: usize,
-        swizzle: Option<SwizzleFn>,
         writable: bool,
         max_shard_bytes: Option<u64>,
         compress: bool,
@@ -580,7 +539,6 @@ impl PackfileStorage {
             base_dir,
             cache_capacity,
             None,
-            swizzle,
             writable,
             max_shard_bytes,
             compress,
@@ -600,7 +558,6 @@ impl PackfileStorage {
         Self::open_with_options_omitting(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
-            None,
             true,
             max_shard_bytes,
             true,
@@ -624,7 +581,6 @@ impl PackfileStorage {
             base_dir,
             cache_capacity,
             cache_budget,
-            None,
             true,
             max_shard_bytes,
             compress,
@@ -640,7 +596,6 @@ impl PackfileStorage {
         base_dir: PathBuf,
         cache_capacity: usize,
         cache_budget: Option<Arc<crate::cache::CacheBudget>>,
-        swizzle: Option<SwizzleFn>,
         writable: bool,
         max_shard_bytes: Option<u64>,
         compress: bool,
@@ -875,7 +830,6 @@ impl PackfileStorage {
                 deleted_collections,
                 collection_generation_fences,
                 base_dir,
-                swizzle,
                 cache_capacity,
                 cache_budget,
                 delta_state,
@@ -1004,7 +958,6 @@ impl PackfileStorage {
             deleted_collections,
             collection_generation_fences,
             base_dir,
-            swizzle,
             cache_capacity,
             cache_budget,
             // A full rescan re-cooks every index from scratch, so no delta log
@@ -1043,7 +996,6 @@ impl PackfileStorage {
         deleted_collections: HashSet<[u8; 16]>,
         collection_generation_fences: HashMap<[u8; 16], u32>,
         base_dir: PathBuf,
-        swizzle: Option<SwizzleFn>,
         cache_capacity: usize,
         cache_budget: Option<Arc<crate::cache::CacheBudget>>,
         delta_state: DeltaLogState,
@@ -1098,7 +1050,6 @@ impl PackfileStorage {
             }),
             pinned: PinnedNodes::new(),
             base_dir,
-            swizzle,
             put_locks: parking_lot::Mutex::new(HashMap::new()),
             refresh_locks: parking_lot::Mutex::new(HashMap::new()),
             last_refresh_fingerprint: parking_lot::Mutex::new(initial_fingerprints),

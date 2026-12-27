@@ -62,10 +62,6 @@ thread_local! {
     static READ_COMMITTED_FALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Callback that rewrites a node's child references given resolved child data,
-/// used to inline already-cached children in place of lazy hash pointers.
-pub type SwizzleFn = fn(&NodeData, &[NodeId], &[Option<Arc<NodeData>>]) -> NodeData;
-
 /// `(node id, shard slot, frame offset, frame length)` for a live record.
 pub type LiveRecordLocation = (NodeId, u16, u64, u64);
 
@@ -2065,7 +2061,6 @@ pub struct PackfileStorage {
     index_tables: RwLock<IndexTables>,
     pinned: PinnedNodes,
     base_dir: PathBuf,
-    swizzle: Option<SwizzleFn>,
     put_locks: parking_lot::Mutex<HashMap<[u8; 16], Arc<parking_lot::Mutex<()>>>>,
     /// Per-collection gates for read-miss refreshes. A reader that observes
     /// an index miss waits for an in-flight refresh of the same collection
@@ -4854,39 +4849,6 @@ impl PackfileStorage {
             Ok::<_, StorageError>(identity)
         })?;
         Ok(result)
-    }
-
-    /// Fetch a node and return it as a `NodeRef` with swizzled children.
-    ///
-    /// # Errors
-    /// Returns `StorageError` on I/O failure or CRC mismatch.
-    pub fn get_swizzled(
-        &self,
-        collection_id: &[u8; 16],
-        id: &NodeId,
-        extract_children: impl Fn(&NodeData) -> Vec<NodeId>,
-    ) -> Result<Option<NodeRef>, StorageError> {
-        let Some(data) = self.get(collection_id, id)? else {
-            return Ok(None);
-        };
-
-        if let Some(swizzle_fn) = self.swizzle {
-            let children = extract_children(&data);
-            if !children.is_empty() {
-                let cached = if let Some(gen) = self.generation(collection_id) {
-                    gen.cache.resolve_hashes(&children)
-                } else {
-                    vec![None; children.len()]
-                };
-                let swizzled = swizzle_fn(&data, &children, &cached);
-                if let Some(gen) = self.generation(collection_id) {
-                    gen.cache.insert(*id, Arc::new(swizzled.clone()));
-                }
-                return Ok(Some(NodeRef::Resolved(*id, Arc::new(swizzled))));
-            }
-        }
-
-        Ok(Some(NodeRef::Resolved(*id, Arc::new(data))))
     }
 
     /// Resolve `id` against `candidates` through `pinned` shard handles.

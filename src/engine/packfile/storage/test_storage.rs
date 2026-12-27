@@ -4443,63 +4443,6 @@ fn a_sync_in_the_wal_emergency_zone_waits_for_the_tail() {
 }
 
 #[test]
-fn test_swizzle_callback() {
-    static SWIZZLE_CALLS: AtomicU64 = AtomicU64::new(0);
-    static CACHED_CHILDREN_FOUND: AtomicU64 = AtomicU64::new(0);
-
-    fn test_swizzle(
-        data: &NodeData,
-        children: &[NodeId],
-        cached: &[Option<Arc<NodeData>>],
-    ) -> NodeData {
-        SWIZZLE_CALLS.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(children.len(), 2);
-        for entry in cached {
-            if entry.is_some() {
-                CACHED_CHILDREN_FOUND.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        data.clone()
-    }
-
-    let dir = test_dir("swizzle");
-    let store = PackfileStorage::open_with_swizzle(dir, 100, test_swizzle).unwrap();
-
-    let parent_id = [0x10u8; 16];
-    let child_a = [0x20u8; 16];
-    let child_b = [0x30u8; 16];
-
-    let data_a = NodeData::new(bytes::Bytes::from_static(b"child A"));
-    let data_b = NodeData::new(bytes::Bytes::from_static(b"child B"));
-    let parent_data = NodeData::new(bytes::Bytes::from_static(b"parent with children"));
-
-    store.put(&TEST_COLLECTION, &child_a, &data_a).unwrap();
-    store.put(&TEST_COLLECTION, &child_b, &data_b).unwrap();
-    store
-        .put(&TEST_COLLECTION, &parent_id, &parent_data)
-        .unwrap();
-
-    if let Some(gen) = store.generation(&TEST_COLLECTION) {
-        gen.cache.clear();
-    }
-    store.put(&TEST_COLLECTION, &child_a, &data_a).unwrap();
-    store.put(&TEST_COLLECTION, &child_b, &data_b).unwrap();
-
-    let extract = |_data: &NodeData| -> Vec<NodeId> { vec![child_a, child_b] };
-
-    let result = store
-        .get_swizzled(&TEST_COLLECTION, &parent_id, extract)
-        .unwrap();
-    assert!(result.is_some());
-    let node_ref = result.unwrap();
-    assert!(node_ref.is_resolved());
-    assert_eq!(node_ref.structural_hash(), &parent_id);
-
-    assert_eq!(SWIZZLE_CALLS.load(Ordering::Relaxed), 1);
-    assert_eq!(CACHED_CHILDREN_FOUND.load(Ordering::Relaxed), 2);
-}
-
-#[test]
 fn test_sync() {
     let dir = test_dir("sync");
     let store = PackfileStorage::open(dir).unwrap();
