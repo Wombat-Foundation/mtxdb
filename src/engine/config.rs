@@ -22,7 +22,8 @@ use crate::packfile::storage::DEFAULT_CACHE_CAPACITY;
 /// - transaction staging: the full 64 MiB engine ceiling;
 /// - read-path statistics: off;
 /// - point-read mapping: off;
-/// - WAL reclaim trigger: the journal's built-in quarter of the segment cap.
+/// - WAL reclaim trigger: the journal's built-in quarter of the segment cap;
+/// - background pool maintenance: every 10 seconds (`0` disables the thread).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
     /// Decoded-node cache entries, applied independently to each collection.
@@ -56,6 +57,10 @@ pub struct RuntimeConfig {
     /// `1..=MAX_RECLAIM_TRIGGER_LEN` and below the live segment cap's
     /// emergency boundary.
     pub reclaim_trigger_bytes: Option<u64>,
+    /// How often the database's maintenance thread checkpoints dirty pools and
+    /// reclaims the shared WAL once it passes the reclaim trigger. `0` disables
+    /// the maintenance thread, leaving sync/reclaim to explicit callers.
+    pub maintenance_interval_ms: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -68,6 +73,7 @@ impl Default for RuntimeConfig {
             point_random_mmap: false,
             ordered_index_point_random_mmap: false,
             reclaim_trigger_bytes: None,
+            maintenance_interval_ms: 10_000,
         }
     }
 }
@@ -161,6 +167,15 @@ impl RuntimeConfig {
             }
         };
 
+        let maintenance_interval_ms = match lookup("MTXDB_MAINTENANCE_INTERVAL_MS")? {
+            None => 10_000,
+            Some(value) => value.trim().parse::<u64>().map_err(|_| {
+                ConfigError::new(format!(
+                    "MTXDB_MAINTENANCE_INTERVAL_MS must be a non-negative integer, got {value:?}"
+                ))
+            })?,
+        };
+
         Ok(Self {
             cache_capacity,
             cache_bytes,
@@ -169,6 +184,7 @@ impl RuntimeConfig {
             point_random_mmap,
             ordered_index_point_random_mmap,
             reclaim_trigger_bytes,
+            maintenance_interval_ms,
         })
     }
 
@@ -279,6 +295,7 @@ mod tests {
         assert!(!parsed.stats_enabled);
         assert!(!parsed.point_random_mmap);
         assert!(!parsed.ordered_index_point_random_mmap);
+        assert_eq!(parsed.maintenance_interval_ms, 10_000);
     }
 
     #[test]
@@ -290,6 +307,7 @@ mod tests {
             ("MTXDB_STATS", "yes"),
             ("MTXDB_POINT_RANDOM_MMAP", "on"),
             ("MTXDB_ORDERED_INDEX_POINT_RANDOM_MMAP", "true"),
+            ("MTXDB_MAINTENANCE_INTERVAL_MS", "250"),
         ])
         .unwrap();
         assert_eq!(parsed.cache_capacity, 0);
@@ -298,6 +316,7 @@ mod tests {
         assert!(parsed.stats_enabled);
         assert!(parsed.point_random_mmap);
         assert!(parsed.ordered_index_point_random_mmap);
+        assert_eq!(parsed.maintenance_interval_ms, 250);
     }
 
     #[test]
@@ -313,6 +332,8 @@ mod tests {
         assert!(config(&[("MTXDB_STATS", "sometimes")]).is_err());
         assert!(config(&[("MTXDB_POINT_RANDOM_MMAP", "sometimes")]).is_err());
         assert!(config(&[("MTXDB_ORDERED_INDEX_POINT_RANDOM_MMAP", "sometimes")]).is_err());
+        assert!(config(&[("MTXDB_MAINTENANCE_INTERVAL_MS", "often")]).is_err());
+        assert!(config(&[("MTXDB_MAINTENANCE_INTERVAL_MS", "-1")]).is_err());
     }
 
     #[test]

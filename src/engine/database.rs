@@ -16,7 +16,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,8 +163,44 @@ pub struct Database {
     /// stage queued for the next commit's recovery pass.
     #[cfg(test)]
     materialize_failure_hook: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Periodic dirty-pool sync and WAL reclaim worker. Stopped and joined by
+    /// [`Database`]'s `Drop` before the pools or writer lock are released.
+    maintenance: parking_lot::Mutex<Option<DatabaseMaintenance>>,
     /// Held for the lifetime of the handle: one writer per database root.
     _lock: SharedWalLock,
+}
+
+struct DatabaseMaintenance {
+    stop: Arc<AtomicBool>,
+    signal: Arc<(parking_lot::Mutex<()>, parking_lot::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DatabaseMaintenance {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            {
+                let _guard = self.signal.0.lock();
+                self.signal.1.notify_all();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DatabaseMaintenance {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        if let Some(mut maintenance) = self.maintenance.lock().take() {
+            maintenance.stop_and_join();
+        }
+    }
 }
 
 /// Total time and call count for one commit phase.
@@ -935,6 +971,97 @@ impl DatabaseTransaction<'_> {
     }
 }
 
+impl DatabaseMaintenance {
+    fn start(
+        pools: [Arc<PackfileStorage>; POOL_COUNT],
+        coordinator: Arc<JournalCoordinator>,
+        interval: Duration,
+    ) -> Result<Self, StorageError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new((parking_lot::Mutex::new(()), parking_lot::Condvar::new()));
+        let thread_stop = Arc::clone(&stop);
+        let thread_signal = Arc::clone(&signal);
+        let handle = std::thread::Builder::new()
+            .name("mtxdb-maintenance".to_owned())
+            .spawn(move || {
+                Self::run(pools, coordinator, interval, thread_stop, thread_signal);
+            })
+            .map_err(|error| {
+                StorageError::Io(io::Error::other(format!(
+                    "failed to spawn database maintenance thread: {error}"
+                )))
+            })?;
+        Ok(Self {
+            stop,
+            signal,
+            handle: Some(handle),
+        })
+    }
+
+    fn run(
+        pools: [Arc<PackfileStorage>; POOL_COUNT],
+        coordinator: Arc<JournalCoordinator>,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+        signal: Arc<(parking_lot::Mutex<()>, parking_lot::Condvar)>,
+    ) {
+        // Check the WAL trigger more often than the periodic checkpoint so a
+        // burst of writes cannot fill the segment between two long waits. The
+        // retry cadence is capped at 250 ms and never exceeds the configured
+        // interval, so tests can make both checks fast.
+        let trigger_poll = interval.min(Duration::from_millis(250));
+        let mut last_periodic = Instant::now();
+        let mut last_attempt = Instant::now();
+        let mut synced_lsn = coordinator.published_lsn();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let now = Instant::now();
+            let periodic_due = now.saturating_duration_since(last_periodic) >= interval;
+            let trigger_due = now.saturating_duration_since(last_attempt) >= trigger_poll
+                && coordinator.segment_len() > coordinator.reclaim_trigger_len();
+            if periodic_due || trigger_due {
+                last_attempt = now;
+                let target = coordinator.published_lsn();
+                if target > synced_lsn || trigger_due {
+                    last_periodic = now;
+                    let mut succeeded = true;
+                    for (index, shard) in ShardType::ALL.into_iter().enumerate() {
+                        if let Err(error) = pools[index].sync_all() {
+                            succeeded = false;
+                            crate::diagnostics::warn!(
+                                "periodic checkpoint of {shard:?} failed: {error}"
+                            );
+                        }
+                    }
+                    // Wait for checkpoint tails before marking the captured
+                    // LSN covered; a reclaim must see their coverage land.
+                    for pool in &pools {
+                        pool.wait_for_checkpoint();
+                    }
+                    if succeeded {
+                        synced_lsn = target;
+                    }
+                }
+            }
+            let now = Instant::now();
+            let next_periodic = last_periodic.checked_add(interval).unwrap_or(now);
+            let next_trigger = last_attempt.checked_add(trigger_poll).unwrap_or(now);
+            let next = next_periodic.min(next_trigger);
+            let mut timeout = next.saturating_duration_since(now);
+            if timeout.is_zero() {
+                timeout = Duration::from_millis(1);
+            }
+            let mut guard = signal.0.lock();
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            signal.1.wait_for(&mut guard, timeout);
+        }
+    }
+}
+
 impl Database {
     /// Open `root` for writing through one shared WAL using default pool policies.
     ///
@@ -1107,6 +1234,16 @@ impl Database {
             }
         });
 
+        let maintenance = if config.maintenance_interval_ms == 0 {
+            None
+        } else {
+            Some(DatabaseMaintenance::start(
+                pools.clone(),
+                Arc::clone(&coordinator),
+                Duration::from_millis(config.maintenance_interval_ms),
+            )?)
+        };
+
         Ok(Self {
             layout,
             coordinator,
@@ -1121,6 +1258,7 @@ impl Database {
             post_publish_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
             materialize_failure_hook: parking_lot::Mutex::new(None),
+            maintenance: parking_lot::Mutex::new(maintenance),
             _lock: lock,
         })
     }
@@ -1633,6 +1771,10 @@ fn storage_error_to_io(error: StorageError) -> io::Error {
 #[cfg(test)]
 #[path = "test_database.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "test_database_maintenance.rs"]
+mod maintenance_tests;
 
 #[cfg(test)]
 #[path = "test_removal.rs"]
