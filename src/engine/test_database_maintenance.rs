@@ -13,8 +13,8 @@ fn test_root(name: &str) -> PathBuf {
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
         if condition() {
             return;
         }
@@ -72,6 +72,25 @@ fn maintenance_reclaims_a_shared_wal_past_its_trigger() {
         db.coordinator().reclaimed_history_through(ShardType::State) > 0
             && db.pool(ShardType::State).durable_coverage() > 0
     });
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An idle database must sleep between checks, not poll without waiting.
+#[test]
+fn an_idle_database_does_not_spin() {
+    let root = test_root("idle");
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 100,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let checks = db.maintenance_checks_for_test();
+    assert!(
+        (1..=20).contains(&checks),
+        "{checks} checks in a second at a 100 ms interval"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }
