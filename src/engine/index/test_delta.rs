@@ -1484,3 +1484,53 @@ fn a_durable_append_skips_the_parent_sync_only_when_the_entry_is_known_durable()
     assert_eq!(log.operations.len(), 3);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The tail scanner recognizes every frame the full reader does. A kind it does
+/// not know looks like a torn log: a worker then fails its reads, and a writer
+/// sees less coverage than the log claims.
+#[test]
+fn the_tail_scanner_knows_every_operation() {
+    // Adding an operation must fail to compile here until it is covered below.
+    let name = |operation: &DeltaOperation| match operation {
+        DeltaOperation::Incremental(_) => "incremental",
+        DeltaOperation::Redo(_) => "redo",
+        DeltaOperation::CollectionSnapshot { .. } => "snapshot",
+        DeltaOperation::CollectionTombstone { .. } => "tombstone",
+        DeltaOperation::Coverage { .. } => "coverage",
+        DeltaOperation::Versions { .. } => "versions",
+        DeltaOperation::OmittedShardBytes { .. } => "omitted shard bytes",
+    };
+    let mut batches: Vec<Vec<DeltaOperation>> = sample_v1_operations()
+        .into_iter()
+        .chain([
+            redo_set([1; 16], [2; 16], 3),
+            DeltaOperation::OmittedShardBytes {
+                collection_id: [4; 16],
+                pack_id: PackId([5; 16]),
+                records: 6,
+                disk_bytes: 7,
+            },
+        ])
+        .map(|operation| vec![operation])
+        .collect();
+    // These two are only valid together.
+    batches.push(vec![table(9), DeltaOperation::Coverage { covered_lsn: 9 }]);
+    let covered: std::collections::HashSet<_> = batches.iter().flatten().map(name).collect();
+    assert_eq!(covered.len(), 7, "every operation has a batch: {covered:?}");
+
+    let dir = coverage_log_dir("every_operation");
+    let path = dir.join(INDEX_DELTA_FILE);
+    for batch in batches {
+        let names: Vec<_> = batch.iter().map(name).collect();
+        let _ = fs::remove_file(&path);
+        append_batch_with_durability(&path, true, 0xABC, &batch, 0x111, false).unwrap();
+        let log = read_delta_log(&path).unwrap_or_else(|| panic!("{names:?}: full reader"));
+        let tail = read_delta_tail_fingerprint(&path)
+            .unwrap_or_else(|error| panic!("{names:?}: {error}"))
+            .unwrap();
+        assert_eq!(tail.tail_fingerprint, log.tail_fingerprint, "{names:?}");
+        assert_eq!(tail.coverage, log.coverage, "{names:?}");
+        assert!(!tail.torn_tail, "{names:?}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

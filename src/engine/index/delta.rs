@@ -771,6 +771,11 @@ fn scan_v1_frame(
             0
         }
         V1_COVERAGE if payload_len == u64::try_from(V1_COVERAGE_LEN).unwrap_or(u64::MAX) => 0,
+        V1_OMITTED_SHARD_BYTES
+            if payload_len == u64::try_from(V1_OMITTED_SHARD_BYTES_LEN).unwrap_or(u64::MAX) =>
+        {
+            0
+        }
         V1_VERSIONS
             if payload_len >= u64::try_from(V1_VERSIONS_FIXED_LEN).unwrap_or(u64::MAX)
                 && payload_len <= max_versions_payload_len() =>

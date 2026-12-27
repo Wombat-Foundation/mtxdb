@@ -196,3 +196,70 @@ fn read_only_run_binding_hides_deleted_collection_until_recreated() {
     drop(db);
     let _ = fs::remove_dir_all(root);
 }
+
+/// A sync logs which packs hold the run collection's records. A worker must
+/// still read that log: looking up a missing key in any of the pool's
+/// collections checks where the log ends.
+#[cfg(feature = "multi-reader")]
+#[test]
+fn a_worker_reads_past_the_pack_ownership_of_a_run_collection() {
+    use crate::config::RuntimeConfig;
+    use crate::database::{Database, PoolPolicies, PoolPolicy};
+    use crate::layout::ShardType;
+    use crate::storage::NodeData;
+
+    let root = crate::test_scratch::root().join(format!("mtxdb-run-owner-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let run = RunCollectionConfig {
+        collection_id: [0x75; 16],
+        value_len: 8,
+    };
+    let packed = [0x76; 16];
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(run),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let pool = db.pool(ShardType::State);
+    let put = |node: u8| {
+        let txn = db.begin_transaction();
+        for collection in [run.collection_id, packed] {
+            txn.put(
+                ShardType::State,
+                collection,
+                [node; 16],
+                &NodeData::new(bytes::Bytes::from(vec![node; 8])),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        pool.sync_all().unwrap();
+        pool.wait_for_checkpoint();
+    };
+    // The first sync writes a checkpoint, the later ones append to its log.
+    put(1);
+    let worker = PackfileStorage::open_read_committed_shared_with_run_collection(
+        db.layout().pool_path(ShardType::State),
+        db.layout().shared_wal_path(),
+        ShardType::State,
+        &RuntimeConfig::default(),
+        run,
+    )
+    .unwrap();
+    for node in 2..=4_u8 {
+        put(node);
+        let missing = worker.get_read_committed(&packed, &[[0xFF; 16]]);
+        assert!(missing.unwrap()[0].is_none(), "after sync {node}");
+        for collection in [run.collection_id, packed] {
+            let found = worker.get_read_committed(&collection, &[[node; 16]]);
+            let found = found.unwrap()[0].clone().expect("the new record");
+            assert_eq!(found.bytes.as_ref(), [node; 8]);
+        }
+    }
+    drop(worker);
+    drop(db);
+    let _ = fs::remove_dir_all(root);
+}
