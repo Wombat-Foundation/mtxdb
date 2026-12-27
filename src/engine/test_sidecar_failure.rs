@@ -1,0 +1,99 @@
+use super::Database;
+use crate::layout::ShardType;
+use crate::storage::{NodeData, StorageEngine, StorageError};
+use std::path::PathBuf;
+
+fn test_root(name: &str) -> PathBuf {
+    let path =
+        crate::test_scratch::root().join(format!("mtxdb-sidecar-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+/// Two deletes in one transaction share one deletion-ledger write. Allow one
+/// directory sync for the ledger; a second write would fail the commit.
+#[test]
+fn a_transaction_writes_the_deletion_ledger_once_for_many_deletes() {
+    let root = test_root("batch");
+    let db = Database::open(root.clone()).unwrap();
+    let first = [0x61; 16];
+    let second = [0x62; 16];
+    let pool_dir = root.join("mtpl-state");
+    crate::shard::fail_directory_sync_after(&pool_dir, 4);
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::State, first).unwrap();
+    txn.delete_collection(ShardType::State, second).unwrap();
+    let result = txn.commit();
+    crate::shard::clear_directory_sync_failure(&pool_dir);
+    result.expect("one batched ledger write should fit in one directory sync");
+    drop(db);
+    let reopened = Database::open(root.clone()).unwrap();
+    assert!(reopened
+        .pool(ShardType::State)
+        .get(&first, &[1; 16])
+        .unwrap()
+        .is_none());
+    assert!(reopened
+        .pool(ShardType::State)
+        .get(&second, &[1; 16])
+        .unwrap()
+        .is_none());
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A deletion-ledger write that fails after the WAL sync must poison apply:
+/// a retry in this process cannot silently finish without the ledger write.
+#[test]
+fn a_sidecar_failure_after_the_wal_sync_fails_the_database() {
+    let root = test_root("poison");
+    let db = Database::open(root.clone()).unwrap();
+    let collection = [0x63; 16];
+    let pool_dir = root.join("mtpl-state");
+    db.pool(ShardType::State)
+        .put(
+            &[0x60; 16],
+            &[1; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"seed")),
+        )
+        .unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    crate::shard::fail_directory_sync_after(&pool_dir, 0);
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::State, collection).unwrap();
+    let error = txn.commit().unwrap_err();
+    crate::shard::clear_directory_sync_failure(&pool_dir);
+    assert!(
+        matches!(error, StorageError::Internal(ref message) if message.contains("published but not yet materialized")),
+        "{error:?}: {error}"
+    );
+    assert!(
+        db.coordinator().apply_failure().is_some(),
+        "the sidecar failure must poison apply"
+    );
+
+    // Retrying or publishing a later transaction must not complete while the
+    // failed group is still pending.
+    assert!(txn.commit().is_err());
+    let later = db.begin_transaction();
+    later
+        .put(
+            ShardType::State,
+            [0x64; 16],
+            [1; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"later")),
+        )
+        .unwrap();
+    assert!(later.commit().is_err());
+
+    drop(db);
+    let reopened = Database::open(root.clone()).unwrap();
+    assert!(reopened.coordinator().apply_failure().is_none());
+    assert!(reopened
+        .pool(ShardType::State)
+        .get(&collection, &[1; 16])
+        .unwrap()
+        .is_none());
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}

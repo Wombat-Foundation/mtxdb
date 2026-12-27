@@ -1442,6 +1442,11 @@ impl Database {
     }
 
     fn materialize_transaction(&self, stage: &TxnStage) -> Result<(), StorageError> {
+        if let Some(cause) = self.coordinator.apply_failure() {
+            return Err(StorageError::Internal(format!(
+                "a published group failed to apply; reopen the database to replay the WAL: {cause}"
+            )));
+        }
         #[cfg(test)]
         if self
             .materialize_failure_hook
@@ -1472,16 +1477,26 @@ impl Database {
                 .map_err(StorageError::Io)?;
         }
         for pool in ShardType::ALL {
+            let mut deferred = Vec::new();
             for (index, mutation) in batches[pool.index()].iter().enumerate() {
                 if stage.mutation_applied(pool, index) {
                     continue;
                 }
-                self.pool(pool)
-                    .apply_transaction_mutation(mutation, write_lsn)?;
+                if matches!(mutation, crate::journal::Mutation::DeleteCollection { .. }) {
+                    self.pool(pool).apply_transaction_mutation_deferred(
+                        mutation,
+                        write_lsn,
+                        &mut deferred,
+                    )?;
+                } else {
+                    self.pool(pool)
+                        .apply_transaction_mutation(mutation, write_lsn)?;
+                }
                 stage
                     .mark_mutation_applied(pool, index)
                     .map_err(StorageError::Io)?;
             }
+            self.pool(pool).commit_deferred_deletions(&deferred)?;
         }
         Ok(())
     }
@@ -1761,6 +1776,10 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "test_database_maintenance.rs"]
 mod maintenance_tests;
+
+#[cfg(test)]
+#[path = "test_sidecar_failure.rs"]
+mod sidecar_failure_tests;
 
 #[cfg(test)]
 #[path = "test_removal.rs"]

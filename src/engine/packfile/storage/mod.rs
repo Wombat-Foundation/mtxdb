@@ -3655,7 +3655,11 @@ impl PackfileStorage {
         let capacity = entries
             .len()
             .checked_mul(20)
-            .and_then(|entries_len| 12usize.checked_add(entries_len).and_then(|len| len.checked_add(4)))
+            .and_then(|entries_len| {
+                12usize
+                    .checked_add(entries_len)
+                    .and_then(|len| len.checked_add(4))
+            })
             .ok_or_else(|| {
                 StorageError::Internal("collection-generation file is too large".into())
             })?;
@@ -3819,6 +3823,41 @@ impl PackfileStorage {
             binding.set_deleted(true);
         }
         Ok(())
+    }
+
+    /// Mark a collection deleted in a transaction whose sidecar write is
+    /// deferred until every staged delete for the pool is known. The in-memory
+    /// set must already hide the collection so a later recreate in the same
+    /// transaction starts a generation fence.
+    fn mark_deleted_collection_deferred(
+        &self,
+        collection_id: &[u8; 16],
+        deferred: &mut Vec<[u8; 16]>,
+    ) -> Result<(), StorageError> {
+        self.ensure_writable()?;
+        let inserted = self.deleted_collections.lock().insert(*collection_id);
+        *self.deleted_collections_cache.lock() = None;
+        if inserted || !deferred.contains(collection_id) {
+            deferred.push(*collection_id);
+        }
+        if let Some(binding) = self.run_binding(collection_id) {
+            binding.set_deleted(true);
+        }
+        Ok(())
+    }
+
+    /// Write the deletion ledger once for every deferred delete in one pool.
+    pub(crate) fn commit_deferred_deletions(
+        &self,
+        deferred: &[[u8; 16]],
+    ) -> Result<(), StorageError> {
+        if deferred.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        let set = self.deleted_collections.lock();
+        let bytes: Vec<u8> = set.iter().flat_map(|id| id.iter().copied()).collect();
+        self.write_deleted_collections_atomic(&bytes)
     }
 
     /// Fast path for `store_generation`'s new-collection case: most
@@ -4663,7 +4702,9 @@ impl PackfileStorage {
         // this collection. Refresh the durable fence before rescanning packs.
         let disk_fences = match Self::load_collection_generation_fences(&self.base_dir)? {
             Some(fences) => fences,
-            None if !crate::shard::pool_has_history(&self.base_dir).map_err(StorageError::Io)? => {
+            None if !crate::shard::pool_has_history(&self.base_dir)
+                .map_err(StorageError::Io)? =>
+            {
                 HashMap::new()
             }
             None => {
@@ -8079,6 +8120,26 @@ impl PackfileStorage {
         mutation: &JournalMutation,
         write_lsn: u64,
     ) -> Result<(), StorageError> {
+        self.apply_transaction_mutation_inner(mutation, write_lsn, None)
+    }
+
+    /// Apply one transaction mutation while deferring the deletion ledger
+    /// write into `deferred`, so a multi-delete transaction writes it once.
+    pub(crate) fn apply_transaction_mutation_deferred(
+        &self,
+        mutation: &JournalMutation,
+        write_lsn: u64,
+        deferred: &mut Vec<[u8; 16]>,
+    ) -> Result<(), StorageError> {
+        self.apply_transaction_mutation_inner(mutation, write_lsn, Some(deferred))
+    }
+
+    fn apply_transaction_mutation_inner(
+        &self,
+        mutation: &JournalMutation,
+        write_lsn: u64,
+        mut deferred: Option<&mut Vec<[u8; 16]>>,
+    ) -> Result<(), StorageError> {
         // Packs are authoritative. Hold the collection lock across the pack
         // write and the run update so two commits cannot apply in opposite
         // order in the two stores.
@@ -8086,7 +8147,7 @@ impl PackfileStorage {
         let collection_id = mutation.collection_id();
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
-        self.apply_pack_mutation_locked(mutation, write_lsn)?;
+        self.apply_pack_mutation_locked_inner(mutation, write_lsn, deferred.as_deref_mut())?;
         if let Some(binding) = self.run_binding(collection_id) {
             if !binding.is_degraded() {
                 if let Err(error) = binding.apply(write_lsn, mutation) {
@@ -8108,6 +8169,14 @@ impl PackfileStorage {
     ///
     /// The loaded index is dropped last, after everything that can fail.
     fn delete_collection_locked(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.delete_collection_locked_inner(collection_id, None)
+    }
+
+    fn delete_collection_locked_inner(
+        &self,
+        collection_id: &[u8; 16],
+        deferred: Option<&mut Vec<[u8; 16]>>,
+    ) -> Result<(), StorageError> {
         let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
             collection_id: *collection_id,
         })?;
@@ -8119,7 +8188,11 @@ impl PackfileStorage {
         {
             journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
         }
-        self.persist_deleted_collection(collection_id)?;
+        if let Some(deferred) = deferred {
+            self.mark_deleted_collection_deferred(collection_id, deferred)?;
+        } else {
+            self.persist_deleted_collection(collection_id)?;
+        }
         self.collections_write().remove(collection_id);
         self.live_roots.write().remove(collection_id);
         // A deleted collection cannot reuse an incremental repack cursor that
@@ -8160,6 +8233,15 @@ impl PackfileStorage {
         mutation: &JournalMutation,
         write_lsn: u64,
     ) -> Result<(), StorageError> {
+        self.apply_pack_mutation_locked_inner(mutation, write_lsn, None)
+    }
+
+    fn apply_pack_mutation_locked_inner(
+        &self,
+        mutation: &JournalMutation,
+        write_lsn: u64,
+        mut deferred: Option<&mut Vec<[u8; 16]>>,
+    ) -> Result<(), StorageError> {
         let put = |collection_id, node_id, payload, removed| {
             let metadata = FrameMetadata {
                 last_write_lsn: Some(write_lsn),
@@ -8191,7 +8273,7 @@ impl PackfileStorage {
                     node_id,
                 } => put(collection_id, node_id, bytes::Bytes::new(), true),
                 JournalMutation::DeleteCollection { collection_id } => {
-                    self.delete_collection_locked(collection_id)
+                    self.delete_collection_locked_inner(collection_id, deferred.as_deref_mut())
                 }
             };
             suppressed.set(previous);
