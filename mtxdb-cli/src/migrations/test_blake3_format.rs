@@ -1615,3 +1615,26 @@ fn migration_requires_a_source_deletion_ledger_and_initializes_every_destination
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Losing the generation fence is not equivalent to an empty fence: an old
+/// collection incarnation could otherwise be read again during a pack scan.
+#[test]
+fn migration_refuses_a_source_with_a_missing_generation_fence() {
+    let root = unique_temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    write_old_store(&source);
+    let fence = source.join("mtpl-event/collection.generations");
+    std::fs::remove_file(&fence).unwrap();
+
+    let error = migrate(&source, &root.join("dest"), SERVER, SERVER).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("collection.generations"),
+        "{error:#}"
+    );
+    assert!(
+        !fence.exists(),
+        "the source must not be repaired implicitly"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
