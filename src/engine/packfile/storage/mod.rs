@@ -2765,6 +2765,7 @@ impl PackfileStorage {
     /// the value changes, which can lower it after a run store is attached;
     /// understating coverage only replays more.
     pub(super) fn publish_effective_coverage(&self) -> Result<u64, StorageError> {
+        self.ensure_writable()?;
         let _guard = self.journal_lsn_lock.lock();
         let persisted = self.persisted_journal_lsn.load(Ordering::Acquire);
         let effective = self.durable_coverage();
@@ -4129,6 +4130,7 @@ impl PackfileStorage {
     /// Returns `StorageError` on write or rename failure.
     #[allow(clippy::too_many_lines)]
     pub fn persist_shard_collections(&self) -> Result<(), StorageError> {
+        self.ensure_writable()?;
         // A pool with no pack has no collections to record, and may not have
         // a directory yet.
         if self.shards.shard_count() == 0 {

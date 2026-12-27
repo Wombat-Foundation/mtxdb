@@ -299,6 +299,7 @@ impl PackfileStorage {
     /// dirty to persist — callers that count writes must gate on this, since a
     /// concurrent sync can consume the dirty flag first.
     pub(super) fn persist_index_checkpoint(&self) -> Result<bool, StorageError> {
+        self.ensure_writable()?;
         // A synchronous checkpoint never overlaps a worker's.
         self.finish_checkpoint_worker(true);
         let Some(captured) = self.capture_checkpoint()? else {
@@ -1216,6 +1217,7 @@ impl PackfileStorage {
         tail_fingerprint: u64,
         durable: bool,
     ) -> Result<(), StorageError> {
+        self.ensure_writable()?;
         let path = Self::delta_path(&self.base_dir, base_fingerprint);
         let on_disk_len = fs::metadata(&path)
             .map_or_else(
@@ -1321,6 +1323,7 @@ impl PackfileStorage {
         &self,
         with_coverage: bool,
     ) -> Result<Option<u64>, StorageError> {
+        self.ensure_writable()?;
         if with_coverage {
             // Make the bulk of the pack bytes durable before any lock is taken;
             // the fsync under the locks below then only covers what was written

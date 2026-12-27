@@ -2418,6 +2418,12 @@ impl ShardPool {
     /// # Errors
     /// Returns `io::Error` on write or rename failure.
     fn persist_stats(&self) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot persist stats",
+            ));
+        }
         // A pool of a shared database has no directory until its first write;
         // there is nothing to record before then.
         if !self.base_dir.is_dir() {
@@ -2763,6 +2769,12 @@ impl ShardPool {
     /// # Errors
     /// Returns an I/O or encoding error if the record cannot be appended.
     pub fn put_record_with_len(&self, record: &Record) -> io::Result<(u16, u64, u64)> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot append records",
+            ));
+        }
         let mut shard = self.shard_for_collection(&record.collection_id)?;
         loop {
             if shard.is_poisoned() {
@@ -2984,6 +2996,12 @@ impl ShardPool {
             if pending_guard.is_empty() {
                 // Nothing buffered: nothing to commit or dirty.
                 return Ok(());
+            }
+            if !self.writable {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a read-only pool cannot flush frames",
+                ));
             }
             #[cfg(test)]
             if shard.fail_next_flush.swap(false, Ordering::AcqRel) {
@@ -3593,6 +3611,12 @@ impl ShardPool {
     /// older packs belong to the deleted generation and must not be restored
     /// when the collection is rebuilt from packfiles.
     pub(crate) fn start_collection_generation(&self, collection_id: &[u8; 16]) -> io::Result<u32> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot start a collection generation",
+            ));
+        }
         let _guard = self.rotation_lock.lock();
         let previous = *self.active_write.lock();
         self.rotate_locked()?;
@@ -3606,6 +3630,12 @@ impl ShardPool {
 
     /// Stop future appends to the old pack before moving writes elsewhere.
     fn seal_pack(&self, shard: &Arc<Shard>) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot seal a pack",
+            ));
+        }
         let guard = shard.append_lock.lock();
         if shard.sealed.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -3637,6 +3667,12 @@ impl ShardPool {
 
     /// Rotate while `rotation_lock` is held by the caller.
     fn rotate_locked(&self) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot rotate packs",
+            ));
+        }
         let current = *self.active_write.lock();
 
         let mut shards = self.shards.write();
@@ -3692,6 +3728,12 @@ impl ShardPool {
         collection_id: &[u8; 16],
         source_shards: &HashSet<u16>,
     ) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot prepare a repack",
+            ));
+        }
         let _guard = self.rotation_lock.lock();
         if source_shards.contains(&*self.active_write.lock()) {
             self.rotate_locked()?;
@@ -3710,6 +3752,12 @@ impl ShardPool {
         collection_ids: &[[u8; 16]],
         source_shards: &HashSet<u16>,
     ) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a read-only pool cannot prepare a repack",
+            ));
+        }
         let _guard = self.rotation_lock.lock();
         if source_shards.contains(&*self.active_write.lock()) {
             self.rotate_locked()?;
@@ -4008,6 +4056,9 @@ impl ShardPool {
     /// memory, destroying it. Leaving the slot occupied means the next
     /// flush attempt (or another retire) gets another chance.
     pub fn retire_slot(&self, slot: u16) {
+        if !self.writable {
+            return;
+        }
         // Commit any buffered frames first: records are only ever retired
         // after their bytes are on disk, so a retire can never strand data
         // that an index still references.

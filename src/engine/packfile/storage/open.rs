@@ -785,9 +785,9 @@ impl PackfileStorage {
                     } else {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            Self::missing_deletion_ledger_message(
-                                &Self::deleted_collections_path(&base_dir),
-                            ),
+                            Self::missing_deletion_ledger_message(&Self::deleted_collections_path(
+                                &base_dir,
+                            )),
                         ));
                     }
                 }

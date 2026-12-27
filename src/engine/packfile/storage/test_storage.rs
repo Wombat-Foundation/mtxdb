@@ -6806,8 +6806,11 @@ fn test_scan_existing_skips_malformed_filenames() {
     .unwrap();
     std::fs::write(&valid_path, &buf).unwrap();
     std::fs::write(PackfileStorage::deleted_collections_path(&dir), []).unwrap();
-    std::fs::write(dir.join("collection.generations"), crate::shard::empty_generation_fences())
-        .unwrap();
+    std::fs::write(
+        dir.join("collection.generations"),
+        crate::shard::empty_generation_fences(),
+    )
+    .unwrap();
 
     let store = PackfileStorage::open(dir).unwrap();
     let gen = store.generation(&[0x01u8; 16]).unwrap();

@@ -122,8 +122,7 @@ fn read_only_run_binding_hides_deleted_collection_until_recreated() {
     use crate::layout::ShardType;
     use crate::storage::{NodeData, StorageEngine};
 
-    let root = crate::test_scratch::root()
-        .join(format!("mtxdb-run-delete-{}", std::process::id()));
+    let root = crate::test_scratch::root().join(format!("mtxdb-run-delete-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let collection = [0x74; 16];
     let run = RunCollectionConfig {
