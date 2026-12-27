@@ -113,3 +113,87 @@ fn a_legacy_authoritative_manifest_is_refused_without_modifying_its_files() {
         .collect();
     assert_eq!(after, before);
 }
+
+#[cfg(feature = "multi-reader")]
+#[test]
+fn read_only_run_binding_hides_deleted_collection_until_recreated() {
+    use crate::config::RuntimeConfig;
+    use crate::database::{Database, PoolPolicies, PoolPolicy};
+    use crate::layout::ShardType;
+    use crate::storage::{NodeData, StorageEngine};
+
+    let root = crate::test_scratch::root()
+        .join(format!("mtxdb-run-delete-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let collection = [0x74; 16];
+    let run = RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(run),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let node = [0x01; 16];
+    let put = |node_id: [u8; 16], value: &'static [u8]| {
+        let txn = db.begin_transaction();
+        txn.put(
+            ShardType::State,
+            collection,
+            node_id,
+            &NodeData::new(bytes::Bytes::from_static(value)),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    };
+    put(node, b"deleted1");
+    db.pool(ShardType::State).sync_all().unwrap();
+    db.pool(ShardType::State).wait_for_checkpoint();
+
+    let pool_dir = root.join("mtpl-state");
+    let reader = PackfileStorage::open_read_only_with_run_collection(
+        pool_dir,
+        &RuntimeConfig::default(),
+        run,
+    )
+    .unwrap();
+    assert!(reader.get(&collection, &node).unwrap().is_some());
+
+    // A reader opened before the delete must stop serving the stale run once
+    // refresh sees the tombstone, even before the writer flushes the clear.
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::State, collection).unwrap();
+    txn.commit().unwrap();
+    reader.refresh_collection(&collection).unwrap();
+    assert!(reader.get(&collection, &node).unwrap().is_none());
+    assert!(
+        reader
+            .get_many(&collection, &[node])
+            .unwrap()
+            .into_iter()
+            .all(|record| record.is_none()),
+        "batch reads hide the deleted runs too"
+    );
+
+    // A fresh read-only open sees the tombstone without replaying the WAL.
+    let fresh = PackfileStorage::open_read_only_with_run_collection(
+        root.join("mtpl-state"),
+        &RuntimeConfig::default(),
+        run,
+    )
+    .unwrap();
+    assert!(fresh.get(&collection, &node).unwrap().is_none());
+    assert_eq!(
+        fresh.scan_collection(&collection).unwrap().count(),
+        0,
+        "scans hide the deleted runs"
+    );
+    drop(fresh);
+    drop(reader);
+    drop(db);
+    let _ = fs::remove_dir_all(root);
+}

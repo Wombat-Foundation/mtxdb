@@ -192,6 +192,10 @@ pub(crate) struct RunBinding {
     /// run state; the next open rebuilds from packs.
     degraded: AtomicBool,
     degraded_reason: parking_lot::Mutex<Option<String>>,
+    /// A collection delete hides the runs even when its manifest still names
+    /// them: the delete may not have been flushed yet, and a read-only open
+    /// cannot replay the WAL's clear. A later recreation clears this marker.
+    deleted: AtomicBool,
 }
 
 impl RunBinding {
@@ -204,7 +208,18 @@ impl RunBinding {
             covered: AtomicU64::new(covered),
             degraded: AtomicBool::new(false),
             degraded_reason: parking_lot::Mutex::new(None),
+            deleted: AtomicBool::new(false),
         }
+    }
+
+    /// Hide or reveal the runs after a collection delete or recreation.
+    pub(crate) fn set_deleted(&self, deleted: bool) {
+        self.deleted.store(deleted, Ordering::Release);
+    }
+
+    /// Whether a collection tombstone currently hides these runs.
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::Acquire)
     }
 
     /// Open a read-only worker's view of a run store another process writes.
@@ -282,6 +297,9 @@ impl RunBinding {
     /// is `None`.
     pub(crate) fn record_version(&self, id: &[u8; 16]) -> Result<Option<u64>, StorageError> {
         self.check_healthy()?;
+        if self.is_deleted() {
+            return Ok(None);
+        }
         Ok(self
             .store
             .read()
@@ -304,6 +322,9 @@ impl RunBinding {
     /// One record from the runs, mapped to a storage error.
     pub(crate) fn get(&self, id: &[u8; 16]) -> Result<Option<RunRecord>, StorageError> {
         self.check_healthy()?;
+        if self.is_deleted() {
+            return Ok(None);
+        }
         self.store.read().get(id).map_err(store_error)
     }
 
@@ -313,6 +334,9 @@ impl RunBinding {
         ids: &[[u8; 16]],
     ) -> Result<Vec<Option<RunRecord>>, StorageError> {
         self.check_healthy()?;
+        if self.is_deleted() {
+            return Ok(vec![None; ids.len()]);
+        }
         self.store.read().get_many(ids).map_err(store_error)
     }
 
@@ -322,6 +346,9 @@ impl RunBinding {
         self.check_healthy()?;
         let store = self.store.read();
         let covered = store.coverage_lsn();
+        if self.is_deleted() {
+            return Ok((Vec::new(), covered));
+        }
         let entries = store
             .iter_live()
             .and_then(Iterator::collect)

@@ -940,7 +940,13 @@ impl PackfileStorage {
                 }
             }
         }
-        let deleted_collections = self.deleted_collections.lock().clone();
+        let deleted_collections = match self.load_deleted_collections_cached() {
+            Ok(deleted) => deleted,
+            Err(_) => {
+                self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
         let mut timings = OpenTimings::default();
         let Some((scan_out, collection_order, _delta_state, checkpoint_covered)) =
             Self::checkpoint_scan_out(
@@ -965,12 +971,19 @@ impl PackfileStorage {
             return false;
         };
         // The caller holds the overlay lock and rebuilds the overlay from the
-        // log next, which puts it at or past these runs.
+        // log next, which puts it at or past these runs. A deleted collection
+        // keeps its stale run files hidden until a later recreation publishes
+        // a manifest.
         for binding in self.run_bindings.read().values() {
+            if deleted_collections.contains(&binding.collection_id()) {
+                binding.set_deleted(true);
+                continue;
+            }
             if binding.reload().is_err() {
                 self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            binding.set_deleted(false);
         }
         {
             let mut tables = self.index_tables.write();

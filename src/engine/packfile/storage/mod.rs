@@ -2816,9 +2816,11 @@ impl PackfileStorage {
     /// for the journal's version floor.
     pub(crate) fn attach_run_binding(&self, binding: RunBinding) -> u64 {
         let floor = binding.delete_floor_lsn();
+        let collection_id = binding.collection_id();
+        binding.set_deleted(self.is_deleted_collection(&collection_id));
         self.run_bindings
             .write()
-            .insert(binding.collection_id(), Arc::new(binding));
+            .insert(collection_id, Arc::new(binding));
         floor
     }
 
@@ -3794,10 +3796,21 @@ impl PackfileStorage {
 
     fn persist_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         let mut set = self.deleted_collections.lock();
-        set.insert(*collection_id);
-        let bytes: Vec<u8> = set.iter().flat_map(|id| id.iter().copied()).collect();
-        drop(set);
-        self.write_deleted_collections_atomic(&bytes)
+        if set.contains(collection_id) {
+            return Ok(());
+        }
+        let mut next = set.clone();
+        next.insert(*collection_id);
+        let bytes: Vec<u8> = next.iter().flat_map(|id| id.iter().copied()).collect();
+        // Hold the lock across the fallible write so a failure cannot leave
+        // memory claiming a delete that disk never received, or a concurrent
+        // writer racing a stale snapshot.
+        self.write_deleted_collections_atomic(&bytes)?;
+        *set = next;
+        if let Some(binding) = self.run_binding(collection_id) {
+            binding.set_deleted(true);
+        }
+        Ok(())
     }
 
     /// Fast path for `store_generation`'s new-collection case: most
@@ -3831,12 +3844,26 @@ impl PackfileStorage {
 
     fn clear_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         let mut set = self.deleted_collections.lock();
+        if !set.contains(collection_id) {
+            if let Some(binding) = self.run_binding(collection_id) {
+                binding.set_deleted(false);
+            }
+            return Ok(());
+        }
         // A read-only handle only forgets its own marker: the writer has
         // already cleared the one on disk.
-        if set.remove(collection_id) && self.shards.is_writable() {
-            let bytes: Vec<u8> = set.iter().flat_map(|id| id.iter().copied()).collect();
-            drop(set);
+        if self.shards.is_writable() {
+            let mut next = set.clone();
+            next.remove(collection_id);
+            let bytes: Vec<u8> = next.iter().flat_map(|id| id.iter().copied()).collect();
             self.write_deleted_collections_atomic(&bytes)?;
+            *set = next;
+        } else {
+            set.remove(collection_id);
+        }
+        drop(set);
+        if let Some(binding) = self.run_binding(collection_id) {
+            binding.set_deleted(false);
         }
         Ok(())
     }
@@ -4590,10 +4617,20 @@ impl PackfileStorage {
     /// # Errors
     /// Returns `StorageError` if reading or parsing the underlying shards fails.
     pub fn refresh_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        // Runs have no pack index to rebuild. A read-only handle's runs are
-        // reloaded only with its read overlay (`reload_index_from_checkpoint`),
-        // which keeps the two at a matching boundary.
-        if self.run_binding(collection_id).is_some() {
+        let deleted = self
+            .load_deleted_collections_cached()?
+            .contains(collection_id);
+        // Runs have no pack index to rebuild, but a deletion still has to
+        // hide a run manifest that has not flushed its clear yet.
+        if let Some(binding) = self.run_binding(collection_id) {
+            if deleted {
+                binding.set_deleted(true);
+            } else if !self.shards.is_writable() {
+                binding.reload()?;
+                binding.set_deleted(false);
+            } else {
+                binding.set_deleted(false);
+            }
             return Ok(());
         }
         let collection_arc = self.put_mutex(collection_id);
@@ -4603,10 +4640,7 @@ impl PackfileStorage {
         // collection from them and bring it back. Read the tombstone file, not
         // the in-memory set: a reader following a writer that deleted and then
         // re-created the collection must see the clearing.
-        if self
-            .load_deleted_collections_cached()?
-            .contains(collection_id)
-        {
+        if deleted {
             // Drop what this reader loaded before the delete. Its own deleted
             // set is left alone: the checkpoint reload filters on it, and a
             // later recreation would stay hidden.
@@ -8068,6 +8102,9 @@ impl PackfileStorage {
         self.persist_deleted_collection(collection_id)?;
         self.collections_write().remove(collection_id);
         self.live_roots.write().remove(collection_id);
+        // A deleted collection cannot reuse an incremental repack cursor that
+        // may name records from its old incarnation.
+        self.repack_incremental.write().remove(collection_id);
         // A deletion changes the collection directory the same way a refill
         // does, so any pending delta frames are no longer replayable against
         // the checkpoint they were recorded against.
