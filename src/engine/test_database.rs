@@ -3281,6 +3281,11 @@ fn a_missing_wal_is_seeded_above_the_pools_recorded_coverage() {
     drop(crate::layout::DatabaseLayout::open(root.clone()).unwrap());
     std::fs::create_dir_all(root.join("mtpl-state")).unwrap();
     std::fs::write(root.join("mtpl-state/deleted.collections"), []).unwrap();
+    std::fs::write(
+        root.join("mtpl-state/collection.generations"),
+        crate::shard::empty_generation_fences(),
+    )
+    .unwrap();
     std::fs::write(root.join("mtpl-state/journal.lsn"), 7u64.to_le_bytes()).unwrap();
     assert!(!root.join("wal.bin").exists());
 

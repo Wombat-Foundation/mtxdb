@@ -3553,20 +3553,30 @@ impl PackfileStorage {
     }
 
     fn collection_generation_fences_path(base_dir: &std::path::Path) -> PathBuf {
-        base_dir.join("collection.generations")
+        base_dir.join(crate::shard::GENERATION_FENCE_FILE)
     }
 
+    fn missing_collection_generations_message(path: &std::path::Path) -> String {
+        format!(
+            "{} is missing. This pool holds data, so its collection-generation ledger must exist: \
+             restore it from a matched backup. Only if you have verified that this pool never deleted \
+             and recreated a collection may you create an empty file at that path; an empty fence \
+             table would let old records come back after a recreation",
+            path.display()
+        )
+    }
+
+    /// Load the generation fences. `Ok(None)` means the file is absent; the
+    /// open path decides whether that is a pristine pool or a lost ledger.
     fn load_collection_generation_fences(
         base_dir: &std::path::Path,
-    ) -> Result<HashMap<[u8; 16], u32>, StorageError> {
+    ) -> Result<Option<HashMap<[u8; 16], u32>>, StorageError> {
         const HEADER_LEN: usize = 12;
         const ENTRY_LEN: usize = 20;
         let path = Self::collection_generation_fences_path(base_dir);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(HashMap::new());
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StorageError::Io(error)),
         };
         if bytes.len() < HEADER_LEN + 4 || &bytes[..8] != b"MTXGEN1\0" {
@@ -3626,7 +3636,7 @@ impl PackfileStorage {
                 )));
             }
         }
-        Ok(fences)
+        Ok(Some(fences))
     }
 
     fn persist_collection_generation_fence(
@@ -3634,16 +3644,18 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         creation_seq: u32,
     ) -> Result<(), StorageError> {
+        self.ensure_writable()?;
         let mut fences = self.collection_generation_fences.lock();
-        let previous = fences.insert(*collection_id, creation_seq);
-        let mut entries: Vec<_> = fences.iter().collect();
+        let mut next = fences.clone();
+        next.insert(*collection_id, creation_seq);
+        let mut entries: Vec<_> = next.iter().collect();
         entries.sort_unstable_by_key(|(id, _)| **id);
         let count = u32::try_from(entries.len())
             .map_err(|_| StorageError::Internal("too many collection-generation fences".into()))?;
         let capacity = entries
             .len()
             .checked_mul(20)
-            .and_then(|entries_len| 16usize.checked_add(entries_len))
+            .and_then(|entries_len| 12usize.checked_add(entries_len).and_then(|len| len.checked_add(4)))
             .ok_or_else(|| {
                 StorageError::Internal("collection-generation file is too large".into())
             })?;
@@ -3658,7 +3670,9 @@ impl PackfileStorage {
         bytes.extend_from_slice(&crc.to_le_bytes());
         let path = Self::collection_generation_fences_path(&self.base_dir);
         let temp_path = path.with_extension("generations.tmp");
+        // Hold the lock and do not mutate memory until the atomic write lands.
         let write_result = (|| -> std::io::Result<()> {
+            crate::shard::create_dir_all_durable(&self.base_dir)?;
             let mut temp = fs::File::create(&temp_path)?;
             std::io::Write::write_all(&mut temp, &bytes)?;
             temp.sync_data()?;
@@ -3666,14 +3680,8 @@ impl PackfileStorage {
             crate::shard::sync_directory(&self.base_dir)?;
             Ok(())
         })();
-        if let Err(error) = write_result {
-            if let Some(previous) = previous {
-                fences.insert(*collection_id, previous);
-            } else {
-                fences.remove(collection_id);
-            }
-            return Err(StorageError::Io(error));
-        }
+        write_result.map_err(StorageError::Io)?;
+        *fences = next;
         self.shards
             .set_collection_floor(collection_id, creation_seq);
         Ok(())
@@ -4653,7 +4661,19 @@ impl PackfileStorage {
         }
         // Read-only workers may have been opened before a writer recreated
         // this collection. Refresh the durable fence before rescanning packs.
-        let disk_fences = Self::load_collection_generation_fences(&self.base_dir)?;
+        let disk_fences = match Self::load_collection_generation_fences(&self.base_dir)? {
+            Some(fences) => fences,
+            None if !crate::shard::pool_has_history(&self.base_dir).map_err(StorageError::Io)? => {
+                HashMap::new()
+            }
+            None => {
+                return Err(StorageError::Corrupt(
+                    Self::missing_collection_generations_message(
+                        &Self::collection_generation_fences_path(&self.base_dir),
+                    ),
+                ));
+            }
+        };
         for (fenced, floor) in &disk_fences {
             self.shards.set_collection_floor(fenced, *floor);
         }

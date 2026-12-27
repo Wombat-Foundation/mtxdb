@@ -732,7 +732,8 @@ impl PackfileStorage {
         // pack on disk still matches the fingerprint it was written against.
         let deleted_collections_ledger = Self::load_deleted_collections(&base_dir)?;
         let mut deleted_collections = deleted_collections_ledger.clone().unwrap_or_default();
-        let collection_generation_fences = Self::load_collection_generation_fences(&base_dir)?;
+        let generation_fences_ledger = Self::load_collection_generation_fences(&base_dir)?;
+        let mut collection_generation_fences = generation_fences_ledger.clone().unwrap_or_default();
         // Capture the journal coverage *before* loading the index, so the bound
         // can never be newer than the index this handle builds. A writer writes
         // `journal.lsn` only after its covering checkpoint, so reading it first
@@ -769,24 +770,38 @@ impl PackfileStorage {
             && !base_dir.join("collection.generations").exists()
             && !has_delta_history
             && runs_empty;
-        // A deletion ledger is required for any initialized pool. Decide this
-        // before `promote_delta_versions`, which can write. A pristine writable
-        // pool whose directory already exists gets an empty ledger now; a lazy
-        // shared pool gets one in `create_pool_dir` on its first write. An
-        // initialized pool that lost its ledger is refused, never silently
-        // treated as empty. Re-read once first, in case a writer is finishing
-        // initialization concurrently.
-        if deleted_collections_ledger.is_none() {
+        // Both lifecycle sidecars are required for any initialized pool.
+        // Decide this before `promote_delta_versions`, which can write. A
+        // pristine writable pool whose directory already exists gets empty
+        // files now; a lazy shared pool gets them in `create_pool_dir` on its
+        // first write. An initialized pool that lost either file is refused,
+        // never silently treated as empty. Re-read once first, in case a
+        // writer is finishing initialization concurrently.
+        if deleted_collections_ledger.is_none() || generation_fences_ledger.is_none() {
             if !pool_empty {
-                if let Some(ledger) = Self::load_deleted_collections(&base_dir)? {
-                    deleted_collections = ledger;
-                } else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        Self::missing_deletion_ledger_message(&Self::deleted_collections_path(
-                            &base_dir,
-                        )),
-                    ));
+                if deleted_collections_ledger.is_none() {
+                    if let Some(ledger) = Self::load_deleted_collections(&base_dir)? {
+                        deleted_collections = ledger;
+                    } else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            Self::missing_deletion_ledger_message(
+                                &Self::deleted_collections_path(&base_dir),
+                            ),
+                        ));
+                    }
+                }
+                if generation_fences_ledger.is_none() {
+                    if let Some(fences) = Self::load_collection_generation_fences(&base_dir)? {
+                        collection_generation_fences = fences;
+                    } else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            Self::missing_collection_generations_message(
+                                &Self::collection_generation_fences_path(&base_dir),
+                            ),
+                        ));
+                    }
                 }
             } else if writable && base_dir.is_dir() {
                 crate::shard::create_pool_dir(&base_dir)?;

@@ -91,6 +91,28 @@ pub(crate) fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
 /// File name of a pool's deletion ledger.
 pub(crate) const DELETION_LEDGER_FILE: &str = "deleted.collections";
 
+/// File name of a pool's collection-generation fences.
+pub(crate) const GENERATION_FENCE_FILE: &str = "collection.generations";
+
+/// Empty generation-fence table: magic, count 0, CRC32 over the header.
+pub(crate) fn empty_generation_fences() -> [u8; 16] {
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(b"MTXGEN1\0");
+    let crc = crc32fast::hash(&bytes[..12]);
+    bytes[12..].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn missing_generation_fences_message(path: &Path) -> String {
+    format!(
+        "{} is missing. This pool holds data, so its collection-generation ledger must exist: \
+         restore it from a matched backup. Only if you have verified that this pool never deleted \
+         and recreated a collection may you create an empty file at that path; an empty fence \
+         table would let old records come back after a recreation",
+        path.display()
+    )
+}
+
 /// Whether a pool directory holds anything that records past writes. Such a
 /// pool must already have its deletion ledger.
 pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
@@ -133,29 +155,45 @@ pub(crate) fn pool_has_history(dir: &Path) -> io::Result<bool> {
 pub(crate) fn create_pool_dir(dir: &Path) -> io::Result<()> {
     create_dir_all_durable(dir)?;
     let ledger = dir.join(DELETION_LEDGER_FILE);
-    if ledger.try_exists()? {
+    let fences = dir.join(GENERATION_FENCE_FILE);
+    let ledger_exists = ledger.try_exists()?;
+    let fences_exists = fences.try_exists()?;
+    if ledger_exists && fences_exists {
         return Ok(());
     }
     if pool_has_history(dir)? {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        let message = if ledger_exists {
+            missing_generation_fences_message(&fences)
+        } else {
             format!(
                 "{} is missing. This pool holds data, so its deletion ledger must exist: restore \
                  it from a matched backup. Only if you have verified that this pool never deleted \
                  a collection may you create an empty file at that path; an empty ledger would \
                  make deleted collections visible again",
                 ledger.display()
-            ),
-        ));
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&ledger)
-    {
-        Ok(file) => file.sync_all()?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+    for (path, bytes) in [
+        (&ledger, Vec::new()),
+        (&fences, empty_generation_fences().to_vec()),
+    ] {
+        if path.try_exists()? {
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, &bytes)?;
+                file.sync_all()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
     sync_directory(dir)
 }

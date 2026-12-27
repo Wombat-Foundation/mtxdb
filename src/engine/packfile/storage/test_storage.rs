@@ -6806,6 +6806,8 @@ fn test_scan_existing_skips_malformed_filenames() {
     .unwrap();
     std::fs::write(&valid_path, &buf).unwrap();
     std::fs::write(PackfileStorage::deleted_collections_path(&dir), []).unwrap();
+    std::fs::write(dir.join("collection.generations"), crate::shard::empty_generation_fences())
+        .unwrap();
 
     let store = PackfileStorage::open(dir).unwrap();
     let gen = store.generation(&[0x01u8; 16]).unwrap();
@@ -14538,6 +14540,11 @@ fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
     let dir = test_dir("checkpoint_tail_delta_sweep");
     let _cleanup = RemoveDirOnDrop(dir.clone());
     fs::write(dir.join("deleted.collections"), []).unwrap();
+    fs::write(
+        dir.join("collection.generations"),
+        crate::shard::empty_generation_fences(),
+    )
+    .unwrap();
     let live_fingerprint = 0x22;
     let rejected_fingerprint = 0x11;
     let live_path = PackfileStorage::delta_path(&dir, live_fingerprint);
@@ -15560,6 +15567,53 @@ fn delete_recreate_fence_survives_reopen() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A lost generation-fence ledger must stop the open, not silently let the
+/// old incarnation's pack frames back into the index.
+#[test]
+fn a_missing_collection_generation_fence_stops_the_open() {
+    let dir = test_dir("missing_generation_fence");
+    let old = distinct_id(3);
+    let new = distinct_id(4);
+    {
+        let store = PackfileStorage::open(dir.clone()).unwrap();
+        store
+            .put(
+                &TEST_COLLECTION,
+                &old,
+                &NodeData::new(bytes::Bytes::from_static(b"old generation")),
+            )
+            .unwrap();
+        store.sync_all().unwrap();
+        store.delete_collection(&TEST_COLLECTION).unwrap();
+        store
+            .put(
+                &TEST_COLLECTION,
+                &new,
+                &NodeData::new(bytes::Bytes::from_static(b"new generation")),
+            )
+            .unwrap();
+        store.sync_all().unwrap();
+    }
+    let fences = dir.join("collection.generations");
+    assert!(fences.is_file(), "a recreation writes the generation fence");
+    std::fs::remove_file(&fences).unwrap();
+
+    let error = PackfileStorage::open(dir.clone())
+        .err()
+        .expect("the open must be refused")
+        .to_string();
+    assert!(
+        error.contains("collection.generations") && error.contains("matched backup"),
+        "{error}"
+    );
+    assert!(!fences.exists(), "the refused open must not recreate it");
+    assert!(
+        PackfileStorage::open_read_only(dir.clone()).is_err(),
+        "read-only opens must refuse it too"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn batch_repack_does_not_copy_pre_delete_records() {
     let dir = test_dir("batch_repack_delete_recreate_generation_fence");
@@ -15696,6 +15750,11 @@ fn resident_checkpoint_refreshes_a_stale_versions_file() {
 
     fs::create_dir_all(&store_dir).unwrap();
     fs::write(PackfileStorage::deleted_collections_path(&store_dir), []).unwrap();
+    fs::write(
+        store_dir.join("collection.generations"),
+        crate::shard::empty_generation_fences(),
+    )
+    .unwrap();
     crate::index::versions::write_versions(
         &PackfileStorage::index_versions_path(&store_dir),
         &[],
