@@ -243,7 +243,7 @@ pub(crate) fn live_floors(table: &LifecycleMap) -> HashMap<[u8; 16], u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, empty_bytes};
+    use super::{decode, empty_bytes, encode, LifecycleEntry, LifecycleMap, LifecycleState};
     use std::path::Path;
 
     #[test]
@@ -254,5 +254,35 @@ mod tests {
             decode(path, &empty_bytes()).unwrap().is_empty(),
             "a checksummed empty table is valid"
         );
+    }
+
+    #[test]
+    fn lifecycle_rejects_every_truncation_and_single_byte_corruption() {
+        let path = Path::new("collection.lifecycle");
+        let mut table = LifecycleMap::new();
+        table.insert(
+            [1; 16],
+            LifecycleEntry {
+                floor_seq: 4,
+                state: LifecycleState::Live,
+            },
+        );
+        table.insert(
+            [2; 16],
+            LifecycleEntry {
+                floor_seq: 9,
+                state: LifecycleState::Deleted,
+            },
+        );
+        let bytes = encode(&table);
+        assert_eq!(decode(path, &bytes).unwrap(), table);
+        for end in 0..bytes.len() {
+            assert!(decode(path, &bytes[..end]).is_err(), "truncation at {end}");
+        }
+        for index in 0..bytes.len() {
+            let mut corrupt = bytes.clone();
+            corrupt[index] ^= 1;
+            assert!(decode(path, &corrupt).is_err(), "corruption at {index}");
+        }
     }
 }
