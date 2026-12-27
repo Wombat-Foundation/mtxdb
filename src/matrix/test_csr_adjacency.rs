@@ -1153,7 +1153,6 @@ fn for_collection_scopes_by_collection_id_and_serves_children_of() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[cfg(feature = "multi-reader")]
 #[test]
 fn read_only_graph_reads_what_the_writer_committed() {
     use crate::layout::{DatabaseLayout, ShardType};
@@ -1174,10 +1173,9 @@ fn read_only_graph_reads_what_the_writer_committed() {
         .iter()
         .map(|&pool| {
             Arc::new(
-                PackfileStorage::open_read_committed_shared(
+                PackfileStorage::open_with(
                     layout.pool_dir(pool).unwrap(),
-                    layout.shared_wal_path(),
-                    pool,
+                    crate::OpenOptions::read_committed(layout.shared_wal_path(), pool),
                 )
                 .unwrap(),
             )

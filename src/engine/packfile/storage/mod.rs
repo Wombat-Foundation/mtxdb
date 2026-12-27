@@ -40,6 +40,7 @@ pub use read_journal::ReadSnapshot;
 mod checkpoint_sync;
 mod migrations;
 mod open;
+pub use open::OpenOptions;
 mod pack_backing;
 mod recovery;
 mod removal;

@@ -90,7 +90,7 @@ fn an_unchanged_quiet_file_is_not_re_read() {
     write_two_groups(&wal);
     std::thread::sleep(QUIET_AFTER + Duration::from_millis(60));
 
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     assert!(matches!(overlay.refresh(true), Ok(ReadRefresh::Applied)));
     assert_eq!(value(&overlay), Some(b"stale-".to_vec()));
     for _ in 0..50 {
@@ -110,7 +110,7 @@ fn an_unchanged_quiet_file_is_not_re_read() {
 fn same_file_appends_reuse_the_tail_descriptor() {
     let wal = temp_wal("reuse_tail_descriptor");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     #[cfg(unix)]
     assert_eq!(overlay.tail_opens, 1);
@@ -147,7 +147,7 @@ fn a_same_length_rewrite_of_a_quiet_file_is_detected() {
     let keep_len = write_two_groups(&wal);
     std::thread::sleep(QUIET_AFTER + Duration::from_millis(60));
 
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     assert_eq!(value(&overlay), Some(b"stale-".to_vec()));
     let len_before = fs::metadata(&wal).unwrap().len();
@@ -168,7 +168,7 @@ fn a_renamed_replacement_is_detected_by_identity_or_content() {
     let keep_len = write_two_groups(&wal);
     std::thread::sleep(QUIET_AFTER + Duration::from_millis(60));
 
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     let reads_before = overlay.tail_reads;
 
@@ -203,7 +203,7 @@ fn a_renamed_replacement_is_detected_by_identity_or_content() {
 fn a_freshly_recorded_stamp_is_verified_then_promoted_once_quiet() {
     let wal = temp_wal("fresh_then_quiet");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     #[cfg(unix)]
     if overlay.tail_quiet {
@@ -237,7 +237,7 @@ fn a_freshly_recorded_stamp_is_verified_then_promoted_once_quiet() {
 fn without_a_file_identity_a_replacement_is_caught_by_content() {
     let wal = temp_wal("no_identity_replace");
     let keep_len = write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.force_no_identity = true;
     overlay.refresh(true).unwrap();
     assert_eq!(value(&overlay), Some(b"stale-".to_vec()));
@@ -268,7 +268,7 @@ fn without_a_file_identity_a_replacement_is_caught_by_content() {
 fn without_a_file_identity_an_in_place_rewrite_is_caught_by_content() {
     let wal = temp_wal("no_identity_rewrite");
     let keep_len = write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.force_no_identity = true;
     overlay.refresh(true).unwrap();
     assert_eq!(value(&overlay), Some(b"stale-".to_vec()));
@@ -290,7 +290,7 @@ fn without_a_file_identity_an_in_place_rewrite_is_caught_by_content() {
 fn a_stamp_that_vanishes_between_refreshes_forces_a_rebuild() {
     let wal = temp_wal("identity_flip");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     assert!(overlay.tail_stamp.is_some());
     overlay.force_no_identity = true;
@@ -312,7 +312,7 @@ fn a_stamp_that_vanishes_between_refreshes_forces_a_rebuild() {
 fn an_identity_that_appears_between_refreshes_forces_a_rebuild() {
     let wal = temp_wal("identity_appears");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.force_no_identity = true;
     overlay.refresh(true).unwrap();
     assert!(overlay.tail_stamp.is_none());
@@ -333,7 +333,7 @@ fn an_identity_that_appears_between_refreshes_forces_a_rebuild() {
 fn without_a_file_identity_an_unchanged_segment_is_not_rebuilt() {
     let wal = temp_wal("no_identity_unchanged");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.force_no_identity = true;
     overlay.refresh(true).unwrap();
     for _ in 0..10 {
@@ -359,7 +359,7 @@ fn a_warm_fingerprint_is_verified_then_promoted_once_quiet() {
     write_two_groups(&wal);
     std::thread::sleep(QUIET_AFTER + Duration::from_millis(60));
 
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     #[cfg(unix)]
     {
@@ -385,7 +385,7 @@ fn a_warm_fingerprint_is_verified_then_promoted_once_quiet() {
 fn an_untrusted_fingerprint_still_validates_the_tail() {
     let wal = temp_wal("untrusted_rewrite");
     let keep_len = write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     overlay.tail_quiet = false;
 
@@ -403,7 +403,7 @@ fn an_untrusted_fingerprint_still_validates_the_tail() {
 fn a_stamp_that_cannot_be_compared_fails_closed() {
     let wal = temp_wal("stamp_mismatch");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     assert!(
         overlay.tail_stamp.is_some(),
@@ -425,7 +425,7 @@ fn a_stamp_that_cannot_be_compared_fails_closed() {
 fn the_composed_window_matches_the_disk_after_every_refresh() {
     let wal = temp_wal("composed_window");
     let (mut journal, _) = Journal::open(&wal).unwrap();
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     let file = File::open(&wal).unwrap();
     for round in 0..12u8 {
         journal
@@ -456,7 +456,7 @@ fn the_composed_window_matches_the_disk_after_every_refresh() {
 fn an_unrecorded_tail_forces_a_rebuild() {
     let wal = temp_wal("unrecorded_tail");
     write_two_groups(&wal);
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     overlay.refresh(true).unwrap();
     assert!(overlay.observed_tail.is_some());
 
@@ -476,7 +476,7 @@ fn an_unrecorded_tail_forces_a_rebuild() {
 fn an_empty_segment_does_not_rebuild_on_every_refresh() {
     let wal = temp_wal("empty_segment");
     drop(Journal::open(&wal).unwrap());
-    let mut overlay = ReadJournal::empty(wal.clone(), 0, None);
+    let mut overlay = ReadJournal::empty(wal.clone(), 0, crate::layout::ShardType::State);
     for _ in 0..5 {
         overlay.refresh(true).unwrap();
     }
@@ -487,7 +487,7 @@ fn an_empty_segment_does_not_rebuild_on_every_refresh() {
 /// shadow a newer run record, including a collection delete.
 #[test]
 fn overlay_lookup_ignores_entries_the_runs_already_cover() {
-    let mut overlay = ReadJournal::empty(PathBuf::new(), 0, None);
+    let mut overlay = ReadJournal::empty(PathBuf::new(), 0, crate::layout::ShardType::State);
     let put = |overlay: &mut ReadJournal, id: [u8; 16], payload: &'static [u8], lsn: u64| {
         overlay
             .puts

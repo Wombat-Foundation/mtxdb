@@ -56,7 +56,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use mtxdb::journal::{Journal, JournalCoordinator};
 use mtxdb::packfile::storage::SyncTimings;
-use mtxdb::packfile::ChecksumPolicy;
 use mtxdb::shard::AppendPolicy;
 use mtxdb::storage::{NodeData, NodeId, StorageEngine};
 use mtxdb::{PackfileStorage, ShardType};
@@ -170,12 +169,7 @@ struct Row {
 fn run_once(config: Config, name: &'static str) -> Row {
     let dir = fresh_dir();
     let wal = dir.join("wal.bin");
-    let store = PackfileStorage::open_with_cache_and_policies(
-        dir.clone(),
-        10_000,
-        config.compress,
-        ChecksumPolicy::Full,
-    )
+    let store = PackfileStorage::open_with(dir.clone(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 10_000, compress: Some(config.compress), ..mtxdb::RuntimeConfig::default() }))
     .expect("open store");
     let store = if config.buffered {
         store.with_append_policy(AppendPolicy::buffered())

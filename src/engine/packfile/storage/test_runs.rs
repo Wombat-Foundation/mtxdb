@@ -114,10 +114,8 @@ fn a_legacy_authoritative_manifest_is_refused_without_modifying_its_files() {
     assert_eq!(after, before);
 }
 
-#[cfg(feature = "multi-reader")]
 #[test]
 fn read_only_run_binding_hides_deleted_collection_until_recreated() {
-    use crate::config::RuntimeConfig;
     use crate::database::{Database, PoolPolicies, PoolPolicy};
     use crate::layout::ShardType;
     use crate::storage::{NodeData, StorageEngine};
@@ -154,10 +152,9 @@ fn read_only_run_binding_hides_deleted_collection_until_recreated() {
     db.pool(ShardType::State).wait_for_checkpoint();
 
     let pool_dir = root.join("mtpl-state");
-    let reader = PackfileStorage::open_read_only_with_run_collection(
+    let reader = PackfileStorage::open_with(
         pool_dir,
-        &RuntimeConfig::default(),
-        run,
+        crate::OpenOptions::read_only().run_collection(run),
     )
     .unwrap();
     assert!(reader.get(&collection, &node).unwrap().is_some());
@@ -179,10 +176,9 @@ fn read_only_run_binding_hides_deleted_collection_until_recreated() {
     );
 
     // A fresh read-only open sees the tombstone without replaying the WAL.
-    let fresh = PackfileStorage::open_read_only_with_run_collection(
+    let fresh = PackfileStorage::open_with(
         root.join("mtpl-state"),
-        &RuntimeConfig::default(),
-        run,
+        crate::OpenOptions::read_only().run_collection(run),
     )
     .unwrap();
     assert!(fresh.get(&collection, &node).unwrap().is_none());
@@ -200,10 +196,8 @@ fn read_only_run_binding_hides_deleted_collection_until_recreated() {
 /// A sync logs which packs hold the run collection's records. A worker must
 /// still read that log: looking up a missing key in any of the pool's
 /// collections checks where the log ends.
-#[cfg(feature = "multi-reader")]
 #[test]
 fn a_worker_reads_past_the_pack_ownership_of_a_run_collection() {
-    use crate::config::RuntimeConfig;
     use crate::database::{Database, PoolPolicies, PoolPolicy};
     use crate::layout::ShardType;
     use crate::storage::NodeData;
@@ -241,12 +235,10 @@ fn a_worker_reads_past_the_pack_ownership_of_a_run_collection() {
     };
     // The first sync writes a checkpoint, the later ones append to its log.
     put(1);
-    let worker = PackfileStorage::open_read_committed_shared_with_run_collection(
+    let worker = PackfileStorage::open_with(
         db.layout().pool_path(ShardType::State),
-        db.layout().shared_wal_path(),
-        ShardType::State,
-        &RuntimeConfig::default(),
-        run,
+        crate::OpenOptions::read_committed(db.layout().shared_wal_path(), ShardType::State)
+            .run_collection(run),
     )
     .unwrap();
     for node in 2..=4_u8 {

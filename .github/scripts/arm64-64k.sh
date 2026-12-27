@@ -92,5 +92,4 @@ export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=stable RUSTC_WRAPPER=''
 cd source
 rustc -vV
 cargo test --locked --all-features --lib --tests
-cargo test --locked --no-default-features --features multi-reader,zstd --lib --tests
 GUEST

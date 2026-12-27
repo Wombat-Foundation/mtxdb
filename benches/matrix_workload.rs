@@ -151,7 +151,7 @@ impl Backend for MtxdbBackend {
     }
 
     fn load(&mut self, dataset: &Dataset) {
-        let store = PackfileStorage::open_with_cache(self.pool(), 0).unwrap();
+        let store = PackfileStorage::open_with(self.pool(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 0, ..mtxdb::RuntimeConfig::default() })).unwrap();
         let entries = dataset
             .events
             .iter()
@@ -174,7 +174,7 @@ impl Backend for MtxdbBackend {
     }
 
     fn open(&mut self) {
-        self.store = Some(PackfileStorage::open_with_cache(self.pool(), 0).unwrap());
+        self.store = Some(PackfileStorage::open_with(self.pool(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 0, ..mtxdb::RuntimeConfig::default() })).unwrap());
     }
 
     fn disk_path(&self) -> PathBuf {

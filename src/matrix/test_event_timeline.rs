@@ -214,16 +214,14 @@ fn bounded_pages_stop_at_the_end_key_in_both_directions() {
 /// later appends, including a head record that
 /// was overwritten after the reader first saw it.
 #[test]
-#[cfg(feature = "multi-reader")]
 fn a_read_committed_view_sees_timeline_appends_made_after_open() {
     let test_path = test_dir("read_committed_view");
     let db = Database::open(test_path.clone()).unwrap();
     let room = [0x51; 16];
     commit_batches(&db, &[timed(room, 1, 10, 1, 1)], 1);
-    let reader = crate::packfile::storage::PackfileStorage::open_read_committed_shared(
+    let reader = crate::packfile::storage::PackfileStorage::open_with(
         db.layout().pool_path(ShardType::EventDag),
-        db.layout().shared_wal_path(),
-        ShardType::EventDag,
+        crate::OpenOptions::read_committed(db.layout().shared_wal_path(), ShardType::EventDag),
     )
     .unwrap();
     let (topo, stream) = open_event_timeline_indexes(&reader);

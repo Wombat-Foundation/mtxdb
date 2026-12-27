@@ -22,8 +22,7 @@ use std::time::{Duration, Instant};
 
 use mtxdb::packfile::storage::RunCollectionConfig;
 use mtxdb::{
-    Database, NodeData, PackfileStorage, PoolPolicies, PoolPolicy, RuntimeConfig, ShardType,
-    StorageEngine,
+    Database, NodeData, PackfileStorage, PoolPolicies, PoolPolicy, ShardType, StorageEngine,
 };
 
 const COLLECTION: [u8; 16] = [0x5a; 16];
@@ -45,8 +44,11 @@ fn reader_process_enters_and_reads() {
     let pool_dir = root.join(ShardType::State.as_str());
     let wal_path = root.join("wal.bin");
 
-    let reader = PackfileStorage::open_read_committed_shared(pool_dir, wal_path, ShardType::State)
-        .expect("reader process must open the shared WAL read-only");
+    let reader = PackfileStorage::open_with(
+        pool_dir,
+        mtxdb::OpenOptions::read_committed(wal_path, ShardType::State),
+    )
+    .expect("reader process must open the shared WAL read-only");
     let got = reader
         .get_read_committed(&COLLECTION, &[NODE])
         .expect("read-committed lookup must succeed");
@@ -75,8 +77,11 @@ fn stale_reader_process_baselines_then_rereads_after_publish() {
     let published = root.join("published.done");
     let result = root.join("reader.result");
 
-    let reader = PackfileStorage::open_read_committed_shared(pool_dir, wal_path, ShardType::State)
-        .expect("reader process must open the shared WAL read-only");
+    let reader = PackfileStorage::open_with(
+        pool_dir,
+        mtxdb::OpenOptions::read_committed(wal_path, ShardType::State),
+    )
+    .expect("reader process must open the shared WAL read-only");
     // Establish the durable baseline before the writer writes. The key is
     // absent, and the reader keeps this index snapshot (and its last-seen
     // durable fingerprint) for the rest of the test.
@@ -110,8 +115,11 @@ fn transaction_reader_process_reads_before_during_and_after_commit() {
     let root = PathBuf::from(root);
     let pool_dir = root.join(ShardType::State.as_str());
     let wal_path = root.join("wal.bin");
-    let reader = PackfileStorage::open_read_committed_shared(pool_dir, wal_path, ShardType::State)
-        .expect("reader process must open the shared WAL read-only");
+    let reader = PackfileStorage::open_with(
+        pool_dir,
+        mtxdb::OpenOptions::read_committed(wal_path, ShardType::State),
+    )
+    .expect("reader process must open the shared WAL read-only");
     let sees = |label: &str| {
         let values = reader
             .get_read_committed(&COLLECTION, &[NODE])
@@ -447,12 +455,10 @@ fn run_reader_process_serves_commands() {
     };
     let root = PathBuf::from(root);
     let reader = std::sync::Arc::new(
-        PackfileStorage::open_read_committed_shared_with_run_collection(
+        PackfileStorage::open_with(
             root.join(ShardType::State.as_str()),
-            root.join("wal.bin"),
-            ShardType::State,
-            &RuntimeConfig::default(),
-            RUN_CONFIG,
+            mtxdb::OpenOptions::read_committed(root.join("wal.bin"), ShardType::State)
+                .run_collection(RUN_CONFIG),
         )
         .expect("the worker must open the run-backed pool"),
     );
@@ -741,13 +747,13 @@ fn a_worker_without_the_run_collection_is_refused() {
             root.path().join("wal.bin"),
         );
         match run {
-            None => PackfileStorage::open_read_committed_shared(pool_dir, wal, ShardType::State),
-            Some(run) => PackfileStorage::open_read_committed_shared_with_run_collection(
+            None => PackfileStorage::open_with(
                 pool_dir,
-                wal,
-                ShardType::State,
-                &RuntimeConfig::default(),
-                run,
+                mtxdb::OpenOptions::read_committed(wal, ShardType::State),
+            ),
+            Some(run) => PackfileStorage::open_with(
+                pool_dir,
+                mtxdb::OpenOptions::read_committed(wal, ShardType::State).run_collection(run),
             ),
         }
     };

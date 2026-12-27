@@ -257,6 +257,7 @@ pub use ordered_index::{
     ordered_collection_id, KeyTag, OrderedCursor, OrderedIndex, OrderedKey, OrderedPage,
     ScopedSeqKey, ORDERED_FORMAT_VERSION, ORDERED_LEAF_CAP,
 };
+pub use packfile::storage::OpenOptions;
 pub use packfile::{
     storage::{OperationLatency, PackfileStorage, ReadPlanPolicy},
     FrameMetadata, Record,

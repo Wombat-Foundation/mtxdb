@@ -1555,7 +1555,11 @@ fn export_envelope_resolves_the_winning_frame_after_an_overwrite() {
     {
         // One record per pack: the threshold admits a single frame after the
         // 4 KiB header, so each write rotates to a fresh shard.
-        let store = PackfileStorage::open_with_max_shard_bytes(pool_dir.clone(), 4200).unwrap();
+        let store = PackfileStorage::open_with(
+            pool_dir.clone(),
+            mtxdb::OpenOptions::default().max_shard_bytes(4200),
+        )
+        .unwrap();
         let first_digest = mtxdb::content_digest(DigestAlgorithm::Blake3, first);
         store
             .put_verified(
@@ -12588,10 +12592,9 @@ fn open_auth_test_graph(dir: &Path) -> (DatabaseLayout, mtxdb::short_id::ReadOnl
         .into_iter()
         .map(|shard_type| {
             std::sync::Arc::new(
-                PackfileStorage::open_read_committed_shared(
+                PackfileStorage::open_with(
                     layout.pool_path(shard_type),
-                    layout.shared_wal_path(),
-                    shard_type,
+                    mtxdb::OpenOptions::read_committed(layout.shared_wal_path(), shard_type),
                 )
                 .unwrap(),
             )

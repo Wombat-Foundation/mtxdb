@@ -230,7 +230,11 @@ fn peak_rss_during<T>(f: impl FnOnce() -> T) -> (T, u64) {
 /// Open a store, optionally with a small rotation threshold.
 fn open_store(dir: PathBuf) -> PackfileStorage {
     if let Some(max_shard_bytes) = max_shard_bytes() {
-        return PackfileStorage::open_with_max_shard_bytes(dir, max_shard_bytes).unwrap();
+        return PackfileStorage::open_with(
+            dir,
+            mtxdb::OpenOptions::default().max_shard_bytes(max_shard_bytes),
+        )
+        .unwrap();
     }
     PackfileStorage::open(dir).unwrap()
 }
@@ -240,9 +244,11 @@ fn open_store(dir: PathBuf) -> PackfileStorage {
 /// sealed sidecars without writing hundreds of megabytes.
 fn build_store(dir: PathBuf) -> PackfileStorage {
     match max_shard_bytes() {
-        Some(max_shard_bytes) => {
-            PackfileStorage::open_with_max_shard_bytes(dir, max_shard_bytes).unwrap()
-        }
+        Some(max_shard_bytes) => PackfileStorage::open_with(
+            dir,
+            mtxdb::OpenOptions::default().max_shard_bytes(max_shard_bytes),
+        )
+        .unwrap(),
         None => PackfileStorage::open(dir).unwrap(),
     }
 }

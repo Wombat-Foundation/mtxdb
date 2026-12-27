@@ -139,9 +139,9 @@ fn run_scan_bench_inner(config: &ScanBenchConfig, max_shard_bytes: Option<u64>) 
 
     // ── Write phase ─────────────────────────────────────────────────
     let store = if let Some(max_bytes) = max_shard_bytes {
-        PackfileStorage::open_with_max_shard_bytes(pool_dir.clone(), max_bytes).unwrap()
+        PackfileStorage::open_with(pool_dir.clone(), mtxdb::OpenOptions::default().max_shard_bytes(max_bytes)).unwrap()
     } else {
-        PackfileStorage::open_with_cache(pool_dir.clone(), 2_000).unwrap()
+        PackfileStorage::open_with(pool_dir.clone(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 2_000, ..mtxdb::RuntimeConfig::default() })).unwrap()
     };
 
     let t_write = Instant::now();

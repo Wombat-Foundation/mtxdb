@@ -132,11 +132,9 @@ impl PoolPolicies {
 /// A database root open for writing: every pool behind one write-ahead log,
 /// with atomic cross-pool transactions and record-version compare-and-set.
 ///
-/// Available in every build; no feature flag is needed to open or write a
-/// database. Attaching *another process* to a live database as a read-committed
-/// reader (`PackfileStorage::open_read_committed_shared`) needs the
-/// `multi-reader` feature. Dropping the handle releases the root writer lock and
-/// the pools it opened.
+/// Another process can read a live database's committed records; see
+/// [`crate::OpenOptions::read_committed`]. Dropping the handle releases the root
+/// writer lock and the pools it opened.
 pub struct Database {
     layout: DatabaseLayout,
     coordinator: Arc<JournalCoordinator>,
@@ -1165,7 +1163,7 @@ impl Database {
                 config.cache_capacity,
                 cache_budget.clone(),
                 policy.max_shard_bytes,
-                policy.compress,
+                config.compress.unwrap_or(policy.compress),
                 policy.checksum_policy,
                 omitted,
             )?

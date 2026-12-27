@@ -84,7 +84,9 @@ fn read_committed_overlay_sees_a_committed_but_unflushed_group() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let read_committed = store.get_read_committed(&collection, &[node]).unwrap();
     assert_eq!(
@@ -151,7 +153,9 @@ fn reader_over_an_undurable_group(name: &str) -> (PathBuf, PackfileStorage, u64)
     drop(seed);
     let durable_len = journal_with_a_visible_but_undurable_group(&wal, collection, stable, reused);
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     let before_restart = store.get_read_committed(&collection, &[reused]).unwrap();
     assert_eq!(
         before_restart[0].as_ref().map(|data| data.bytes.as_ref()),
@@ -267,7 +271,9 @@ fn read_committed_overlay_shadows_durable_with_a_committed_delete() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     let read_committed = store.get_read_committed(&collection, &[node]).unwrap();
     assert!(
         read_committed[0].is_none(),
@@ -312,7 +318,9 @@ fn read_committed_overlay_preserves_a_delete_boundary_across_recreate() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     let read_committed = store.get_read_committed(&collection, &[old, new]).unwrap();
     assert!(
         read_committed[0].is_none(),
@@ -347,7 +355,9 @@ fn read_committed_overlay_ignores_entries_the_checkpoint_covers() {
     drop(writer);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     {
         let overlay = store.read_journal.lock();
         let overlay = overlay.as_ref().expect("journal overlay enabled");
@@ -400,7 +410,9 @@ fn read_committed_overlay_keeps_entries_a_newer_checkpoint_covers() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     assert_eq!(
         store.get_read_committed(&collection, &[node]).unwrap()[0]
             .as_ref()
@@ -463,7 +475,9 @@ fn read_committed_overlay_fails_closed_when_reclaim_skips_its_covered_lsn() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     // Reclaim drops LSN 1, so the segment now begins at LSN 2 while the
     // reader's index only incorporated coverage 0. Those records are in
@@ -509,7 +523,9 @@ fn read_committed_gap_with_matching_checkpoint_is_corrupt() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let (mut journal, _) = Journal::open(&wal).unwrap();
     journal.reclaim_through(1).unwrap();
@@ -555,7 +571,9 @@ fn read_committed_gap_without_checkpoint_is_retryable() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     // Remove the checkpoint the reader would reload, so the reload path
     // fails closed but retryably.
@@ -597,7 +615,9 @@ fn read_committed_overlay_reloads_after_reclaim_advances_coverage() {
 
     // Reader attaches with the pre-advance index (coverage 0).
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     // Remove the seed checkpoint so the writer's sync must write a full
     // checkpoint instead of appending to its existing delta log. A delta
@@ -688,7 +708,9 @@ fn open_reclaim_fixture(label: &str) -> ReclaimFixture {
     drop(journal);
 
     let reader = std::sync::Arc::new(PackfileStorage::open_read_only(dir.clone()).unwrap());
-    reader.enable_read_journal(&wal).unwrap();
+    reader
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     // Drop the seed checkpoint so the writer's sync writes a full checkpoint
     // (which reclaims), instead of appending a delta that does not.
@@ -902,7 +924,9 @@ fn read_committed_reload_skips_the_exact_pack_gate() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     // Force the writer's next sync to write a full checkpoint so coverage
     // advances and the segment is reclaimed through it.
@@ -1027,7 +1051,9 @@ fn repack_persists_checkpoint_so_read_journal_reload_survives_retirement() {
     // readable through any fd opened before the unlink) and the test
     // would not actually exercise the checkpoint staleness at all.
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     // Drive the checkpoint reload directly rather than through
     // get_read_committed: the journal overlay can serve a still-covered
@@ -1065,7 +1091,9 @@ fn repack_persisted_checkpoint_reload_resolves_record_by_post_repack_offset() {
         .unwrap();
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     assert!(store.reload_index_from_checkpoint());
 
     let got = store.get(&collection, &node).unwrap();
@@ -1151,7 +1179,9 @@ fn post_repack_delta_epoch_replays_for_a_cold_reader() {
     drop(writer);
 
     let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    reader.enable_read_journal(&wal).unwrap();
+    reader
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     let timings = reader
         .stats()
         .last_open_timings
@@ -1273,7 +1303,11 @@ fn open_read_committed_serves_the_overlay_in_one_call() {
     );
     drop(plain);
 
-    let store = PackfileStorage::open_read_committed(dir.clone(), &wal).unwrap();
+    let store = PackfileStorage::open_with(
+        dir.clone(),
+        crate::OpenOptions::read_committed(&wal, crate::ShardType::State),
+    )
+    .unwrap();
     assert_eq!(
         store.get_read_committed(&collection, &[node]).unwrap()[0]
             .as_ref()
@@ -1461,28 +1495,25 @@ fn reset_has_coverage_gap_is_a_pure_base_jump() {
         reclaimed: [0; crate::ShardType::ALL.len()],
         created: false,
     };
-    let per_pool = |covered: u64| ReadJournal::empty(std::path::PathBuf::new(), covered, None);
-    let shared = |covered: u64| {
+    let overlay = |covered: u64| {
         ReadJournal::empty(
             std::path::PathBuf::new(),
             covered,
-            Some(crate::layout::ShardType::State),
+            crate::layout::ShardType::State,
         )
     };
     // The base jumped from covered + 1 = 2 to 3, so the reclaimed prefix may
-    // hold a frame this reader lacks. Both layouts must ask for a reload;
+    // hold a frame this reader lacks. It must ask for a reload;
     // whether the jump is a real gap for this pool is decided after the
     // reload, not by inspecting the surviving groups. A previous check that
     // looked for this pool's frames in those groups both missed reclaimed
     // frames (silent staleness) and rejected valid frames when another pool
     // opened the gap.
-    assert!(per_pool(1).reset_has_coverage_gap(&header_only));
-    assert!(shared(1).reset_has_coverage_gap(&header_only));
+    assert!(overlay(1).reset_has_coverage_gap(&header_only));
     // covered + 1 reaches the base, so nothing at or below covered moved.
-    assert!(!per_pool(2).reset_has_coverage_gap(&header_only));
-    assert!(!shared(2).reset_has_coverage_gap(&header_only));
+    assert!(!overlay(2).reset_has_coverage_gap(&header_only));
     assert!(
-        !per_pool(0).reset_has_coverage_gap(&crate::journal::Scan::empty()),
+        !overlay(0).reset_has_coverage_gap(&crate::journal::Scan::empty()),
         "a missing/short segment reports base 0 and is not a gap"
     );
 }
@@ -1516,7 +1547,9 @@ fn read_committed_overlay_picks_up_groups_appended_after_the_first_scan() {
 
     // Open the overlay now, so its first scan stops at the first group.
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     assert!(store.get_read_committed(&collection, &[first]).unwrap()[0].is_some());
 
     // A later append must be picked up by the incremental tail scan.
@@ -1571,7 +1604,11 @@ fn read_committed_publish_signal_skips_the_stat_until_a_group_is_published() {
         )
         .unwrap();
 
-    let store = PackfileStorage::open_read_committed(dir.clone(), &wal).unwrap();
+    let store = PackfileStorage::open_with(
+        dir.clone(),
+        crate::OpenOptions::read_committed(&wal, crate::ShardType::State),
+    )
+    .unwrap();
     assert!(store.read_journal_publish_signal_active());
     assert!(store.get_read_committed(&collection, &[first]).unwrap()[0].is_some());
     let baseline = store.read_journal_stat_checks();
@@ -1788,7 +1825,11 @@ fn test_checksum_policy_gates_verification_on_reopen_scan() {
     ] {
         let dir = test_dir(&format!("checksum_policy_reopen_{policy:?}"));
         {
-            let store = PackfileStorage::open_with_policies(dir.clone(), true, policy).unwrap();
+            let store = PackfileStorage::open_with(
+                dir.clone(),
+                crate::OpenOptions::default().checksum_policy(policy),
+            )
+            .unwrap();
             let id = distinct_id(0x52);
             store
                 .put(
@@ -1821,7 +1862,11 @@ fn test_checksum_policy_gates_verification_on_reopen_scan() {
         }
 
         if expect_reopen_ok {
-            let store = PackfileStorage::open_with_policies(dir, true, policy).unwrap();
+            let store = PackfileStorage::open_with(
+                dir,
+                crate::OpenOptions::default().checksum_policy(policy),
+            )
+            .unwrap();
             let got = store
                 .get(&TEST_COLLECTION, &distinct_id(0x52))
                 .unwrap()
@@ -1832,12 +1877,15 @@ fn test_checksum_policy_gates_verification_on_reopen_scan() {
                 "payload frame must still decode"
             );
         } else {
-            let reopened = PackfileStorage::open_with_policies(dir.clone(), true, policy);
+            let reopened = PackfileStorage::open_with(
+                dir.clone(),
+                crate::OpenOptions::default().checksum_policy(policy),
+            );
             match reopened {
                 Ok(_) => panic!("reopen scan must reject a tampered pack"),
                 Err(err) => {
                     assert!(
-                        matches!(err, std::io::Error { .. }),
+                        matches!(err, StorageError::Io(_)),
                         "expected I/O error from scan_and_recover, got {err:?}"
                     );
                 }
@@ -1846,7 +1894,10 @@ fn test_checksum_policy_gates_verification_on_reopen_scan() {
             // full-scan fallback. A valid checkpoint deliberately avoids
             // scanning frames and verifies them lazily on lookup.
             fs::remove_file(PackfileStorage::index_checkpoint_path(&dir)).unwrap();
-            let read_only = PackfileStorage::open_read_only_with_policies(dir, policy);
+            let read_only = PackfileStorage::open_with(
+                dir,
+                crate::OpenOptions::read_only().checksum_policy(policy),
+            );
             assert!(
                 read_only.is_err(),
                 "read-only recovery must fail closed instead of omitting a corrupt shard"
@@ -4558,11 +4609,12 @@ fn reopen_probe_load_factor(room: &CollectionGeneration) -> f64 {
 }
 
 fn build_reopen_probe_checkpoint(dir: &std::path::Path, total: u32) {
-    let store = PackfileStorage::open_with_cache_and_policies(
+    let store = PackfileStorage::open_with(
         dir.to_path_buf(),
-        0,
-        true,
-        packfile::ChecksumPolicy::Full,
+        crate::OpenOptions::default().config(crate::RuntimeConfig {
+            cache_capacity: 0,
+            ..crate::RuntimeConfig::default()
+        }),
     )
     .unwrap()
     .with_append_policy(shard::AppendPolicy::buffered());
@@ -4815,7 +4867,11 @@ fn full_scan_rebuild_keeps_latest_cross_shard_tombstone() {
     let collection = [0xA7; 16];
     let victim = distinct_id(251);
     {
-        let store = PackfileStorage::open_with_max_shard_bytes(dir.clone(), 48 * 1024).unwrap();
+        let store = PackfileStorage::open_with(
+            dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+        )
+        .unwrap();
         store
             .put(&collection, &victim, &NodeData::from_slice(b"old"))
             .unwrap();
@@ -5026,8 +5082,11 @@ fn an_offline_checkpoint_preserves_the_persisted_version_floor() {
     let (written_lsn, before_versions, before_coverage) = {
         let (journal, scan) = Journal::open_shared(&wal).unwrap();
         let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
-        let store =
-            PackfileStorage::open_with_max_shard_bytes(pack_dir.clone(), 16 * 1024).unwrap();
+        let store = PackfileStorage::open_with(
+            pack_dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(16 * 1024),
+        )
+        .unwrap();
         store
             .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
             .unwrap();
@@ -5305,8 +5364,11 @@ fn pack_frames_rebuild_inline_runs_after_remove_delete_recreate_and_repack() {
     let fixture = {
         let (journal, scan) = Journal::open_shared(&wal).unwrap();
         let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
-        let store =
-            PackfileStorage::open_with_max_shard_bytes(pack_dir.clone(), 16 * 1024).unwrap();
+        let store = PackfileStorage::open_with(
+            pack_dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(16 * 1024),
+        )
+        .unwrap();
         store
             .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
             .unwrap();
@@ -5485,12 +5547,7 @@ fn durable_removed_keeps_full_checksum_verification() {
     let dir = test_dir("durable_removed_full_checksum");
     let collection = [0xAB; 16];
     let id = distinct_id(0x73);
-    let store = PackfileStorage::open_with_policies(
-        dir.clone(),
-        true,
-        crate::packfile::ChecksumPolicy::Full,
-    )
-    .unwrap();
+    let store = PackfileStorage::open_with(dir.clone(), crate::OpenOptions::default()).unwrap();
     store
         .put(&collection, &id, &NodeData::from_slice(b"checksum target"))
         .unwrap();
@@ -5527,12 +5584,7 @@ fn durable_removed_checks_full_checksum_when_identity_header_mismatches() {
     let dir = test_dir("durable_removed_corrupt_identity_header");
     let collection = [0xAC; 16];
     let id = distinct_id(0x74);
-    let store = PackfileStorage::open_with_policies(
-        dir.clone(),
-        true,
-        crate::packfile::ChecksumPolicy::Full,
-    )
-    .unwrap();
+    let store = PackfileStorage::open_with(dir.clone(), crate::OpenOptions::default()).unwrap();
     store
         .put(
             &collection,
@@ -5596,7 +5648,9 @@ fn collection_len_overlay_handles_slots_only_tombstone_put_and_remove() {
         }])
         .unwrap();
     let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    reader.enable_read_journal(&wal).unwrap();
+    reader
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     assert_eq!(
         reader.durable_removed(&collection, &tombstoned).unwrap(),
         Some(true)
@@ -9489,7 +9543,6 @@ fn shared_reclaim_waits_for_every_pool_then_truncates() {
     );
 }
 
-#[cfg(feature = "multi-reader")]
 /// End-to-end: three interleaved pool groups, independent per-pool
 /// checkpoints, shared reclaim, then a read-only reopen. The state reader's
 /// index boundary is state's own watermark, so a base advanced by the
@@ -9571,9 +9624,7 @@ fn shared_interleaved_checkpoints_reclaim_then_read_only_reopen() {
     // its own watermark, so the reclaimed prefix is not a coverage gap and
     // the durable records remain readable.
     let reader = PackfileStorage::open_read_only(dir_state.clone()).unwrap();
-    reader
-        .enable_read_journal_shared(&wal, ShardType::State)
-        .unwrap();
+    reader.enable_read_journal(&wal, ShardType::State).unwrap();
     let got = reader
         .get_read_committed(&TEST_COLLECTION, &[distinct_id(0), distinct_id(2)])
         .unwrap();
@@ -9587,7 +9638,6 @@ fn shared_interleaved_checkpoints_reclaim_then_read_only_reopen() {
     );
 }
 
-#[cfg(feature = "multi-reader")]
 /// A shared reader whose own frame was committed by another pool's sync
 /// (so its checkpoint has not advanced) must tolerate a base LSN gap opened
 /// entirely by the other pools and read its own frame, instead of failing
@@ -9626,9 +9676,7 @@ fn shared_read_committed_accepts_another_pools_reclaimed_prefix() {
     state.sync_all().unwrap();
     state.force_index_checkpoint().unwrap();
     let reader = PackfileStorage::open_read_only(dir_state.clone()).unwrap();
-    reader
-        .enable_read_journal_shared(&wal, ShardType::State)
-        .unwrap();
+    reader.enable_read_journal(&wal, ShardType::State).unwrap();
 
     // Event-DAG reclaims its own later groups, advancing the segment base
     // well past the reader's coverage without ever moving state's.
@@ -9674,7 +9722,6 @@ fn shared_read_committed_accepts_another_pools_reclaimed_prefix() {
     );
 }
 
-#[cfg(feature = "multi-reader")]
 /// Once a shared reader has reloaded and accepted a base gap made of other
 /// pools' reclaimed frames, that base must stay accepted: every later read used
 /// to see the same gap and reload the checkpoint again. A *new* reclaim must
@@ -9729,9 +9776,7 @@ fn shared_read_committed_reloads_once_per_reclaimed_prefix() {
     state.sync_all().unwrap();
     state.force_index_checkpoint().unwrap();
     let reader = PackfileStorage::open_read_only(dir_state).unwrap();
-    reader
-        .enable_read_journal_shared(&wal, ShardType::State)
-        .unwrap();
+    reader.enable_read_journal(&wal, ShardType::State).unwrap();
     assert!(
         reader.read_journal_publish_signal_active(),
         "the gap is only re-inspected on the publish-signal path"
@@ -9796,7 +9841,6 @@ fn shared_read_committed_reloads_once_per_reclaimed_prefix() {
     );
 }
 
-#[cfg(feature = "multi-reader")]
 /// A read-only worker on a shared WAL must observe only its own pool's
 /// tagged frames, not the other pools' interleaved in the same segment.
 #[test]
@@ -9848,10 +9892,9 @@ fn shared_read_committed_filters_by_pool() {
         dir
     };
 
-    let state_reader = PackfileStorage::open_read_committed_shared(
+    let state_reader = PackfileStorage::open_with(
         seed_dir("shared_read_committed_state"),
-        &wal,
-        ShardType::State,
+        crate::OpenOptions::read_committed(&wal, ShardType::State),
     )
     .unwrap();
     assert!(
@@ -9869,10 +9912,9 @@ fn shared_read_committed_filters_by_pool() {
         "the state worker must not see the event-DAG pool's frame"
     );
 
-    let event_reader = PackfileStorage::open_read_committed_shared(
+    let event_reader = PackfileStorage::open_with(
         seed_dir("shared_read_committed_event"),
-        &wal,
-        ShardType::EventDag,
+        crate::OpenOptions::read_committed(&wal, ShardType::EventDag),
     )
     .unwrap();
     assert!(event_reader
@@ -10370,7 +10412,9 @@ fn a_reader_sees_records_covered_only_by_a_delta_coverage_batch() {
     );
 
     let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    reader.enable_read_journal(&wal).unwrap();
+    reader
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     let ids: Vec<NodeId> = (1..=6u8).map(key).collect();
     let values = reader.get_read_committed(&collection, &ids).unwrap();
     for (index, value) in values.iter().enumerate() {
@@ -10404,7 +10448,9 @@ fn a_reader_attached_earlier_reloads_through_the_delta_coverage_prefix() {
 
     // The reader attaches now: its index is the first checkpoint.
     let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    reader.enable_read_journal(&wal).unwrap();
+    reader
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     assert_eq!(reader.read_covered_lsn.load(Ordering::Acquire), 1);
 
     // Coverage moves ahead by delta batches, overwriting key 1 on the way.
@@ -10475,7 +10521,9 @@ fn a_reader_reloads_through_a_burst_that_grows_the_table() {
 
     // The reader attaches now: its index is the small first checkpoint.
     let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    reader.enable_read_journal(&wal).unwrap();
+    reader
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let entries: Vec<(NodeId, NodeData)> = (0..700u32)
         .map(|i| (batch_node(i), NodeData::from_slice(&i.to_le_bytes())))
@@ -11423,7 +11471,13 @@ fn a_wrong_but_in_bounds_locator_rejects_the_log_and_the_open_rescans() {
 fn logical_replay_across_several_packs_keeps_counts_and_records() {
     let dir = test_dir("logical_replay_packs");
     let collection = [0xDC; 16];
-    let open = || PackfileStorage::open_with_max_shard_bytes(dir.clone(), 48 * 1024).unwrap();
+    let open = || {
+        PackfileStorage::open_with(
+            dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+        )
+        .unwrap()
+    };
     let store = open();
     store
         .put(
@@ -11856,7 +11910,9 @@ fn scan_collection_merges_the_read_committed_overlay() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let mut scanned: Vec<(NodeId, bytes::Bytes)> = store
         .scan_collection(&collection)
@@ -11923,7 +11979,9 @@ fn read_snapshot_pins_a_boundary_across_collections() {
         .unwrap();
 
     let store = std::sync::Arc::new(PackfileStorage::open_read_only(dir.clone()).unwrap());
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let snapshot = store.read_snapshot().unwrap();
 
@@ -11979,7 +12037,9 @@ fn read_snapshot_does_not_resurrect_a_later_delete() {
         .unwrap();
 
     let store = std::sync::Arc::new(PackfileStorage::open_read_only(dir.clone()).unwrap());
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let snapshot = store.read_snapshot().unwrap();
     assert_eq!(
@@ -12048,8 +12108,13 @@ fn read_snapshot_rejects_a_writer_restart() {
         )
         .unwrap();
 
-    let store =
-        std::sync::Arc::new(PackfileStorage::open_read_committed(dir.clone(), &wal).unwrap());
+    let store = std::sync::Arc::new(
+        PackfileStorage::open_with(
+            dir.clone(),
+            crate::OpenOptions::read_committed(&wal, crate::ShardType::State),
+        )
+        .unwrap(),
+    );
     let snapshot = store.read_snapshot().unwrap();
     assert!(
         snapshot.incarnation().is_some(),
@@ -12154,8 +12219,13 @@ fn read_snapshot_survives_reclaiming_the_group_it_applied() {
         )
         .unwrap();
 
-    let store =
-        std::sync::Arc::new(PackfileStorage::open_read_committed(dir.clone(), &wal).unwrap());
+    let store = std::sync::Arc::new(
+        PackfileStorage::open_with(
+            dir.clone(),
+            crate::OpenOptions::read_committed(&wal, crate::ShardType::State),
+        )
+        .unwrap(),
+    );
     let snapshot = store.read_snapshot().unwrap();
     assert_eq!(
         snapshot.get(&collection, &[key]).unwrap()[0]
@@ -12222,7 +12292,9 @@ fn with_read_snapshot_scopes_the_pin_to_the_callback() {
     drop(journal);
 
     let store = std::sync::Arc::new(PackfileStorage::open_read_only(dir.clone()).unwrap());
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
     let release = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -12298,7 +12370,9 @@ fn read_snapshot_pin_and_lock_wait_are_timed() {
     drop(journal);
 
     let store = std::sync::Arc::new(PackfileStorage::open_read_only(dir.clone()).unwrap());
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
     store.set_stats_enabled(true);
 
     let snapshot = store.read_snapshot().unwrap();
@@ -12356,7 +12430,9 @@ fn read_snapshot_reports_the_durable_group_token() {
     drop(journal);
 
     let store = std::sync::Arc::new(PackfileStorage::open_read_only(dir.clone()).unwrap());
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let snapshot = store.read_snapshot().unwrap();
     let (data, versions) = snapshot
@@ -12651,7 +12727,11 @@ fn marker_in_lower_slot(
     readd: bool,
 ) -> (PathBuf, PackfileStorage, [u8; 16], NodeId, u16, u16) {
     let dir = test_dir(name);
-    let store = PackfileStorage::open_with_max_shard_bytes(dir.clone(), 48 * 1024).unwrap();
+    let store = PackfileStorage::open_with(
+        dir.clone(),
+        crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+    )
+    .unwrap();
     let collection = [0xA1u8; 16];
     let victim = distinct_id(250);
     store
@@ -13692,7 +13772,6 @@ fn resident_full_scan_keeps_delete_recreate_fence() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "multi-reader")]
 /// Child half of [`a_second_process_reads_a_committed_record_before_its_pack_is_published`].
 ///
 /// Opens the writer's store read-only and reads through the shared-WAL
@@ -13706,10 +13785,9 @@ fn second_process_wal_reader_child() {
         return;
     };
     let root = std::path::PathBuf::from(root);
-    let reader = PackfileStorage::open_read_committed_shared(
+    let reader = PackfileStorage::open_with(
         root.join("state"),
-        root.join("shared.wal"),
-        ShardType::State,
+        crate::OpenOptions::read_committed(root.join("shared.wal"), ShardType::State),
     )
     .unwrap();
     let got = reader
@@ -13722,7 +13800,6 @@ fn second_process_wal_reader_child() {
     std::fs::write(root.join("child-read"), b"visible").unwrap();
 }
 
-#[cfg(feature = "multi-reader")]
 /// A real second process sees a committed record through the shared-WAL overlay
 /// while the writer's pack is still staged, then the record and its collection
 /// version survive publication and WAL reclaim.
@@ -13880,7 +13957,11 @@ fn versions_crash_child() {
         let (journal, scan) = Journal::open_shared(&wal).unwrap();
         JournalCoordinator::new(journal, &scan)
     });
-    let store = PackfileStorage::open_with_max_shard_bytes(store_dir, 48 * 1024).unwrap();
+    let store = PackfileStorage::open_with(
+        store_dir,
+        crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+    )
+    .unwrap();
     store
         .enable_shared_journal(Arc::clone(&coordinator), ShardType::State)
         .unwrap();
@@ -15460,7 +15541,11 @@ fn no_edges(_: &[u8; 16], _: &[u8]) -> Vec<[u8; 16]> {
 #[test]
 fn resident_recreated_collection_survives_single_repack() {
     let open = |dir: &std::path::Path| {
-        PackfileStorage::open_with_max_shard_bytes(dir.to_path_buf(), 8192).unwrap()
+        PackfileStorage::open_with(
+            dir.to_path_buf(),
+            crate::OpenOptions::default().max_shard_bytes(8192),
+        )
+        .unwrap()
     };
     let dir = test_dir("resident_recreate_single_repack");
     let store = open(&dir);
@@ -15722,8 +15807,11 @@ fn resident_checkpoint_refreshes_a_stale_versions_file() {
             let (journal, scan) = Journal::open_shared(&wal).unwrap();
             JournalCoordinator::new(journal, &scan)
         });
-        let store =
-            PackfileStorage::open_with_max_shard_bytes(store_dir.clone(), 48 * 1024).unwrap();
+        let store = PackfileStorage::open_with(
+            store_dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+        )
+        .unwrap();
         store
             .enable_shared_journal(Arc::clone(&coordinator), ShardType::State)
             .unwrap();
@@ -15750,8 +15838,11 @@ fn resident_checkpoint_refreshes_a_stale_versions_file() {
         expected
     };
 
-    let reopened =
-        PackfileStorage::open_with_max_shard_bytes(store_dir.clone(), 48 * 1024).unwrap();
+    let reopened = PackfileStorage::open_with(
+        store_dir.clone(),
+        crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+    )
+    .unwrap();
     assert_eq!(
         reopened.durable_coverage(),
         expected,
@@ -15798,8 +15889,11 @@ fn assert_versions_fsync_precedes_wal_reclaim_crash_safe(test_name: &str, covera
         let (journal, scan) = Journal::open_shared(&wal).unwrap();
         JournalCoordinator::new(journal, &scan)
     });
-    let reopened =
-        PackfileStorage::open_with_max_shard_bytes(root.join("store"), 48 * 1024).unwrap();
+    let reopened = PackfileStorage::open_with(
+        root.join("store"),
+        crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+    )
+    .unwrap();
     reopened
         .enable_shared_journal(Arc::clone(&coordinator), ShardType::State)
         .unwrap();
@@ -16098,7 +16192,9 @@ fn scan_overlay_drops_entries_the_runs_already_cover() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let (puts, removes, deleted) = store.scan_overlay(&collection, 0).unwrap();
     assert_eq!(puts.len(), 1);
@@ -16151,7 +16247,9 @@ fn scan_overlay_drops_a_collection_delete_the_runs_cover() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let (puts, _, deleted) = store.scan_overlay(&collection, 1).unwrap();
     assert!(
@@ -16178,8 +16276,11 @@ fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
     let fixture = {
         let (journal, scan) = Journal::open_shared(&wal).unwrap();
         let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
-        let store =
-            PackfileStorage::open_with_max_shard_bytes(pack_dir.clone(), 16 * 1024).unwrap();
+        let store = PackfileStorage::open_with(
+            pack_dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(16 * 1024),
+        )
+        .unwrap();
         store
             .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
             .unwrap();
@@ -17682,7 +17783,13 @@ fn a_recreated_collection_is_never_written_below_its_floor() {
             .collect();
         NodeData::new(bytes::Bytes::from(bytes))
     };
-    let open = |cap: u64| PackfileStorage::open_with_max_shard_bytes(dir.clone(), cap).unwrap();
+    let open = |cap: u64| {
+        PackfileStorage::open_with(
+            dir.clone(),
+            crate::OpenOptions::default().max_shard_bytes(cap),
+        )
+        .unwrap()
+    };
     {
         let store = open(1 << 20);
         store.put(&other, &[9u8; 16], &data(1, 64)).unwrap();
@@ -17869,7 +17976,6 @@ fn a_reader_refresh_drops_a_collection_the_writer_deleted() {
 /// A live worker may reload a checkpoint from before a collection was deleted
 /// and recreated: the WAL overlay replays the delete on top of it. Rejecting
 /// that checkpoint would fail the worker's reads.
-#[cfg(feature = "multi-reader")]
 #[test]
 fn a_worker_reloads_a_checkpoint_from_before_a_recreation() {
     use crate::layout::ShardType;
@@ -17885,10 +17991,9 @@ fn a_worker_reloads_a_checkpoint_from_before_a_recreation() {
     pool.delete_collection(&collection).unwrap();
     pool.put(&collection, &[3; 16], &record(3)).unwrap();
 
-    let worker = PackfileStorage::open_read_committed_shared(
+    let worker = PackfileStorage::open_with(
         db.layout().pool_path(ShardType::EventDag),
-        db.layout().shared_wal_path(),
-        ShardType::EventDag,
+        crate::OpenOptions::read_committed(db.layout().shared_wal_path(), ShardType::EventDag),
     )
     .unwrap();
     let seen = |label: &str| {

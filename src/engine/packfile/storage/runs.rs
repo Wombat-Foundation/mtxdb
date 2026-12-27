@@ -228,7 +228,6 @@ impl RunBinding {
     /// # Errors
     /// Returns an error if the manifest or a run is missing, damaged, or does
     /// not match `config`.
-    #[cfg(feature = "multi-reader")]
     pub(crate) fn open_read_only(
         pool_dir: &Path,
         config: RunCollectionConfig,

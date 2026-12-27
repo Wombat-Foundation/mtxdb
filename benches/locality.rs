@@ -517,7 +517,7 @@ pub fn run_stage1_locality_benchmark(
     );
     let store = match max_shard_bytes {
         Some(max_shard_bytes) => {
-            PackfileStorage::open_with_max_shard_bytes(temp_dir.clone(), max_shard_bytes).unwrap()
+            PackfileStorage::open_with(temp_dir.clone(), mtxdb::OpenOptions::default().max_shard_bytes(max_shard_bytes)).unwrap()
         }
         None => PackfileStorage::open(temp_dir.clone()).unwrap(),
     };
@@ -632,7 +632,7 @@ pub fn run_stage1_locality_benchmark(
     drop(store_pre);
     let store_repack = match repack_max_shard_bytes {
         Some(repack_max_shard_bytes) => {
-            PackfileStorage::open_with_max_shard_bytes(temp_dir.clone(), repack_max_shard_bytes)
+            PackfileStorage::open_with(temp_dir.clone(), mtxdb::OpenOptions::default().max_shard_bytes(repack_max_shard_bytes))
                 .unwrap()
         }
         None => PackfileStorage::open(temp_dir.clone()).unwrap(),

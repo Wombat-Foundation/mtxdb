@@ -43,7 +43,9 @@ fn read_committed_reload_names_unsupported_checkpoint_format() {
     drop(journal);
 
     let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    store.enable_read_journal(&wal).unwrap();
+    store
+        .enable_read_journal(&wal, crate::ShardType::State)
+        .unwrap();
 
     let (mut journal, _) = Journal::open(&wal).unwrap();
     journal.reclaim_through(1).unwrap();

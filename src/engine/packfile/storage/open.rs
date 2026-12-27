@@ -15,368 +15,182 @@ use crate::storage::StorageError;
 use super::{
     pack_backing, persisted_collection_order, CheckpointReject, CollectionScanOutput,
     DeltaLogState, IndexTables, OpenPath, OpenTimings, OperationTimings, PackfileStorage,
-    ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SyncDiagnostics, SyncTotals,
-    DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
+    ReadPlanPolicy, ReloadMode, RunCollectionConfig, ScanInsertConfig, StreamingOpenScan,
+    SyncDiagnostics, SyncTotals, DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
 };
 
-impl PackfileStorage {
-    /// Open a packfile storage with default settings.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if the base directory cannot be created or read.
-    pub fn open(base_dir: PathBuf) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            DEFAULT_CACHE_CAPACITY,
-            true,
-            None,
-            true,
-            packfile::ChecksumPolicy::Full,
-        )
+/// How a handle uses the pool directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Access {
+    Write,
+    ReadOnly,
+    ReadCommitted {
+        wal: PathBuf,
+        pool: crate::layout::ShardType,
+    },
+}
+
+/// Settings for [`PackfileStorage::open_with`]. The default is a writer with
+/// the default [`RuntimeConfig`].
+///
+/// ```no_run
+/// use mtxdb::{OpenOptions, PackfileStorage, ShardType};
+///
+/// let worker = PackfileStorage::open_with(
+///     "db/mtpl-event".into(),
+///     OpenOptions::read_committed("db/wal.bin", ShardType::EventDag),
+/// )?;
+/// # Ok::<_, mtxdb::storage::StorageError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct OpenOptions {
+    access: Access,
+    config: RuntimeConfig,
+    checksum_policy: packfile::ChecksumPolicy,
+    max_shard_bytes: Option<u64>,
+    run_collection: Option<RunCollectionConfig>,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            access: Access::Write,
+            config: RuntimeConfig::default(),
+            checksum_policy: packfile::ChecksumPolicy::Full,
+            max_shard_bytes: None,
+            run_collection: None,
+        }
+    }
+}
+
+impl OpenOptions {
+    /// A durable snapshot, next to a live writer or not. It never writes,
+    /// repairs or creates anything, and hides what the writer has not
+    /// checkpointed yet.
+    pub fn read_only() -> Self {
+        Self {
+            access: Access::ReadOnly,
+            ..Self::default()
+        }
     }
 
-    /// Open a writable packfile storage with explicit runtime settings.
+    /// [`Self::read_only`], plus [`PackfileStorage::get_read_committed`], which
+    /// also sees what the writer has committed to the database's shared WAL.
     ///
-    /// Callers that want environment defaults pass
-    /// [`RuntimeConfig::from_env`] here.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for an invalid [`RuntimeConfig`], or the same
-    /// directory errors as [`Self::open`].
-    pub fn open_with_config(
-        base_dir: PathBuf,
-        config: &RuntimeConfig,
-    ) -> Result<Self, std::io::Error> {
-        config.validate()?;
-        let store = Self::open_with_options_locked(
-            base_dir,
-            config.cache_capacity,
-            config
-                .cache_bytes
-                .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes))),
-            true,
-            None,
-            true,
-            packfile::ChecksumPolicy::Full,
-            true,
-            HashSet::new(),
-        )?;
-        store.set_stats_enabled(config.stats_enabled);
-        store.set_point_random_mmap(config.point_random_mmap);
-        store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
-        Ok(store)
+    /// `wal` is the database root's `wal.bin`. It holds every pool's records,
+    /// so `pool` names the one in this directory.
+    pub fn read_committed(wal: impl Into<PathBuf>, pool: crate::layout::ShardType) -> Self {
+        Self {
+            access: Access::ReadCommitted {
+                wal: wal.into(),
+                pool,
+            },
+            ..Self::default()
+        }
     }
 
-    /// Open a read-only packfile storage with explicit runtime settings.
-    ///
-    /// See [`Self::open_with_config`].
-    ///
-    /// # Errors
-    /// Same as [`Self::open_with_config`], with the read-only contract of
-    /// [`Self::open_read_only`].
-    pub fn open_read_only_with_config(
-        base_dir: PathBuf,
-        config: &RuntimeConfig,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_read_only_omitting(base_dir, config, HashSet::new())
+    /// Runtime settings, for example [`RuntimeConfig::from_env`].
+    pub fn config(mut self, config: RuntimeConfig) -> Self {
+        self.config = config;
+        self
     }
 
-    /// [`Self::open_read_only_with_config`] for a pool whose policy names a
-    /// run-backed collection ([`crate::PoolPolicy::run_collection`]).
-    ///
-    /// This is a durable snapshot: it does not read the shared log. A worker
-    /// that must see committed writes uses
-    /// [`Self::open_read_committed_shared_with_run_collection`].
-    ///
-    /// # Errors
-    /// As [`Self::open_read_only_with_config`], and if the run store is
-    /// missing, damaged, or does not match `run`.
-    #[cfg(feature = "multi-reader")]
-    pub fn open_read_only_with_run_collection(
-        base_dir: PathBuf,
-        config: &RuntimeConfig,
-        run: super::RunCollectionConfig,
-    ) -> Result<Self, StorageError> {
-        let store =
-            Self::open_read_only_omitting(base_dir, config, HashSet::from([run.collection_id]))?;
-        store.configure_run_collection(run);
-        store.attach_run_binding(super::runs::RunBinding::open_read_only(
-            &store.base_dir,
-            run,
-        )?);
-        Ok(store)
-    }
-
-    /// [`Self::open_read_only_with_config`] for a pool whose writer keeps
-    /// `omitted_index_collections` out of its index.
-    fn open_read_only_omitting(
-        base_dir: PathBuf,
-        config: &RuntimeConfig,
-        omitted_index_collections: HashSet<[u8; 16]>,
-    ) -> Result<Self, std::io::Error> {
-        config.validate()?;
-        let store = Self::open_with_options_locked(
-            base_dir,
-            config.cache_capacity,
-            config
-                .cache_bytes
-                .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes))),
-            false,
-            None,
-            true,
-            packfile::ChecksumPolicy::Full,
-            true,
-            omitted_index_collections,
-        )?;
-        store.set_stats_enabled(config.stats_enabled);
-        store.set_point_random_mmap(config.point_random_mmap);
-        store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
-        Ok(store)
-    }
-
-    /// Open a packfile storage with explicit compression and checksum
-    /// policies — the advanced durability/performance entry point. See
-    /// [`crate::packfile::ChecksumPolicy`] for what giving up read-time
+    /// See [`packfile::ChecksumPolicy`] for what giving up read-time
     /// verification costs.
-    ///
-    /// # Errors
-    /// Same as [`Self::open`].
-    pub fn open_with_policies(
-        base_dir: PathBuf,
-        compress: bool,
-        checksum_policy: packfile::ChecksumPolicy,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            DEFAULT_CACHE_CAPACITY,
-            true,
-            None,
-            compress,
-            checksum_policy,
-        )
+    pub fn checksum_policy(mut self, policy: packfile::ChecksumPolicy) -> Self {
+        self.checksum_policy = policy;
+        self
     }
 
-    /// Open a writable packfile storage with explicit cache, compression, and
-    /// checksum policies.
-    ///
-    /// `cache_capacity` applies independently to each collection; pass zero
-    /// to disable decoded-node caching entirely.
-    ///
-    /// # Errors
-    /// Same as [`Self::open`].
-    pub fn open_with_cache_and_policies(
-        base_dir: PathBuf,
-        cache_capacity: usize,
-        compress: bool,
-        checksum_policy: packfile::ChecksumPolicy,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            cache_capacity,
-            true,
-            None,
-            compress,
-            checksum_policy,
-        )
+    /// Start a new pack at this size instead of the default ceiling. At most
+    /// [`crate::shard::MAX_SHARD_BYTES`]; only a writer uses it.
+    pub fn max_shard_bytes(mut self, bytes: u64) -> Self {
+        self.max_shard_bytes = Some(bytes);
+        self
     }
 
-    /// Open a packfile storage that rotates shards at `max_shard_bytes`
-    /// instead of the default `~256 MB` ceiling. Intended for benchmarks
-    /// and tests that want many small packs without writing gigabytes of
-    /// data to trigger rotation — see
-    /// [`crate::shard::ShardPool::open_with_max_shard_bytes`].
+    /// The collection the pool's policy keeps in sorted runs
+    /// ([`crate::PoolPolicy::run_collection`]). A reader must name the same one
+    /// as the writer, or the open is refused. Only [`crate::Database`] can
+    /// write such a pool.
+    pub fn run_collection(mut self, run: RunCollectionConfig) -> Self {
+        self.run_collection = Some(run);
+        self
+    }
+}
+
+impl PackfileStorage {
+    /// Open a pool as its writer, with default settings.
     ///
     /// # Errors
-    /// Returns `io::Error` if the base directory cannot be created or
-    /// read, or if `max_shard_bytes` is zero or exceeds
-    /// [`crate::shard::MAX_SHARD_BYTES`].
-    pub fn open_with_max_shard_bytes(
-        base_dir: PathBuf,
-        max_shard_bytes: u64,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            DEFAULT_CACHE_CAPACITY,
-            true,
-            Some(max_shard_bytes),
-            true,
-            packfile::ChecksumPolicy::Full,
-        )
+    /// Returns `io::Error` if the base directory cannot be created or read, or
+    /// if another writer holds it.
+    pub fn open(base_dir: PathBuf) -> Result<Self, std::io::Error> {
+        Self::open_with(base_dir, OpenOptions::default()).map_err(Into::into)
     }
 
-    /// Open a packfile storage as a read-only observer, coexisting with a
-    /// concurrent writer on the same directory (see
-    /// `ShardPool::open_read_only`'s doc for the locking contract).
-    ///
-    /// Intended for inspection tooling (e.g. a `shards`/`collections`/`info` CLI
-    /// command) that needs to run alongside a live writer process without
-    /// either racing its on-disk state or being mistaken for a second
-    /// writer and rejected.
+    /// Open a pool as a read-only observer, with default settings. It coexists
+    /// with a live writer; see [`OpenOptions::read_only`].
     ///
     /// # Errors
-    /// Returns `io::Error` if the directory can't be read, has no shards
-    /// yet, or a writer already holds the exclusive lock.
+    /// Returns `io::Error` if the directory can't be read or has no shards yet.
     pub fn open_read_only(base_dir: PathBuf) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            DEFAULT_CACHE_CAPACITY,
-            false,
-            None,
-            true,
-            packfile::ChecksumPolicy::Full,
-        )
+        Self::open_with(base_dir, OpenOptions::read_only()).map_err(Into::into)
     }
 
-    /// Open a packfile storage as a read-only observer with an explicit
-    /// checksum policy, gating per-lookup CRC verification in `read_at`.
-    /// See [`crate::packfile::ChecksumPolicy`]. Matches a writer opened with
-    /// the same policy.
+    /// Open a pool on its own, outside a [`crate::Database`].
     ///
     /// # Errors
-    /// Same as [`Self::open_read_only`].
-    pub fn open_read_only_with_policies(
-        base_dir: PathBuf,
-        checksum_policy: packfile::ChecksumPolicy,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
-            base_dir,
-            DEFAULT_CACHE_CAPACITY,
-            false,
-            None,
-            true,
+    /// Returns [`StorageError`] for invalid settings, if the directory cannot
+    /// be opened, if another writer holds it, if the runs are missing, damaged
+    /// or not the ones named, or if the WAL is unreadable or has a gap that
+    /// reloading the checkpoint does not close.
+    pub fn open_with(base_dir: PathBuf, options: OpenOptions) -> Result<Self, StorageError> {
+        let OpenOptions {
+            access,
+            config,
             checksum_policy,
-        )
-    }
-
-    /// Open a read-only observer with explicit decoded-node cache and
-    /// checksum policies.
-    ///
-    /// `cache_capacity` applies independently to each collection; pass zero
-    /// to disable decoded-node caching entirely.
-    ///
-    /// # Errors
-    /// Same as [`Self::open_read_only`].
-    pub fn open_read_only_with_cache_and_policies(
-        base_dir: PathBuf,
-        cache_capacity: usize,
-        checksum_policy: packfile::ChecksumPolicy,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(base_dir, cache_capacity, false, None, true, checksum_policy)
-    }
-
-    /// Open a read-only observer with the read-committed journal overlay
-    /// enabled, in one call.
-    ///
-    /// This is the intended constructor for an authoritative read-only worker
-    /// handle. The durable read APIs ([`crate::storage::StorageEngine::get_many`],
-    /// [`Self::get_many_with_refresh`]) deliberately hide a writer's
-    /// unflushed and not-yet-checkpointed mutations, so a worker that must
-    /// observe another process's committed writes has to read through
-    /// [`Self::get_read_committed`] — and that only consults an overlay once
-    /// [`Self::enable_read_journal`] has attached a writer's segment. Pairing
-    /// the two here makes this the only supported way to obtain such a handle,
-    /// so a caller cannot open one that silently falls back to the durable
-    /// API.
-    ///
-    /// `wal_path` is the writer's journal segment. See
-    /// [`Self::enable_read_journal`] for the read-only safety contract and
-    /// [`Self::open_read_only`] for the writer-coexistence contract.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the store cannot be opened read-only (same
-    /// as [`Self::open_read_only`]), or if the segment is unreadable, a
-    /// committed group fails validation, or a coverage gap cannot be resolved
-    /// by reloading the checkpoint (same as [`Self::enable_read_journal`]).
-    pub fn open_read_committed(
-        base_dir: PathBuf,
-        wal_path: impl AsRef<Path>,
-    ) -> Result<Self, StorageError> {
-        let store = Self::open_read_only(base_dir)?;
-        store.enable_read_journal(wal_path)?;
-        Ok(store)
-    }
-
-    /// Open a read-only worker on one pool of a **shared** WAL.
-    ///
-    /// Identical to [`Self::open_read_committed`] except the overlay applies
-    /// only frames tagged with `pool`, so a worker reading the state pool does
-    /// not observe event-DAG or edges mutations that share the same
-    /// segment. `wal_path` is the database root's shared `wal.bin`, not a
-    /// per-pool segment.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the store or journal cannot be opened.
-    #[cfg(feature = "multi-reader")]
-    pub fn open_read_committed_shared(
-        base_dir: PathBuf,
-        wal_path: impl AsRef<Path>,
-        pool: crate::layout::ShardType,
-    ) -> Result<Self, StorageError> {
-        let store = Self::open_read_only(base_dir)?;
-        store.enable_read_journal_shared(wal_path, pool)?;
-        Ok(store)
-    }
-
-    /// Open a read-only worker on one pool of a shared WAL whose policy names a
-    /// run-backed collection ([`crate::PoolPolicy::run_collection`]).
-    ///
-    /// `run` must match the writer's policy. A worker that opens such a pool
-    /// without it is refused, because it would see the collection as empty.
-    ///
-    /// # Errors
-    /// As [`Self::open_read_committed_shared`], and if the run
-    /// store is missing, damaged, or does not match `run`.
-    #[cfg(feature = "multi-reader")]
-    pub fn open_read_committed_shared_with_run_collection(
-        base_dir: PathBuf,
-        wal_path: impl AsRef<Path>,
-        pool: crate::layout::ShardType,
-        config: &RuntimeConfig,
-        run: super::RunCollectionConfig,
-    ) -> Result<Self, StorageError> {
-        // The runs attach before the overlay is built, so the overlay keeps
-        // every log entry these runs do not cover.
-        let store = Self::open_read_only_with_run_collection(base_dir, config, run)?;
-        store.enable_read_journal_shared(wal_path, pool)?;
-        Ok(store)
-    }
-
-    /// Open a packfile storage with a custom per-collection cache capacity.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if the base directory cannot be created or read.
-    pub fn open_with_cache(
-        base_dir: PathBuf,
-        cache_capacity: usize,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
+            max_shard_bytes,
+            run_collection,
+        } = options;
+        config.validate().map_err(std::io::Error::from)?;
+        let writable = access == Access::Write;
+        if writable && run_collection.is_some() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only a Database can write a pool that keeps a collection in sorted runs",
+            )));
+        }
+        let store = Self::open_locked(
             base_dir,
-            cache_capacity,
-            true,
-            None,
-            true,
-            packfile::ChecksumPolicy::Full,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_with_options(
-        base_dir: PathBuf,
-        cache_capacity: usize,
-        writable: bool,
-        max_shard_bytes: Option<u64>,
-        compress: bool,
-        checksum_policy: packfile::ChecksumPolicy,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options_omitting(
-            base_dir,
-            cache_capacity,
+            config.cache_capacity,
+            config
+                .cache_bytes
+                .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes))),
             writable,
             max_shard_bytes,
-            compress,
+            config.compress.unwrap_or(true),
             checksum_policy,
-            HashSet::new(),
-        )
+            true,
+            run_collection.iter().map(|run| run.collection_id).collect(),
+        )?;
+        store.set_stats_enabled(config.stats_enabled);
+        store.set_point_random_mmap(config.point_random_mmap);
+        store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
+        // The runs attach before the overlay is built, so the overlay keeps
+        // every log entry these runs do not cover.
+        if let Some(run) = run_collection {
+            store.configure_run_collection(run);
+            store.attach_run_binding(super::runs::RunBinding::open_read_only(
+                &store.base_dir,
+                run,
+            )?);
+        }
+        if let Access::ReadCommitted { wal, pool } = access {
+            store.enable_read_journal(wal, pool)?;
+        }
+        Ok(store)
     }
 
     /// Read and validate which collections a previous session left out of its
@@ -519,35 +333,6 @@ impl PackfileStorage {
         Ok(())
     }
 
-    /// Open with collections whose packs are authoritative and whose in-memory
-    /// index must not be built. The set is fixed for the handle's lifetime.
-    ///
-    /// This is the derived-run open path: a configured run collection writes
-    /// and retains pack frames, sidecars, and versions while never inserting an
-    /// entry into `collections`/`index.delta`.
-    #[allow(clippy::too_many_arguments)]
-    fn open_with_options_omitting(
-        base_dir: PathBuf,
-        cache_capacity: usize,
-        writable: bool,
-        max_shard_bytes: Option<u64>,
-        compress: bool,
-        checksum_policy: packfile::ChecksumPolicy,
-        omitted_index_collections: HashSet<[u8; 16]>,
-    ) -> Result<Self, std::io::Error> {
-        Self::open_with_options_locked(
-            base_dir,
-            cache_capacity,
-            None,
-            writable,
-            max_shard_bytes,
-            compress,
-            checksum_policy,
-            true,
-            omitted_index_collections,
-        )
-    }
-
     /// Test-only entry point for the derived-run open path.
     #[cfg(test)]
     pub(crate) fn open_with_omitted_index_collections(
@@ -555,13 +340,15 @@ impl PackfileStorage {
         max_shard_bytes: Option<u64>,
         omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Result<Self, std::io::Error> {
-        Self::open_with_options_omitting(
+        Self::open_locked(
             base_dir,
-            DEFAULT_CACHE_CAPACITY,
+            super::DEFAULT_CACHE_CAPACITY,
+            None,
             true,
             max_shard_bytes,
             true,
             packfile::ChecksumPolicy::Full,
+            true,
             omitted_index_collections,
         )
     }
@@ -577,7 +364,7 @@ impl PackfileStorage {
         checksum_policy: packfile::ChecksumPolicy,
         omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Result<Self, std::io::Error> {
-        Self::open_with_options_locked(
+        Self::open_locked(
             base_dir,
             cache_capacity,
             cache_budget,
@@ -592,7 +379,10 @@ impl PackfileStorage {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
-    fn open_with_options_locked(
+    /// Open the pool with the collections in `omitted_index_collections` kept
+    /// out of the in-memory index. Their packs stay authoritative, and the set
+    /// is fixed for the handle's lifetime.
+    fn open_locked(
         base_dir: PathBuf,
         cache_capacity: usize,
         cache_budget: Option<Arc<crate::cache::CacheBudget>>,

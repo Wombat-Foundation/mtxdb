@@ -394,7 +394,7 @@ fn run_benchmark(label: &str, total_events: usize, cache_entries: usize) -> Benc
         .collect();
 
     // ── Write phase ──
-    let store = PackfileStorage::open_with_cache(dir.clone(), cache_entries).unwrap();
+    let store = PackfileStorage::open_with(dir.clone(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: cache_entries, ..mtxdb::RuntimeConfig::default() })).unwrap();
 
     let t_write = Instant::now();
     for i in 0..dag.len() {
@@ -936,7 +936,7 @@ fn run_intent_benchmark(total_events: usize) {
     let dag = DagGenerator::generate(total_events, 0.3, 5);
     let generated_events = dag.len();
 
-    let store = PackfileStorage::open_with_cache(dir.clone(), 2000).unwrap();
+    let store = PackfileStorage::open_with(dir.clone(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 2000, ..mtxdb::RuntimeConfig::default() })).unwrap();
 
     // Write phase: each event's own node, plus its as-of-that-event HAMT
     // root and the L1 bucket it touches. See l1_owner: every event i
@@ -1109,7 +1109,7 @@ fn run_reaction_swarm_benchmark(history_len: usize, swarm_size: usize) {
     // reacted to. Low fork probability: this is about history depth, not
     // fork/join shape (that's what run_intent_benchmark covers).
     let dag = DagGenerator::generate(history_len, 0.02, 50);
-    let store = PackfileStorage::open_with_cache(dir.clone(), 2000).unwrap();
+    let store = PackfileStorage::open_with(dir.clone(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 2000, ..mtxdb::RuntimeConfig::default() })).unwrap();
 
     for i in 0..dag.len() {
         let (id, data) = dag.node_data(i);
@@ -1295,7 +1295,7 @@ fn run_repack_benchmark(total_events: usize, repack_interval: usize) {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
-    let store = PackfileStorage::open_with_cache(dir.clone(), 2000).unwrap();
+    let store = PackfileStorage::open_with(dir.clone(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: 2000, ..mtxdb::RuntimeConfig::default() })).unwrap();
     let collection_id = [0x99; 16];
 
     let mut total_repack_time = std::time::Duration::ZERO;
@@ -1681,7 +1681,7 @@ fn run_read_committed_reload_benchmark(
     drop(journal);
 
     let reader = PackfileStorage::open_read_only(dir.clone()).unwrap();
-    reader.enable_read_journal(&wal).unwrap();
+    reader.enable_read_journal(&wal, mtxdb::ShardType::State).unwrap();
 
     let writer = PackfileStorage::open(dir.clone()).unwrap();
     let (journal, scan) = Journal::open(&wal).unwrap();

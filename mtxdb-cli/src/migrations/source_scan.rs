@@ -33,10 +33,11 @@ pub(crate) fn scan_pool(root: &Path, pool: ShardType) -> anyhow::Result<Collecti
     }
     let runs = homeserver_runs_on_disk(&pool_path)?;
     let store = match runs {
-        Some(runs) => PackfileStorage::open_read_only_with_run_collection(
+        Some(runs) => PackfileStorage::open_with(
             pool_path.clone(),
-            crate::runtime_config(),
-            runs,
+            mtxdb::OpenOptions::read_only()
+                .config(*crate::runtime_config())
+                .run_collection(runs),
         )
         .with_context(|| format!("opening {pool:?} pool of {} read-only", root.display()))?,
         None => PackfileStorage::open_read_only(pool_path.clone())

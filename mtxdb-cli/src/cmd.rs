@@ -931,23 +931,6 @@ fn parse_collection_selectors_for_pool(
     })
 }
 
-/// Parse the `MTXDB_COMPRESS` override for writable opens.
-///
-/// `Ok(None)` means the variable is unset and the pool policies decide.
-fn compression_override() -> anyhow::Result<Option<bool>> {
-    let Ok(value) = std::env::var("MTXDB_COMPRESS") else {
-        return Ok(None);
-    };
-    let compress = match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => true,
-        "0" | "false" | "no" | "off" => false,
-        _ => anyhow::bail!(
-            "MTXDB_COMPRESS must be a boolean (0/1, false/true, no/yes, off/on), got {value:?}"
-        ),
-    };
-    Ok(Some(compress))
-}
-
 /// Open a writable pool with the CLI's resolved runtime config.
 ///
 /// This opens the pool on its own, outside its database, so it cannot keep a
@@ -959,51 +942,27 @@ fn open_pool(dir: PathBuf) -> io::Result<PackfileStorage> {
             "this pool keeps its event-to-state-group map in sorted runs, which this command cannot write to yet",
         ));
     }
-    if let Some(compress) = compression_override()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
-    {
-        let store = PackfileStorage::open_with_cache_and_policies(
-            dir,
-            crate::runtime_config().cache_capacity,
-            compress,
-            mtxdb::packfile::ChecksumPolicy::Full,
-        )?;
-        store.set_point_random_mmap(crate::runtime_config().point_random_mmap);
-        store.set_point_random_mmap_index(crate::runtime_config().ordered_index_point_random_mmap);
-        Ok(store)
-    } else {
-        PackfileStorage::open_with_config(dir, crate::runtime_config())
-    }
+    let options = mtxdb::OpenOptions::default().config(*crate::runtime_config());
+    PackfileStorage::open_with(dir, options).map_err(Into::into)
 }
 
 /// Open a read-only pool with the CLI's resolved runtime config.
 fn open_pool_read_only(dir: PathBuf) -> io::Result<PackfileStorage> {
-    match mtxdb::interop::homeserver_runs_on_disk(&dir)? {
-        Some(runs) => {
-            PackfileStorage::open_read_only_with_run_collection(dir, crate::runtime_config(), runs)
-                .map_err(|error| match error {
-                    mtxdb::storage::StorageError::Io(error) => error,
-                    error => io::Error::other(error.to_string()),
-                })
-        }
-        None => PackfileStorage::open_read_only_with_config(dir, crate::runtime_config()),
+    let mut options = mtxdb::OpenOptions::read_only().config(*crate::runtime_config());
+    if let Some(runs) = mtxdb::interop::homeserver_runs_on_disk(&dir)? {
+        options = options.run_collection(runs);
     }
+    PackfileStorage::open_with(dir, options).map_err(Into::into)
 }
 
 /// Open a shared-WAL database with the Matrix pool policies and CLI runtime
-/// config. `MTXDB_COMPRESS` overrides every pool's compression choice for
-/// controlled format/performance comparisons; unset keeps the Matrix defaults.
+/// config.
 fn open_database(dir: PathBuf) -> anyhow::Result<Database> {
     let mut policies = mtxdb::matrix_pool_policies();
     if dir.is_dir() {
         let state = DatabaseLayout::open_read_only(dir.clone())?.pool_path(ShardType::State);
         policies.for_shard_mut(ShardType::State).run_collection =
             mtxdb::interop::homeserver_runs_on_disk(&state)?;
-    }
-    if let Some(compress) = compression_override()? {
-        for shard in ShardType::ALL {
-            policies.for_shard_mut(shard).compress = compress;
-        }
     }
     Database::open_with_policies_and_config(dir, policies, *crate::runtime_config())
         .map_err(Into::into)
@@ -9832,10 +9791,9 @@ fn cmd_gap_list(
         // Read committed history through the established shared-WAL path. If an
         // existing WAL cannot be opened, fail rather than silently showing only
         // the pack-covered prefix.
-        PackfileStorage::open_read_committed_shared(
+        PackfileStorage::open_with(
             server_info_dir,
-            wal_path,
-            mtxdb::interop::SERVER_INFO_POOL,
+            mtxdb::OpenOptions::read_committed(wal_path, mtxdb::interop::SERVER_INFO_POOL),
         )
         .context("opening the server-info pool through the shared WAL to list gaps")?
     } else {
@@ -17929,14 +17887,8 @@ fn cmd_auth_check(
         let dir = pool_dir(&graph_layout, shard_type)?;
         let wal = graph_layout.shared_wal_path();
         let pool = match mtxdb::interop::homeserver_runs_on_disk(&dir)? {
-            Some(runs) => PackfileStorage::open_read_committed_shared_with_run_collection(
-                dir,
-                wal,
-                shard_type,
-                crate::runtime_config(),
-                runs,
-            ),
-            None => PackfileStorage::open_read_committed_shared(dir, wal, shard_type),
+            Some(runs) => PackfileStorage::open_with(dir, mtxdb::OpenOptions::read_committed(wal, shard_type).config(*crate::runtime_config()).run_collection(runs)),
+            None => PackfileStorage::open_with(dir, mtxdb::OpenOptions::read_committed(wal, shard_type)),
         }
         .with_context(|| {
             format!(

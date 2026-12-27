@@ -2,9 +2,7 @@
 //! `Database` transaction reading its own published-but-not-yet-materialized
 //! writes (always available), and a separate OS process observing a live
 //! writer's committed-but-not-yet-checkpointed data by scanning the segment
-//! read-only. Only the API that attaches another process to a *shared* WAL
-//! (`enable_read_journal_shared` / `open_read_committed_shared`) is gated behind
-//! the `multi-reader` feature (see `Cargo.toml`); the overlay itself is not.
+//! read-only.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -137,10 +135,9 @@ enum ReadRefresh {
 /// `observed_lsn` have a complete commit trailer, so they are committed even
 /// though the writer may not have fsynced or advanced the durable index yet.
 pub(super) struct ReadJournal {
-    /// Pool whose tagged frames this overlay applies, or `None` for a per-pool
-    /// (untagged, version-2) segment. A shared segment interleaves all pools'
-    /// frames, so a pool's reader must apply only frames tagged for it.
-    pool: Option<crate::layout::ShardType>,
+    /// Pool whose frames this overlay applies. The segment interleaves all
+    /// pools' frames.
+    pool: crate::layout::ShardType,
     /// Segment file scanned for committed groups.
     path: PathBuf,
     /// The journal LSN covered by the durable index this reader actually
@@ -297,11 +294,7 @@ impl ReadJournal {
 
     /// Create an unscanned overlay whose durable index covers LSNs through
     /// `covered`. `pool` filters shared-journal entries; `None` accepts all pools.
-    pub(super) fn empty(
-        path: PathBuf,
-        covered: u64,
-        pool: Option<crate::layout::ShardType>,
-    ) -> Self {
+    pub(super) fn empty(path: PathBuf, covered: u64, pool: crate::layout::ShardType) -> Self {
         Self {
             pool,
             path,
@@ -354,7 +347,7 @@ impl ReadJournal {
     /// lost starts above LSN 1 with no such record; then only runs level with
     /// the pack index are known to be complete.
     fn runs_missing_reclaimed(&self, scan: &crate::journal::Scan) -> Option<u64> {
-        let (pool, run_covered) = (self.pool?, self.run_covered?);
+        let (pool, run_covered) = (self.pool, self.run_covered?);
         let recreated = scan.base_lsn > 1 && scan.reclaimed.iter().all(|mark| *mark == 0);
         let needed = if recreated {
             self.index_covered
@@ -770,10 +763,7 @@ impl ReadJournal {
                     if entry.lsn <= self.observed_lsn || entry.lsn <= covered {
                         continue;
                     }
-                    // A shared segment interleaves all pools' frames; apply
-                    // only this pool's. `None` pool is a per-pool segment,
-                    // whose frames are all this store's.
-                    if self.pool.is_some_and(|pool| entry.pool != pool) {
+                    if entry.pool != self.pool {
                         continue;
                     }
                     self.apply_mutation(&entry.mutation, group.last_lsn);
@@ -1069,8 +1059,8 @@ impl PackfileStorage {
             // A pool whose index was never saved has no checkpoint to load, but the
             // log can already have been reclaimed for the other pools' writes. It
             // lost nothing if the log says so, which is checked with the scan below.
-            let unsaved_pool = overlay.pool.filter(|_| self.index_never_saved());
-            if unsaved_pool.is_none() && !self.reload_index_from_checkpoint() {
+            let unsaved_pool = self.index_never_saved();
+            if !unsaved_pool && !self.reload_index_from_checkpoint() {
                 reload_failed = true;
                 drop(guard);
                 let delay_ms = 1_u64
@@ -1087,25 +1077,25 @@ impl PackfileStorage {
             // load. On a shared segment a base jump beyond that checkpoint is
             // made up of other pools' reclaimed frames, which this pool never
             // needs, so accept it once the loaded checkpoint is at least this
-            // pool's latest durable coverage. A per-pool segment holds only
-            // this store's frames, so it stays fail-closed.
-            let accept_reclaimed_prefix =
-                overlay.pool.is_some() && index_covered >= Self::read_journal_lsn(&self.base_dir);
+            // pool's latest durable coverage.
+            let accept_reclaimed_prefix = index_covered >= Self::read_journal_lsn(&self.base_dir);
             // Rebuild immediately while still holding the guard: returning the
             // guard only once the overlay is applied keeps another reader from
             // observing the just-cleared state.
             // Count the full rescan this reload triggers; it is usually the
             // most expensive one, and it bypasses `refresh_worker_overlay`.
             let scanned_before = overlay.scanned_bytes;
+            let pool = overlay.pool;
             let result = overlay.refresh_checked(accept_reclaimed_prefix, |scan| {
                 Self::read_journal_lsn(&self.base_dir) <= index_covered
-                    && unsaved_pool.is_none_or(|pool| {
+                    // The log says how much of this pool it dropped. Anything
+                    // past the loaded index would be missing from both.
+                    && scan.reclaimed[pool.index()] <= index_covered
+                    && (!unsaved_pool
                         // A log which records nothing for any pool may replace a lost
                         // one, so it does not show that this pool is complete.
-                        scan.reclaimed[pool.index()] == 0
-                            && scan.reclaimed.iter().any(|mark| *mark != 0)
-                            && self.index_never_saved()
-                    })
+                        || (scan.reclaimed.iter().any(|mark| *mark != 0)
+                            && self.index_never_saved()))
             });
             self.read_refresh_bytes.fetch_add(
                 overlay.scanned_bytes.saturating_sub(scanned_before),
@@ -1117,7 +1107,7 @@ impl PackfileStorage {
                 return Ok(guard);
             }
             // The writer may be saving this pool's first index right now.
-            reload_failed |= unsaved_pool.is_some();
+            reload_failed |= unsaved_pool;
             drop(guard);
             if attempt.saturating_add(1) < RELOAD_ATTEMPTS {
                 let delay_ms = 1_u64
@@ -1151,7 +1141,8 @@ impl PackfileStorage {
 
     /// Enable a read-only journal overlay for the read-committed API.
     ///
-    /// `path` is a writer's journal segment. The overlay is built with
+    /// `path` is the database root's `wal.bin`, and `pool` the pool this handle
+    /// reads; the other pools' records are skipped. The overlay is built with
     /// [`Journal::scan_read_only`], which never creates, repairs, or locks the
     /// segment, so this is safe from a read-only worker process. The durable
     /// read API ([`crate::storage::StorageEngine::get_many`], [`Self::get_many_with_refresh`])
@@ -1165,24 +1156,9 @@ impl PackfileStorage {
     pub fn enable_read_journal(
         &self,
         path: impl AsRef<std::path::Path>,
-    ) -> Result<(), StorageError> {
-        self.enable_read_journal_inner(path, None)
-    }
-
-    /// Like [`Self::enable_read_journal`], but for a shared, pool-tagged
-    /// segment: the overlay applies only frames tagged with `pool`, so a
-    /// worker reading one pool of a shared WAL does not observe the other
-    /// pools' mutations.
-    ///
-    /// # Errors
-    /// Same as [`Self::enable_read_journal`].
-    #[cfg(feature = "multi-reader")]
-    pub fn enable_read_journal_shared(
-        &self,
-        path: impl AsRef<std::path::Path>,
         pool: crate::layout::ShardType,
     ) -> Result<(), StorageError> {
-        self.enable_read_journal_inner(path, Some(pool))
+        self.enable_read_journal_inner(path, pool)
     }
 
     /// Enable the in-process overlay a writer's own pool uses while a published
@@ -1229,16 +1205,14 @@ impl PackfileStorage {
         // the whole segment from the checkpoint. A reclaimed or replaced
         // segment fails the length and fingerprint checks and rebuilds.
         let mut overlay = match self.parked_transaction_overlay.lock().take() {
-            Some(mut previous)
-                if previous.pool == Some(pool) && previous.path.as_path() == path =>
-            {
+            Some(mut previous) if previous.pool == pool && previous.path.as_path() == path => {
                 previous.puts.clear();
                 previous.removes.clear();
                 previous.delete_lsn.clear();
                 previous.covered = covered;
                 previous
             }
-            _ => ReadJournal::empty(path.to_path_buf(), covered, Some(pool)),
+            _ => ReadJournal::empty(path.to_path_buf(), covered, pool),
         };
         // The writer's index already holds everything it applied, so accept a
         // reclaimed prefix instead of treating it as a gap. A fresh overlay has
@@ -1295,7 +1269,7 @@ impl PackfileStorage {
     fn enable_read_journal_inner(
         &self,
         path: impl AsRef<std::path::Path>,
-        pool: Option<crate::layout::ShardType>,
+        pool: crate::layout::ShardType,
     ) -> Result<(), StorageError> {
         // Bind the overlay to the coverage of the index this handle loaded, not
         // whatever `journal.lsn` says now: a concurrent checkpoint may already

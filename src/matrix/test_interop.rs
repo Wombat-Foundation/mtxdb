@@ -375,7 +375,6 @@ fn a_state_group_refcount_names_its_group() {
     assert!(decode_state_group_refcount(7, &[]).is_err());
 }
 
-#[cfg(feature = "multi-reader")]
 #[test]
 fn a_snapshot_open_reads_the_homeserver_runs() {
     let dir = std::env::temp_dir().join(format!("mtxdb-homeserver-runs-{}", std::process::id()));
@@ -398,9 +397,18 @@ fn a_snapshot_open_reads_the_homeserver_runs() {
 
     assert_eq!(homeserver_runs_on_disk(&state).unwrap(), Some(runs));
     let config = crate::RuntimeConfig::default();
-    assert!(crate::PackfileStorage::open_read_only_with_config(state.clone(), &config).is_err());
-    let store =
-        crate::PackfileStorage::open_read_only_with_run_collection(state, &config, runs).unwrap();
+    assert!(crate::PackfileStorage::open_with(
+        state.clone(),
+        crate::OpenOptions::read_only().config(config)
+    )
+    .is_err());
+    let store = crate::PackfileStorage::open_with(
+        state,
+        crate::OpenOptions::read_only()
+            .config(config)
+            .run_collection(runs),
+    )
+    .unwrap();
     let found = store
         .get_read_committed(&runs.collection_id, &[key])
         .unwrap();

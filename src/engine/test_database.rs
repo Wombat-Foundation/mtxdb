@@ -59,14 +59,20 @@ fn point_mapping_config_reaches_database_and_standalone_pools() {
         drop(database);
 
         let standalone = root.join("standalone");
-        let writer = PackfileStorage::open_with_config(standalone.clone(), &config).unwrap();
+        let writer = PackfileStorage::open_with(
+            standalone.clone(),
+            crate::OpenOptions::default().config(config),
+        )
+        .unwrap();
         assert_eq!(writer.read_plan_policy().point_random_mmap, point_enabled);
         assert_eq!(
             writer.read_plan_policy().point_random_mmap_index,
             index_enabled
         );
         drop(writer);
-        let reader = PackfileStorage::open_read_only_with_config(standalone, &config).unwrap();
+        let reader =
+            PackfileStorage::open_with(standalone, crate::OpenOptions::read_only().config(config))
+                .unwrap();
         assert_eq!(reader.read_plan_policy().point_random_mmap, point_enabled);
         assert_eq!(
             reader.read_plan_policy().point_random_mmap_index,
@@ -4358,16 +4364,14 @@ fn a_read_only_open_of_an_absent_pool_is_empty_and_creates_nothing() {
 /// pool's data once the writer creates it: first through the shared WAL, then
 /// after the writer's sync has made packs and a checkpoint.
 #[test]
-#[cfg(feature = "multi-reader")]
 fn a_reader_opened_before_a_pool_exists_sees_its_first_writes() {
     let root = test_root("reader-before-pool");
     let database = Database::open(root.clone()).unwrap();
     let pool_dir = database.layout().pool_path(ShardType::State);
     assert!(!pool_dir.exists());
-    let reader = PackfileStorage::open_read_committed_shared(
+    let reader = PackfileStorage::open_with(
         pool_dir.clone(),
-        database.layout().shared_wal_path(),
-        ShardType::State,
+        crate::OpenOptions::read_committed(database.layout().shared_wal_path(), ShardType::State),
     )
     .unwrap();
     assert!(!pool_dir.exists(), "a reader must not create the pool");
@@ -4410,15 +4414,16 @@ fn a_reader_opened_before_a_pool_exists_sees_its_first_writes() {
 /// a reader must still open it, and see its first writes before and after they leave
 /// the log.
 #[test]
-#[cfg(feature = "multi-reader")]
 fn a_reader_of_a_pool_without_an_index_accepts_a_log_reclaimed_for_another() {
     let root = test_root("reader-unsaved-pool-reclaimed-log");
     let database = Database::open(root.clone()).unwrap();
     let open_reader = || {
-        PackfileStorage::open_read_committed_shared(
+        PackfileStorage::open_with(
             database.layout().pool_path(ShardType::EventDag),
-            database.layout().shared_wal_path(),
-            ShardType::EventDag,
+            crate::OpenOptions::read_committed(
+                database.layout().shared_wal_path(),
+                ShardType::EventDag,
+            ),
         )
     };
     let collection = [4_u8; 16];
@@ -4468,7 +4473,6 @@ fn a_reader_of_a_pool_without_an_index_accepts_a_log_reclaimed_for_another() {
 /// what it reclaimed for each pool, so a reader must refuse rather than say that the
 /// pool is empty.
 #[test]
-#[cfg(feature = "multi-reader")]
 fn a_reader_refuses_a_pool_which_lost_its_files() {
     let root = test_root("reader-lost-pool");
     let database = Database::open(root.clone()).unwrap();
@@ -4487,10 +4491,9 @@ fn a_reader_refuses_a_pool_which_lost_its_files() {
 
     std::fs::remove_dir_all(&pool_dir).unwrap();
     for label in ["missing directory", "empty directory"] {
-        let opened = PackfileStorage::open_read_committed_shared(
+        let opened = PackfileStorage::open_with(
             pool_dir.clone(),
-            wal.clone(),
-            ShardType::EventDag,
+            crate::OpenOptions::read_committed(wal.clone(), ShardType::EventDag),
         );
         match opened {
             Ok(_) => panic!("{label}: a lost pool was opened as an empty one"),
@@ -4752,7 +4755,6 @@ fn a_miss_after_a_sync_does_not_refresh_the_collection() {
 /// beside it keeps it on, so a miss still finds what the writer has committed
 /// and synced since the worker's last look.
 #[test]
-#[cfg(feature = "multi-reader")]
 fn a_read_only_worker_still_refreshes_on_a_miss_while_the_writer_does_not() {
     let root = test_root("reader-refresh-on-miss");
     let database = Database::open(root.clone()).unwrap();
@@ -7616,7 +7618,6 @@ fn an_unpublished_retry_reports_that_nothing_was_written() {
 /// Once a writer's runs have failed, the log is reclaimed without them. A
 /// worker must refuse that collection rather than report its keys missing,
 /// keep serving the pool's others, and recover when the writer rebuilds.
-#[cfg(feature = "multi-reader")]
 #[test]
 fn a_worker_refuses_runs_the_log_has_outlived_until_they_are_rebuilt() {
     use crate::storage::StorageError;
@@ -7636,15 +7637,13 @@ fn a_worker_refuses_runs_the_log_has_outlived_until_they_are_rebuilt() {
     commit_run_puts(&db, collection, &[(1, b"11111111")]);
     let pool = db.pool(ShardType::State);
     pool.sync_all().unwrap();
-    let worker = PackfileStorage::open_read_committed_shared_with_run_collection(
+    let worker = PackfileStorage::open_with(
         db.layout().pool_path(ShardType::State),
-        db.layout().shared_wal_path(),
-        ShardType::State,
-        &RuntimeConfig::default(),
-        crate::packfile::storage::RunCollectionConfig {
-            collection_id: collection,
-            value_len: 8,
-        },
+        crate::OpenOptions::read_committed(db.layout().shared_wal_path(), ShardType::State)
+            .run_collection(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
     )
     .unwrap();
     let read = |collection: &[u8; 16], id: u8| {
@@ -7694,7 +7693,6 @@ fn a_worker_refuses_runs_the_log_has_outlived_until_they_are_rebuilt() {
 
 /// With the log gone, runs behind the packs cannot be completed. A worker must
 /// say so until a writer has rebuilt them, both with no log and with a new one.
-#[cfg(feature = "multi-reader")]
 #[test]
 fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
     use crate::storage::StorageError;
@@ -7729,12 +7727,9 @@ fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
     assert!(covered < packs, "runs {covered} must lag packs {packs}");
 
     let open_worker = || {
-        PackfileStorage::open_read_committed_shared_with_run_collection(
+        PackfileStorage::open_with(
             pool_dir.clone(),
-            &wal,
-            ShardType::State,
-            &RuntimeConfig::default(),
-            config,
+            crate::OpenOptions::read_committed(&wal, ShardType::State).run_collection(config),
         )
         .unwrap()
     };
@@ -7803,7 +7798,6 @@ fn a_worker_refuses_lagging_runs_when_the_log_is_lost() {
 
 /// A rebuilt run directory restarts at manifest generation 1. A worker holding
 /// the old generation-1 manifest must notice the different manifest and reload.
-#[cfg(feature = "multi-reader")]
 #[test]
 fn a_worker_recovers_when_a_rebuilt_run_dir_restarts_at_generation_one() {
     use crate::storage::StorageError;
@@ -7819,12 +7813,9 @@ fn a_worker_recovers_when_a_rebuilt_run_dir_restarts_at_generation_one() {
     let pool_dir = db.layout().pool_path(ShardType::State);
     let wal = db.layout().shared_wal_path();
     let open_worker = || {
-        PackfileStorage::open_read_committed_shared_with_run_collection(
+        PackfileStorage::open_with(
             pool_dir.clone(),
-            &wal,
-            ShardType::State,
-            &RuntimeConfig::default(),
-            config,
+            crate::OpenOptions::read_committed(&wal, ShardType::State).run_collection(config),
         )
         .unwrap()
     };
@@ -7886,7 +7877,13 @@ fn check_power_cuts_around_a_delete(name: &str, delete: fn(&Database, [u8; 16]))
     let root = test_root(name);
     let wal = root.join("wal.bin");
     let collection = [0x73_u8; 16];
-    let db = Database::open(root.clone()).unwrap();
+    // The test captures specific sync boundaries; a maintenance sync would
+    // change the simulated power cut on a slow machine.
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
     let put = |id: u8| {
         let txn = db.begin_transaction();
         txn.put(ShardType::EventDag, collection, node(id), &data(b"record"))
@@ -8038,7 +8035,14 @@ fn crash_after_recreating(
     let collection = [0x73_u8; 16];
     let root = test_root(name);
     let wal = root.join("wal.bin");
-    let db = Database::open(root.clone()).unwrap();
+    // This matrix controls exactly which writes are durable at the crash.
+    // Background maintenance would otherwise change the crash point during
+    // a slow test run.
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
     let put = |collection: [u8; 16], id: u8| {
         let txn = db.begin_transaction();
         txn.put(ShardType::EventDag, collection, node(id), &data(b"record"))
@@ -8151,12 +8155,10 @@ fn check_recreate_crashes(name: &str, delete: fn(&Database, [u8; 16])) {
                     &[&[], &[3]],
                 );
             }
-            #[cfg(feature = "multi-reader")]
             {
-                let worker = PackfileStorage::open_read_committed_shared(
+                let worker = PackfileStorage::open_with(
                     pool,
-                    image.join("wal.bin"),
-                    ShardType::EventDag,
+                    crate::OpenOptions::read_committed(image.join("wal.bin"), ShardType::EventDag),
                 )
                 .unwrap();
                 check(
@@ -8333,17 +8335,14 @@ fn a_crash_after_recreating_a_run_backed_collection_hides_deleted_records() {
                 ));
             }
         };
-        #[cfg(feature = "multi-reader")]
         {
-            let worker = PackfileStorage::open_read_committed_shared_with_run_collection(
+            let worker = PackfileStorage::open_with(
                 image.join("mtpl-state"),
-                image.join("wal.bin"),
-                ShardType::State,
-                &RuntimeConfig::default(),
-                crate::packfile::storage::RunCollectionConfig {
-                    collection_id: collection,
-                    value_len: 8,
-                },
+                crate::OpenOptions::read_committed(image.join("wal.bin"), ShardType::State)
+                    .run_collection(crate::packfile::storage::RunCollectionConfig {
+                        collection_id: collection,
+                        value_len: 8,
+                    }),
             )
             .unwrap();
             check("worker", &|id| {

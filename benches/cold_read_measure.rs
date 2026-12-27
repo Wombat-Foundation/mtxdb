@@ -201,11 +201,7 @@ fn measure_pack(
                 } else {
                     let layout = DatabaseLayout::open(root.to_path_buf()).expect("layout");
                     let pool_dir = layout.pool_path(ShardType::State);
-                    let store = PackfileStorage::open_read_committed_shared(
-                        pool_dir,
-                        layout.shared_wal_path(),
-                        ShardType::State,
-                    )
+                    let store = PackfileStorage::open_with(pool_dir, mtxdb::OpenOptions::read_committed(layout.shared_wal_path(), ShardType::State))
                     .expect("worker open");
                     store.set_point_random_mmap(policy_name == "on");
                     evict_dir(root);

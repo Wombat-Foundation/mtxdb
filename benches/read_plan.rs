@@ -329,12 +329,7 @@ const BENCH_CACHE_CAPACITY: usize = 100_000;
 /// reflects the rest of the write path.
 fn open_for_ingest(dir: std::path::PathBuf) -> PackfileStorage {
     let compress_off = std::env::var("MTXDB_BENCH_COMPRESS").as_deref() == Ok("0");
-    let store = PackfileStorage::open_with_cache_and_policies(
-        dir,
-        BENCH_CACHE_CAPACITY,
-        !compress_off,
-        mtxdb::packfile::ChecksumPolicy::Full,
-    )
+    let store = PackfileStorage::open_with(dir, mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: BENCH_CACHE_CAPACITY, compress: Some(!compress_off), ..mtxdb::RuntimeConfig::default() }))
     .unwrap();
     // `MTXDB_READ_PLAN_APPEND=buffered` batches a shard's frames into one
     // positioned write per ~1 MiB instead of one `pwrite` per record (the

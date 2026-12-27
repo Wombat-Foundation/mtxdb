@@ -341,19 +341,17 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
     assert!(snapshot(&source) == before, "migration modified the source");
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
-    let dag = PackfileStorage::open_read_committed_shared(
+    let dag = PackfileStorage::open_with(
         layout.pool_path(ShardType::EventDag),
-        layout.shared_wal_path(),
-        ShardType::EventDag,
+        mtxdb::OpenOptions::read_committed(layout.shared_wal_path(), ShardType::EventDag),
     )
     .unwrap();
     let runs = mtxdb::interop::event_state_group_runs();
-    let state = PackfileStorage::open_read_committed_shared_with_run_collection(
+    let state = PackfileStorage::open_with(
         layout.pool_path(ShardType::State),
-        layout.shared_wal_path(),
-        ShardType::State,
-        crate::runtime_config(),
-        runs,
+        mtxdb::OpenOptions::read_committed(layout.shared_wal_path(), ShardType::State)
+            .config(*crate::runtime_config())
+            .run_collection(runs),
     )
     .unwrap();
 
@@ -573,12 +571,11 @@ fn migrate_converts_state_roots_auth_and_room_index() {
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
     let runs = mtxdb::interop::event_state_group_runs();
-    let state = PackfileStorage::open_read_committed_shared_with_run_collection(
+    let state = PackfileStorage::open_with(
         layout.pool_path(ShardType::State),
-        layout.shared_wal_path(),
-        ShardType::State,
-        crate::runtime_config(),
-        runs,
+        mtxdb::OpenOptions::read_committed(layout.shared_wal_path(), ShardType::State)
+            .config(*crate::runtime_config())
+            .run_collection(runs),
     )
     .unwrap();
     assert_eq!(

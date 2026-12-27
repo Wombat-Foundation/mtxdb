@@ -277,22 +277,13 @@ fn mtxdb_open(dir: &std::path::Path) -> PackfileStorage {
     // so it opts into the buffered append policy: frames accumulate for one
     // positioned write per ~1 MiB instead of one per record.
     let policy = mtxdb::shard::AppendPolicy::buffered();
-    PackfileStorage::open_with_cache_and_policies(
-        dir.to_path_buf(),
-        cache_capacity,
-        !compress_off,
-        checksum,
-    )
+    PackfileStorage::open_with(dir.to_path_buf(), mtxdb::OpenOptions::default().config(mtxdb::RuntimeConfig { cache_capacity: cache_capacity, compress: Some(!compress_off), ..mtxdb::RuntimeConfig::default() }).checksum_policy(checksum))
     .unwrap()
     .with_append_policy(policy)
 }
 
 fn mtxdb_open_read_only(dir: &std::path::Path) -> PackfileStorage {
-    PackfileStorage::open_read_only_with_cache_and_policies(
-        dir.to_path_buf(),
-        cache_capacity_from_env(),
-        checksum_policy_from_env(),
-    )
+    PackfileStorage::open_with(dir.to_path_buf(), mtxdb::OpenOptions::read_only().config(mtxdb::RuntimeConfig { cache_capacity: cache_capacity_from_env(), ..mtxdb::RuntimeConfig::default() }).checksum_policy(checksum_policy_from_env()))
     .unwrap()
 }
 

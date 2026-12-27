@@ -533,7 +533,11 @@ fn a_removal_mutation_round_trips_through_the_journal() {
 // ---------------------------------------------------------------- repack ---
 
 fn open_small(dir: &Path) -> PackfileStorage {
-    PackfileStorage::open_with_max_shard_bytes(dir.to_path_buf(), 48 * 1024).unwrap()
+    PackfileStorage::open_with(
+        dir.to_path_buf(),
+        crate::OpenOptions::default().max_shard_bytes(48 * 1024),
+    )
+    .unwrap()
 }
 
 fn filler_id(index: u32) -> NodeId {
