@@ -148,3 +148,62 @@ fn a_batched_delete_and_recreate_keeps_only_the_new_generation() {
     drop(snapshot);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A later pool can fail after an earlier pool's batched ledger is durable.
+/// Reopening must replay the whole published group, not expose half a delete.
+#[test]
+fn a_later_pool_ledger_failure_recovers_all_transaction_deletes() {
+    let root = test_root("cross-pool-failure");
+    let state_collection = [0x66; 16];
+    let event_collection = [0x67; 16];
+    let node = [1; 16];
+    let db = Database::open(root.clone()).unwrap();
+    for (pool, collection) in [
+        (ShardType::State, state_collection),
+        (ShardType::EventDag, event_collection),
+    ] {
+        db.pool(pool)
+            .put(
+                &collection,
+                &node,
+                &NodeData::new(bytes::Bytes::from_static(b"old")),
+            )
+            .unwrap();
+        db.pool(pool).sync_all().unwrap();
+    }
+
+    let event_dir = root.join("mtpl-event");
+    crate::shard::fail_directory_sync_after(&event_dir, 0);
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::State, state_collection)
+        .unwrap();
+    txn.delete_collection(ShardType::EventDag, event_collection)
+        .unwrap();
+    let result = txn.commit();
+    crate::shard::clear_directory_sync_failure(&event_dir);
+    assert!(result.is_err(), "the second pool's ledger write must fail");
+    assert!(db.coordinator().apply_failure().is_some());
+    let state_ledger = std::fs::read(root.join("mtpl-state/deleted.collections")).unwrap();
+    assert!(
+        state_ledger
+            .chunks_exact(16)
+            .any(|id| id == state_collection),
+        "the first pool's ledger must have been written before the failure"
+    );
+    drop(txn);
+    drop(db);
+
+    let reopened = Database::open(root.clone()).unwrap();
+    for (pool, collection) in [
+        (ShardType::State, state_collection),
+        (ShardType::EventDag, event_collection),
+    ] {
+        assert!(reopened
+            .pool(pool)
+            .get(&collection, &node)
+            .unwrap()
+            .is_none());
+    }
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
