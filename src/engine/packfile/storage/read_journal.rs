@@ -933,11 +933,11 @@ impl PackfileStorage {
         // After the packs, so the floors and the pack set they apply to describe
         // the same durable moment. Collections without an index are read from
         // the packs under this table, so it must move with the checkpoint.
-        if self.reload_lifecycle_from_disk().is_err() {
+        if self.lifecycle.reload_reader().is_err() {
             self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let deleted_collections = crate::lifecycle::deleted_ids(&self.lifecycle.lock());
+        let deleted_collections = self.lifecycle.deleted_ids();
         let mut timings = OpenTimings::default();
         let Some((scan_out, collection_order, _delta_state, checkpoint_covered)) =
             Self::checkpoint_scan_out(
@@ -967,14 +967,13 @@ impl PackfileStorage {
         // a manifest.
         for binding in self.run_bindings.read().values() {
             if deleted_collections.contains(&binding.collection_id()) {
-                binding.set_deleted(true);
+                binding.hide_until_reload();
                 continue;
             }
             if binding.reload().is_err() {
                 self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            binding.set_deleted(false);
         }
         {
             let mut tables = self.index_tables.write();

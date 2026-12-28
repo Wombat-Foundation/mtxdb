@@ -2143,10 +2143,22 @@ fn lock_holder_info_parses_markers_and_rejects_garbage() {
 /// numbered from the floor, or a recreated collection's data would be ignored.
 #[test]
 fn a_collection_floor_above_every_pack_numbers_new_packs_from_it() {
-    let pool = ShardPool::open(test_dir("floor_above_packs")).unwrap();
+    let dir = test_dir("floor_above_packs");
+    let pool = ShardPool::open(dir.clone()).unwrap();
     let record = test_record(1, 1, b"payload");
     pool.put_record(&record).unwrap();
-    pool.set_collection_floor(&record.collection_id, 100);
+    let lifecycle = Arc::new(crate::lifecycle::PoolLifecycle::new(
+        dir,
+        true,
+        std::collections::HashMap::from([(
+            record.collection_id,
+            crate::lifecycle::LifecycleEntry {
+                floor_seq: 100,
+                state: crate::lifecycle::LifecycleState::Live,
+            },
+        )]),
+    ));
+    pool.attach_lifecycle(lifecycle);
     let (slot, _offset) = pool.put_record(&record).unwrap();
     assert!(pool.get_shard(slot).unwrap().creation_seq >= 100);
 }

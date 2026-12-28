@@ -1913,14 +1913,6 @@ impl Iterator for CollectionScan<'_> {
 /// Index tables that must advance together when a reader reloads a checkpoint.
 /// Individual table guards are mapped from this shared lock, so a reload's
 /// replacement is indivisible with respect to every table lookup.
-/// `(file_length, mtime_secs, parsed_table)` for the lifecycle cache.
-type LifecycleCache = Option<(LedgerStamp, crate::lifecycle::LifecycleMap)>;
-
-/// Identifies one version of the ledger file: length, modification time and, on
-/// Unix, inode. Each rewrite renames a new file into place, and two deletion
-/// sets of the same length can be written within one second.
-type LedgerStamp = (u64, Option<std::time::SystemTime>, u64);
-
 struct IndexTables {
     collections: HashMap<[u8; 16], ArcSwap<CollectionGeneration>>,
     collection_order: Vec<[u8; 16]>,
@@ -2083,21 +2075,9 @@ pub struct PackfileStorage {
     /// touch it (their `put_mutex` already gates them), so the shrink-latency
     /// property the epoch-handoff window exists to protect is untouched.
     collection_creation: parking_lot::RwLock<()>,
-    /// In-memory copy of the collection lifecycle file, seeded at `open()` from
-    /// disk. Guards both the table and the read-modify-write of the backing
-    /// file, so a plain membership check (the common case: most collections
-    /// have no lifecycle entry) never touches disk. Collection locks protect a
-    /// collection's lifecycle, but distinct collections may be recreated or
-    /// deleted concurrently, hence the separate lock here.
-    lifecycle: parking_lot::Mutex<crate::lifecycle::LifecycleMap>,
-    /// Cache of the lifecycle file: `(length, mtime, inode) -> parsed table`.
-    /// Readers call `refresh_collection` on misses, which reparsed the file each
-    /// time until the writer deleted or re-created a collection (changing the
-    /// file). Cached by file metadata to handle concurrent changes.
-    lifecycle_cache: parking_lot::Mutex<LifecycleCache>,
-    /// Set when a delete changes the in-memory lifecycle table before its
-    /// atomic rewrite. Flushed once after a logged group finishes applying.
-    lifecycle_dirty: AtomicBool,
+    /// Shared lifecycle table. Shards, run bindings, and this handle all read
+    /// floors and deleted markers from this one copy.
+    lifecycle: Arc<crate::lifecycle::PoolLifecycle>,
     live_roots: RwLock<HashMap<[u8; 16], Vec<NodeId>>>,
     cache_capacity: usize,
     /// Shared process/database byte budget for decoded node payloads.
@@ -2814,7 +2794,7 @@ impl PackfileStorage {
     pub(crate) fn attach_run_binding(&self, binding: RunBinding) -> u64 {
         let floor = binding.delete_floor_lsn();
         let collection_id = binding.collection_id();
-        binding.set_deleted(self.is_deleted_collection(&collection_id));
+        binding.attach_lifecycle(Arc::clone(&self.lifecycle));
         self.run_bindings
             .write()
             .insert(collection_id, Arc::new(binding));
@@ -3395,10 +3375,7 @@ impl PackfileStorage {
     }
 
     fn collection_generation_floor(&self, collection_id: &[u8; 16]) -> Option<u32> {
-        self.lifecycle
-            .lock()
-            .get(collection_id)
-            .map(|entry| entry.floor_seq)
+        self.lifecycle.floor(collection_id)
     }
 
     /// Scan every open shard once and build deduplicated record maps for the
@@ -3410,12 +3387,6 @@ impl PackfileStorage {
         collection_ids: &[[u8; 16]],
     ) -> Result<BatchRepackRecordMaps, StorageError> {
         let wanted: HashSet<[u8; 16]> = collection_ids.iter().copied().collect();
-        let generation_fences: HashMap<[u8; 16], u32> = self
-            .lifecycle
-            .lock()
-            .iter()
-            .map(|(collection_id, entry)| (*collection_id, entry.floor_seq))
-            .collect();
         let mut maps: BatchRepackRecordMaps = wanted
             .iter()
             .copied()
@@ -3429,9 +3400,10 @@ impl PackfileStorage {
                 )
             })? {
                 if wanted.contains(&entry.collection_id) {
-                    if generation_fences
-                        .get(&entry.collection_id)
-                        .is_some_and(|floor| shard.creation_seq < *floor)
+                    if self
+                        .lifecycle
+                        .floor(&entry.collection_id)
+                        .is_some_and(|floor| shard.creation_seq < floor)
                     {
                         continue;
                     }
@@ -3513,40 +3485,6 @@ impl PackfileStorage {
         crate::lifecycle::path(base_dir)
     }
 
-    fn persist_lifecycle_table(
-        &self,
-        guard: &mut crate::lifecycle::LifecycleMap,
-        next: crate::lifecycle::LifecycleMap,
-    ) -> Result<(), StorageError> {
-        self.ensure_writable()?;
-        crate::lifecycle::write_atomic(&self.base_dir, &next)?;
-        *guard = next;
-        self.lifecycle_dirty.store(false, Ordering::Release);
-        *self.lifecycle_cache.lock() = None;
-        Ok(())
-    }
-
-    fn set_lifecycle_entry(
-        &self,
-        collection_id: &[u8; 16],
-        entry: crate::lifecycle::LifecycleEntry,
-    ) -> Result<(), StorageError> {
-        let mut lifecycle = self.lifecycle.lock();
-        let mut next = lifecycle.clone();
-        next.insert(*collection_id, entry);
-        // Hold the lock across the fallible write so a failure cannot leave
-        // memory claiming a transition that disk never received, or a
-        // concurrent writer racing a stale snapshot.
-        self.persist_lifecycle_table(&mut lifecycle, next)?;
-        drop(lifecycle);
-        self.shards
-            .set_collection_floor(collection_id, entry.floor_seq);
-        if let Some(binding) = self.run_binding(collection_id) {
-            binding.set_deleted(entry.state == crate::lifecycle::LifecycleState::Deleted);
-        }
-        Ok(())
-    }
-
     /// Give a writable pool with no history its empty lifecycle file. A pool
     /// with history but no lifecycle file is refused, and a read-only handle
     /// cannot create one. Used when creating a store that must initialize every
@@ -3563,66 +3501,6 @@ impl PackfileStorage {
             )));
         }
         crate::shard::create_pool_dir(&self.base_dir).map_err(StorageError::Io)
-    }
-
-    fn load_lifecycle_cached(&self) -> Result<crate::lifecycle::LifecycleMap, StorageError> {
-        let path = Self::lifecycle_path(&self.base_dir);
-        let mut retried = false;
-        let metadata = loop {
-            match std::fs::metadata(&path) {
-                Ok(metadata) => break metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    *self.lifecycle_cache.lock() = None;
-                    // A reader can be attached to a pool nothing has written yet.
-                    // With history, a missing lifecycle file was lost. A writer
-                    // racing initialization may create it just before its first
-                    // history file, so re-check once before refusing.
-                    if !crate::shard::pool_has_history(&self.base_dir).map_err(StorageError::Io)? {
-                        return Ok(HashMap::new());
-                    }
-                    if !retried {
-                        retried = true;
-                        continue;
-                    }
-                    return Err(StorageError::Corrupt(crate::lifecycle::missing_message(
-                        &path,
-                    )));
-                }
-                Err(error) => return Err(StorageError::Io(error)),
-            }
-        };
-        #[cfg(unix)]
-        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
-        #[cfg(not(unix))]
-        let inode = 0;
-        let stamp: LedgerStamp = (metadata.len(), metadata.modified().ok(), inode);
-        {
-            let cache = self.lifecycle_cache.lock();
-            if let Some((cached_stamp, cached_table)) = cache.as_ref() {
-                if *cached_stamp == stamp {
-                    return Ok(cached_table.clone());
-                }
-            }
-        }
-        let Some(table) = crate::lifecycle::load(&self.base_dir)? else {
-            return Err(StorageError::Corrupt(crate::lifecycle::missing_message(
-                &path,
-            )));
-        };
-        *self.lifecycle_cache.lock() = Some((stamp, table.clone()));
-        Ok(table)
-    }
-
-    fn load_deleted_collections_cached(&self) -> Result<HashSet<[u8; 16]>, StorageError> {
-        Ok(crate::lifecycle::deleted_ids(
-            &self.load_lifecycle_cached()?,
-        ))
-    }
-
-    fn load_lifecycle(
-        base_dir: &std::path::Path,
-    ) -> Result<Option<crate::lifecycle::LifecycleMap>, StorageError> {
-        crate::lifecycle::load(base_dir)
     }
 
     /// Only the handle holding the pool's writer lock may write. A read-only
@@ -3645,65 +3523,39 @@ impl PackfileStorage {
         self.ensure_writable()?;
         let floor_seq = self
             .shards
-            .reserve_collection_floor(collection_id)
+            .reserve_creation_seq()
             .map_err(StorageError::Io)?;
-        let mut lifecycle = self.lifecycle.lock();
-        lifecycle.insert(
-            *collection_id,
+        self.lifecycle.mark_entry(
+            collection_id,
             crate::lifecycle::LifecycleEntry {
                 floor_seq,
                 state: crate::lifecycle::LifecycleState::Deleted,
             },
-        );
-        self.lifecycle_dirty.store(true, Ordering::Release);
-        *self.lifecycle_cache.lock() = None;
-        drop(lifecycle);
-        if let Some(binding) = self.run_binding(collection_id) {
-            binding.set_deleted(true);
-        }
-        Ok(())
+        )
     }
 
     /// Write the lifecycle table once if any delete in the completed group (or
     /// an earlier failed attempt) left it dirty.
     pub(crate) fn flush_lifecycle_dirty(&self) -> Result<(), StorageError> {
-        if !self.lifecycle_dirty.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        self.ensure_writable()?;
-        let lifecycle = self.lifecycle.lock();
-        if !self.lifecycle_dirty.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        crate::lifecycle::write_atomic(&self.base_dir, &lifecycle)?;
-        self.lifecycle_dirty.store(false, Ordering::Release);
-        *self.lifecycle_cache.lock() = None;
-        Ok(())
+        self.lifecycle.flush_dirty()
     }
 
     /// Fast path for `store_generation`'s new-collection case: most
     /// collections have no lifecycle entry, so check the in-memory table before
     /// paying for a lock + no-op write.
     fn is_deleted_collection(&self, collection_id: &[u8; 16]) -> bool {
-        self.lifecycle
-            .lock()
-            .get(collection_id)
-            .is_some_and(|entry| entry.state == crate::lifecycle::LifecycleState::Deleted)
+        self.lifecycle.is_deleted(collection_id)
     }
 
     fn prepare_recreated_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         if self.generation(collection_id).is_some() || !self.is_deleted_collection(collection_id) {
             return Ok(());
         }
-        let floor_seq = self
-            .lifecycle
-            .lock()
-            .get(collection_id)
-            .map_or(1, |entry| entry.floor_seq);
+        let floor_seq = self.lifecycle.floor(collection_id).unwrap_or(1);
         // Save Live durably before any record of the new incarnation is
         // written. The write-routing guard keeps the new frames in packs at or
         // above the floor.
-        self.set_lifecycle_entry(
+        self.lifecycle.set_entry_writer(
             collection_id,
             crate::lifecycle::LifecycleEntry {
                 floor_seq,
@@ -3713,39 +3565,8 @@ impl PackfileStorage {
         // A repack cursor can contain records from the deleted incarnation.
         // Force its next scan to rebuild under the new durable floor.
         self.repack_incremental.write().remove(collection_id);
-        Ok(())
-    }
-
-    fn clear_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        if !self.is_deleted_collection(collection_id) {
-            if let Some(binding) = self.run_binding(collection_id) {
-                binding.set_deleted(false);
-            }
-            return Ok(());
-        }
-        let floor_seq = self
-            .lifecycle
-            .lock()
-            .get(collection_id)
-            .map_or(1, |entry| entry.floor_seq);
-        if self.shards.is_writable() {
-            self.set_lifecycle_entry(
-                collection_id,
-                crate::lifecycle::LifecycleEntry {
-                    floor_seq,
-                    state: crate::lifecycle::LifecycleState::Live,
-                },
-            )?;
-        } else {
-            // A read-only handle only forgets its own marker: the writer has
-            // already made the transition on disk.
-            if let Some(entry) = self.lifecycle.lock().get_mut(collection_id) {
-                entry.state = crate::lifecycle::LifecycleState::Live;
-            }
-            *self.lifecycle_cache.lock() = None;
-        }
         if let Some(binding) = self.run_binding(collection_id) {
-            binding.set_deleted(false);
+            binding.sync_loaded_floor();
         }
         Ok(())
     }
@@ -4420,7 +4241,7 @@ impl PackfileStorage {
         index: BucketIndex,
         cache: Option<Arc<NodeCache>>,
         bump_generation: bool,
-    ) -> Result<(), StorageError> {
+    ) {
         let cache = cache.unwrap_or_else(|| {
             Arc::new(NodeCache::with_budget(
                 self.cache_capacity,
@@ -4441,13 +4262,7 @@ impl PackfileStorage {
             generation,
         });
 
-        // Clear a prior deletion marker before publishing the recreated
-        // generation. A failure must fail the write: otherwise it appears to
-        // succeed but disappears on the next startup scan.
         if is_new {
-            if self.is_deleted_collection(collection_id) {
-                self.clear_deleted_collection(collection_id)?;
-            }
             let mut tables = self.index_tables.write();
             tables
                 .collections
@@ -4491,7 +4306,6 @@ impl PackfileStorage {
             }
         }
         self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
-        Ok(())
     }
     /// Forces a re-scan of a collection's shards from disk and atomically swaps in the new index.
     /// This is designed for multi-worker environments to pull in external appends on demand.
@@ -4502,17 +4316,14 @@ impl PackfileStorage {
         // List packs before loading the lifecycle state, so the floor and the
         // pack set it is applied to describe the same durable moment.
         self.shards.discover_shards()?;
-        self.reload_lifecycle_from_disk()?;
+        self.lifecycle.reload_reader()?;
         // Runs have no pack index to rebuild, but a deletion still has to
         // hide a run manifest that has not flushed its clear yet.
         if let Some(binding) = self.run_binding(collection_id) {
             if self.is_deleted_collection(collection_id) {
-                binding.set_deleted(true);
+                binding.hide_until_reload();
             } else if !self.shards.is_writable() {
                 binding.reload()?;
-                binding.set_deleted(false);
-            } else {
-                binding.set_deleted(false);
             }
             return Ok(());
         }
@@ -4521,7 +4332,7 @@ impl PackfileStorage {
         // Re-read the lifecycle state under the collection lock: a writer may
         // have deleted or recreated the collection while this refresh waited.
         self.shards.discover_shards()?;
-        self.reload_lifecycle_from_disk()?;
+        self.lifecycle.reload_reader()?;
         if self.is_deleted_collection(collection_id) {
             // Drop what this reader loaded before the delete.
             if !self.shards.is_writable() {
@@ -4545,35 +4356,7 @@ impl PackfileStorage {
         };
         let existing_cache = self.generation(collection_id).map(|g| g.cache.clone());
         let new_index = self.rebuild_index(collection_id)?;
-        self.store_generation(collection_id, new_index, existing_cache, true)
-    }
-
-    /// Merge the durable lifecycle table into a reader's copy. Floors only
-    /// rise, so the maximum wins; the durable state byte is authoritative.
-    ///
-    /// The writer keeps its own copy: nothing else writes the file, and its
-    /// table is ahead of the file while a delete or recreation is being saved.
-    fn reload_lifecycle_from_disk(&self) -> Result<(), StorageError> {
-        if self.shards.is_writable() {
-            return Ok(());
-        }
-        let disk = self.load_lifecycle_cached()?;
-        let mut lifecycle = self.lifecycle.lock();
-        for (collection_id, disk_entry) in disk {
-            match lifecycle.get_mut(&collection_id) {
-                Some(entry) => {
-                    entry.floor_seq = entry.floor_seq.max(disk_entry.floor_seq);
-                    entry.state = disk_entry.state;
-                }
-                None => {
-                    lifecycle.insert(collection_id, disk_entry);
-                }
-            }
-        }
-        for (collection_id, entry) in lifecycle.iter() {
-            self.shards
-                .set_collection_floor(collection_id, entry.floor_seq);
-        }
+        self.store_generation(collection_id, new_index, existing_cache, true);
         Ok(())
     }
 
@@ -5557,7 +5340,7 @@ impl PackfileStorage {
         metadatas: Option<&[Option<FrameMetadata>]>,
         cache: &Arc<NodeCache>,
         progress: &mut PutManyProgress,
-    ) -> Result<(), StorageError> {
+    ) {
         debug_assert!(
             self.put_mutex(collection_id).is_locked(),
             "put_many publication requires the collection put mutex"
@@ -5567,7 +5350,7 @@ impl PackfileStorage {
                 .owned_index
                 .take()
                 .expect("structural_change is only set once owned_index is materialized");
-            self.store_generation(collection_id, index, Some(Arc::clone(cache)), false)?;
+            self.store_generation(collection_id, index, Some(Arc::clone(cache)), false);
         } else {
             // Every record landed on the live, already-published index in
             // place -- no new generation to publish, matching `put`'s
@@ -5575,9 +5358,8 @@ impl PackfileStorage {
             self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
         }
 
-        // Populate the decoded cache only after all fallible generation
-        // publication succeeds, so a failed batch does not leak partial state.
-        // The shared byte budget bounds what a bulk import can retain.
+        // Populate the decoded cache; the shared byte budget bounds what a
+        // bulk import can retain.
         for (index, (id, data)) in entries.iter().enumerate() {
             let removed = metadatas
                 .and_then(|items| items.get(index))
@@ -5586,14 +5368,10 @@ impl PackfileStorage {
             self.update_record_cache_for(cache, id, data, removed);
         }
 
-        // All fallible work is complete. Only now make the batch visible to
-        // the shared index, delta state, and shard bookkeeping. The caller
-        // holds this collection's put mutex for the entire operation, and a
-        // checkpoint takes every collection put mutex before it captures its
-        // index and delta state. Consequently a checkpoint cannot observe the
-        // generation publication below without also waiting for these redo
-        // updates; keeping the redo writes after the fallible publication
-        // avoids leaving redo state behind when publication fails.
+        // Make the batch visible to the shared index, delta state, and shard
+        // bookkeeping. The caller holds this collection's put mutex for the
+        // entire operation, and a checkpoint takes every collection put mutex
+        // before it captures its index and delta state.
         if progress.invalidate_delta {
             self.invalidate_delta_log(collection_id);
         } else {
@@ -5623,7 +5401,6 @@ impl PackfileStorage {
         for published in progress.pending_materialized.drain(..) {
             self.note_published_materialized(published);
         }
-        Ok(())
     }
 
     fn put_internal(
@@ -5747,11 +5524,10 @@ impl PackfileStorage {
                 hook();
             }
             // Packs are the index's source of truth. Record the shard so
-            // retention keeps it, and clear a delete marker once the new
-            // generation's first frame is durable.
+            // retention keeps it; prepare_recreated_collection already made a
+            // recreated collection Live before this frame was appended.
             let pack_id = self.pack_id_for_slot(slot)?;
             self.record_new_shard_collection(pack_id, collection_id, disk_bytes);
-            self.clear_deleted_collection(collection_id)?;
             // No index entry changed, but the checkpoint carries the version
             // baseline and pack coverage this frame advances.
             self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
@@ -5794,7 +5570,7 @@ impl PackfileStorage {
             self.rebuild_put_index(collection_id, id, slot, offset, disk_bytes, removed)?;
 
         let cache_to_fill = Arc::clone(&cache);
-        self.store_generation(collection_id, index, Some(cache), false)?;
+        self.store_generation(collection_id, index, Some(cache), false);
         if removed {
             cache_to_fill.remove(id);
         } else {
@@ -5932,7 +5708,7 @@ impl PackfileStorage {
                     break;
                 }
                 chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
-                end += 1;
+                end = end.saturating_add(1);
                 if end > start && chunk_bytes >= chunk_limit {
                     break;
                 }
@@ -6024,7 +5800,6 @@ impl PackfileStorage {
         self.note_published_materialized(batch);
         // The first successful frame starts the new generation; only a
         // preceding delete sets this marker, so later writes are unaffected.
-        self.clear_deleted_collection(collection_id)?;
         // Packs changed even though no index did: the next sync must still
         // persist coverage and this collection's version floor.
         self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
@@ -6110,11 +5885,7 @@ impl PackfileStorage {
         ) {
             rollback_and_fail!(error);
         }
-        if let Err(error) =
-            self.publish_put_many_state(collection_id, entries, metadatas, &cache, &mut progress)
-        {
-            rollback_and_fail!(error);
-        }
+        self.publish_put_many_state(collection_id, entries, metadatas, &cache, &mut progress);
 
         Ok(entries.len())
     }

@@ -280,7 +280,7 @@ impl WalSpaceWait {
             return Ok(());
         }
         if let Some(signal) = &self.maintenance {
-            let deadline = Instant::now() + WAL_SPACE_WAIT_TIMEOUT;
+            let started = Instant::now();
             let mut completed = signal.completed();
             signal.request();
             loop {
@@ -293,15 +293,15 @@ impl WalSpaceWait {
                         coordinator.segment_cap()
                     )));
                 }
-                let now = Instant::now();
-                if now >= deadline {
+                let elapsed = started.elapsed();
+                if elapsed >= WAL_SPACE_WAIT_TIMEOUT {
                     return Err(self.refusal(&format!(
                         "could not reclaim space for a {mutation_bytes}-byte write within {}ms",
                         WAL_SPACE_WAIT_TIMEOUT.as_millis()
                     )));
                 }
-                let wait = deadline
-                    .saturating_duration_since(now)
+                let wait = WAL_SPACE_WAIT_TIMEOUT
+                    .saturating_sub(elapsed)
                     .min(WAL_SPACE_RETRY_POLL);
                 let observed = {
                     let mut state = signal.state.lock();
@@ -314,7 +314,7 @@ impl WalSpaceWait {
                     completed = observed;
                     // A pass finished without enough space; pause before
                     // asking maintenance for another checkpoint.
-                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let remaining = WAL_SPACE_WAIT_TIMEOUT.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
                         return Err(self.refusal(&format!(
                             "could not reclaim space for a {mutation_bytes}-byte write within {}ms",
@@ -1307,6 +1307,7 @@ impl Database {
         Self::open_with_config(root, config)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn open_with_policies_and_config_unchecked(
         root: PathBuf,
         policies: PoolPolicies,
@@ -1685,7 +1686,7 @@ impl Database {
         let batches = stage.snapshot_mutations();
         // Publishing does not fsync, and a collection delete syncs the deletion
         // ledger as it is applied. The WAL must be durable first (see
-        // `PackfileStorage::delete_collection_locked`).
+        // `PackfileStorage::apply_delete_collection_locked`).
         if batches
             .iter()
             .flatten()
@@ -1702,6 +1703,9 @@ impl Database {
                 .filter(|(index, _)| !stage.mutation_applied(pool, *index))
                 .collect();
             if pending.is_empty() {
+                // A retry after a failed lifecycle flush has no mutations left
+                // but still owes the dirty table.
+                self.pool(pool).flush_lifecycle_dirty()?;
                 continue;
             }
             let mutations: Vec<&crate::journal::Mutation> =

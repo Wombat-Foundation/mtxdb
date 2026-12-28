@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use memmap2::Mmap;
@@ -1086,9 +1086,10 @@ pub struct ShardPool {
     /// home until that shard fills, rather than following the global
     /// cursor wherever unrelated collections have since moved it.
     collection_home: RwLock<HashMap<[u8; 16], u16>>,
-    /// Lowest pack creation sequence each recreated collection may be written
-    /// to. Scans ignore its frames in older packs.
-    collection_floors: RwLock<HashMap<[u8; 16], u32>>,
+    /// Shared collection lifecycle state, attached after the pool's lifecycle
+    /// table is loaded. Floors live in the table instead of a separate shard
+    /// copy.
+    lifecycle: OnceLock<Arc<crate::lifecycle::PoolLifecycle>>,
     /// Unix-seconds timestamp of the currently-persisted stats snapshot,
     /// if one has ever been restored or written by this pool — restored
     /// at open time from an existing `shard_stats.bin`, and updated on
@@ -1724,7 +1725,7 @@ impl ShardPool {
             retired_count: AtomicU64::new(0),
             stats_snapshots: AtomicU64::new(0),
             collection_home: RwLock::new(HashMap::new()),
-            collection_floors: RwLock::new(HashMap::new()),
+            lifecycle: OnceLock::new(),
             stats_persisted_at: RwLock::new(stats_persisted_at),
             last_stats_flush: RwLock::new(None),
             last_sync_split: Mutex::new(None),
@@ -2189,12 +2190,13 @@ impl ShardPool {
         self.at_or_above_floor(collection_id, shard)
     }
 
-    /// Record that `collection_id`'s frames count only in packs whose creation
-    /// sequence is at least `floor`. New packs are numbered from there up, even
-    /// if the packs that once held higher numbers are gone.
-    pub(crate) fn set_collection_floor(&self, collection_id: &[u8; 16], floor: u32) {
-        self.collection_floors.write().insert(*collection_id, floor);
-        self.next_creation_seq.fetch_max(floor, Ordering::Relaxed);
+    /// Attach the pool's shared lifecycle table and number future packs at or
+    /// above every recorded floor, even if the packs that reached it are gone.
+    pub(crate) fn attach_lifecycle(&self, lifecycle: Arc<crate::lifecycle::PoolLifecycle>) {
+        if let Some(floor) = lifecycle.max_floor() {
+            self.next_creation_seq.fetch_max(floor, Ordering::Relaxed);
+        }
+        let _ = self.lifecycle.set(lifecycle);
     }
 
     /// Move `collection_id` off a pack below its floor, where an appended frame
@@ -2205,7 +2207,11 @@ impl ShardPool {
         collection_id: &[u8; 16],
         mut shard: Arc<Shard>,
     ) -> io::Result<Arc<Shard>> {
-        let Some(floor) = self.collection_floors.read().get(collection_id).copied() else {
+        let floor = self
+            .lifecycle
+            .get()
+            .and_then(|lifecycle| lifecycle.floor(collection_id));
+        let Some(floor) = floor else {
             return Ok(shard);
         };
         while shard.creation_seq < floor {
@@ -3573,20 +3579,17 @@ impl ShardPool {
         self.rotate_locked()
     }
 
-    /// Atomically reserve a fresh pack creation sequence as a collection's
-    /// floor. Frames in older packs belong to the deleted incarnation; the next
-    /// write to the collection must use a pack at or above this floor, which
-    /// the write-routing guard enforces.
-    pub(crate) fn reserve_collection_floor(&self, collection_id: &[u8; 16]) -> io::Result<u32> {
+    /// Reserve a fresh pack creation sequence for a collection's delete
+    /// floor. The next write to the recreated collection must use a pack at or
+    /// above this floor, which the write-routing guard enforces.
+    pub(crate) fn reserve_creation_seq(&self) -> io::Result<u32> {
         if !self.writable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "a read-only pool cannot reserve a collection floor",
             ));
         }
-        let floor = self.next_creation_seq()?;
-        self.set_collection_floor(collection_id, floor);
-        Ok(floor)
+        self.next_creation_seq()
     }
 
     /// Stop future appends to the old pack before moving writes elsewhere.

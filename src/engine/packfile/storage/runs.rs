@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -24,6 +24,7 @@ use crate::index::run_store::{
 use crate::index::sorted_run::{RunOp, RunRecord};
 use crate::journal::{JournalCoordinator, Mutation};
 use crate::layout::ShardType;
+use crate::lifecycle::PoolLifecycle;
 use crate::storage::StorageError;
 
 const RUNS_DIR: &str = "runs";
@@ -192,11 +193,16 @@ pub(crate) struct RunBinding {
     /// run state; the next open rebuilds from packs.
     degraded: AtomicBool,
     degraded_reason: parking_lot::Mutex<Option<String>>,
-    /// A collection delete hides the runs even when its manifest still names
-    /// them: the delete may not have been flushed yet, and a read-only open
-    /// cannot replay the WAL's clear. A later recreation clears this marker.
-    deleted: AtomicBool,
+    /// The pool's shared lifecycle table. Until attached (in direct binding
+    /// tests), the runs are visible unconditionally.
+    lifecycle: std::sync::OnceLock<std::sync::Arc<PoolLifecycle>>,
+    /// Floor the loaded run store belongs to. [`UNLOADED_FLOOR`] hides the
+    /// runs until a reload adopts the current incarnation.
+    loaded_floor: AtomicU32,
 }
+
+/// No loaded run state belongs to a floor yet, or it was hidden by a delete.
+const UNLOADED_FLOOR: u32 = u32::MAX;
 
 impl RunBinding {
     /// Wrap an already-opened (or freshly rebuilt) store.
@@ -208,18 +214,44 @@ impl RunBinding {
             covered: AtomicU64::new(covered),
             degraded: AtomicBool::new(false),
             degraded_reason: parking_lot::Mutex::new(None),
-            deleted: AtomicBool::new(false),
+            lifecycle: std::sync::OnceLock::new(),
+            loaded_floor: AtomicU32::new(0),
         }
     }
 
-    /// Hide or reveal the runs after a collection delete or recreation.
-    pub(crate) fn set_deleted(&self, deleted: bool) {
-        self.deleted.store(deleted, Ordering::Release);
+    /// Share the pool lifecycle table and mark the loaded runs against the
+    /// current floor (or hide them while the collection is deleted).
+    pub(crate) fn attach_lifecycle(&self, lifecycle: std::sync::Arc<PoolLifecycle>) {
+        let _ = self.lifecycle.set(lifecycle);
+        self.sync_loaded_floor();
     }
 
-    /// Whether a collection tombstone currently hides these runs.
-    pub(crate) fn is_deleted(&self) -> bool {
-        self.deleted.load(Ordering::Acquire)
+    /// Adopt the current lifecycle floor for the runs just loaded.
+    pub(crate) fn sync_loaded_floor(&self) {
+        let loaded = match self.lifecycle.get() {
+            Some(lifecycle) if lifecycle.is_deleted(&self.collection_id) => UNLOADED_FLOOR,
+            Some(lifecycle) => lifecycle.floor(&self.collection_id).unwrap_or(0),
+            None => 0,
+        };
+        self.loaded_floor.store(loaded, Ordering::Release);
+    }
+
+    /// Hide the runs until a later reload adopts a live incarnation.
+    pub(crate) fn hide_until_reload(&self) {
+        self.loaded_floor.store(UNLOADED_FLOOR, Ordering::Release);
+    }
+
+    /// Runs stay hidden after a delete and a recreation until they reload
+    /// under the current incarnation's floor.
+    fn is_visible(&self) -> bool {
+        let Some(lifecycle) = self.lifecycle.get() else {
+            return true;
+        };
+        if lifecycle.is_deleted(&self.collection_id) {
+            return false;
+        }
+        let current = lifecycle.floor(&self.collection_id).unwrap_or(0);
+        self.loaded_floor.load(Ordering::Acquire) == current && current != UNLOADED_FLOOR
     }
 
     /// Open a read-only worker's view of a run store another process writes.
@@ -250,6 +282,7 @@ impl RunBinding {
         let mut store = self.store.write();
         store.reload().map_err(store_error)?;
         self.covered.store(store.coverage_lsn(), Ordering::Release);
+        self.sync_loaded_floor();
         Ok(())
     }
 
@@ -296,7 +329,7 @@ impl RunBinding {
     /// is `None`.
     pub(crate) fn record_version(&self, id: &[u8; 16]) -> Result<Option<u64>, StorageError> {
         self.check_healthy()?;
-        if self.is_deleted() {
+        if !self.is_visible() {
             return Ok(None);
         }
         Ok(self
@@ -321,7 +354,7 @@ impl RunBinding {
     /// One record from the runs, mapped to a storage error.
     pub(crate) fn get(&self, id: &[u8; 16]) -> Result<Option<RunRecord>, StorageError> {
         self.check_healthy()?;
-        if self.is_deleted() {
+        if !self.is_visible() {
             return Ok(None);
         }
         self.store.read().get(id).map_err(store_error)
@@ -333,7 +366,7 @@ impl RunBinding {
         ids: &[[u8; 16]],
     ) -> Result<Vec<Option<RunRecord>>, StorageError> {
         self.check_healthy()?;
-        if self.is_deleted() {
+        if !self.is_visible() {
             return Ok(vec![None; ids.len()]);
         }
         self.store.read().get_many(ids).map_err(store_error)
@@ -345,7 +378,7 @@ impl RunBinding {
         self.check_healthy()?;
         let store = self.store.read();
         let covered = store.coverage_lsn();
-        if self.is_deleted() {
+        if !self.is_visible() {
             return Ok((Vec::new(), covered));
         }
         let entries = store

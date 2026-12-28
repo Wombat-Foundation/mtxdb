@@ -16,6 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::{Mutex, RwLock};
 
 use crate::storage::StorageError;
 
@@ -155,7 +158,7 @@ pub fn decode(path: &Path, bytes: &[u8]) -> Result<LifecycleMap, StorageError> {
         return Err(damaged("invalid collection lifecycle length"));
     }
     let mut table = HashMap::with_capacity(count);
-    for entry in bytes[HEADER_LEN..body_len].chunks_exact(ENTRY_LEN) {
+    for entry in bytes[HEADER_LEN..body_len].as_chunks::<ENTRY_LEN>().0 {
         let collection_id: [u8; 16] = entry[..16]
             .try_into()
             .map_err(|_| damaged("invalid collection lifecycle id"))?;
@@ -220,6 +223,185 @@ pub fn write_atomic(base_dir: &Path, table: &LifecycleMap) -> Result<(), Storage
         crate::shard::sync_directory(base_dir)
     })();
     result.map_err(StorageError::Io)
+}
+
+/// Identifies one version of the ledger file: length, modification time and,
+/// on Unix, inode. Each rewrite renames a new file into place, and two tables
+/// of the same length can be written within one second.
+type LedgerStamp = (u64, Option<std::time::SystemTime>, u64);
+
+/// The shared lifecycle state for one pool. The writer's table is
+/// authoritative in memory; readers reload it from disk. Shards read floors
+/// here, and run bindings compare their loaded floor against the current one.
+#[derive(Debug)]
+pub(crate) struct PoolLifecycle {
+    base_dir: PathBuf,
+    writable: bool,
+    table: RwLock<LifecycleMap>,
+    dirty: AtomicBool,
+    cache: Mutex<Option<(LedgerStamp, LifecycleMap)>>,
+}
+
+impl PoolLifecycle {
+    pub(crate) fn new(base_dir: PathBuf, writable: bool, table: LifecycleMap) -> Self {
+        Self {
+            base_dir,
+            writable,
+            table: RwLock::new(table),
+            dirty: AtomicBool::new(false),
+            cache: Mutex::new(None),
+        }
+    }
+
+    fn ensure_writable(&self) -> Result<(), StorageError> {
+        if self.writable {
+            return Ok(());
+        }
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "this pool was opened read-only",
+        )))
+    }
+
+    fn entry(&self, collection_id: &[u8; 16]) -> Option<LifecycleEntry> {
+        self.table.read().get(collection_id).copied()
+    }
+
+    pub(crate) fn floor(&self, collection_id: &[u8; 16]) -> Option<u32> {
+        self.entry(collection_id).map(|entry| entry.floor_seq)
+    }
+
+    pub(crate) fn is_deleted(&self, collection_id: &[u8; 16]) -> bool {
+        self.entry(collection_id)
+            .is_some_and(|entry| entry.state == LifecycleState::Deleted)
+    }
+
+    pub(crate) fn deleted_ids(&self) -> HashSet<[u8; 16]> {
+        deleted_ids(&self.table.read())
+    }
+
+    pub(crate) fn max_floor(&self) -> Option<u32> {
+        self.table
+            .read()
+            .values()
+            .map(|entry| entry.floor_seq)
+            .max()
+    }
+
+    /// Persist one transition immediately, before a recreated collection's
+    /// first frame.
+    pub(crate) fn set_entry_writer(
+        &self,
+        collection_id: &[u8; 16],
+        entry: LifecycleEntry,
+    ) -> Result<(), StorageError> {
+        self.ensure_writable()?;
+        let mut table = self.table.write();
+        let mut next = table.clone();
+        next.insert(*collection_id, entry);
+        write_atomic(&self.base_dir, &next)?;
+        *table = next;
+        self.dirty.store(false, Ordering::Release);
+        *self.cache.lock() = None;
+        Ok(())
+    }
+
+    /// Update the writer's table and dirty it; the group flushes once at end.
+    pub(crate) fn mark_entry(
+        &self,
+        collection_id: &[u8; 16],
+        entry: LifecycleEntry,
+    ) -> Result<(), StorageError> {
+        self.ensure_writable()?;
+        let mut table = self.table.write();
+        table.insert(*collection_id, entry);
+        self.dirty.store(true, Ordering::Release);
+        *self.cache.lock() = None;
+        Ok(())
+    }
+
+    /// Write the table if any mutation since the last flush left it dirty.
+    pub(crate) fn flush_dirty(&self) -> Result<(), StorageError> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        let table = self.table.write();
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        write_atomic(&self.base_dir, &table)?;
+        self.dirty.store(false, Ordering::Release);
+        *self.cache.lock() = None;
+        Ok(())
+    }
+
+    fn load_cached(&self) -> Result<LifecycleMap, StorageError> {
+        let path = path(&self.base_dir);
+        let mut retried = false;
+        let metadata = loop {
+            match fs::metadata(&path) {
+                Ok(metadata) => break metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    *self.cache.lock() = None;
+                    // A reader can be attached to a pool nothing has written
+                    // yet. With history, a missing lifecycle file was lost. A
+                    // writer racing initialization may create it just before
+                    // its first history file, so re-check once before refusing.
+                    if !crate::shard::pool_has_history(&self.base_dir).map_err(StorageError::Io)? {
+                        return Ok(HashMap::new());
+                    }
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(StorageError::Corrupt(missing_message(&path)));
+                }
+                Err(error) => return Err(StorageError::Io(error)),
+            }
+        };
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+        #[cfg(not(unix))]
+        let inode = 0;
+        let stamp: LedgerStamp = (metadata.len(), metadata.modified().ok(), inode);
+        {
+            let cache = self.cache.lock();
+            if let Some((cached_stamp, cached_table)) = cache.as_ref() {
+                if *cached_stamp == stamp {
+                    return Ok(cached_table.clone());
+                }
+            }
+        }
+        let Some(table) = load(&self.base_dir)? else {
+            return Err(StorageError::Corrupt(missing_message(&path)));
+        };
+        *self.cache.lock() = Some((stamp, table.clone()));
+        Ok(table)
+    }
+
+    /// Merge the durable table into a reader's copy. Floors only rise, so the
+    /// maximum wins; the durable state byte is authoritative. The writer keeps
+    /// its own copy because its table can be ahead of the file.
+    pub(crate) fn reload_reader(&self) -> Result<(), StorageError> {
+        if self.writable {
+            return Ok(());
+        }
+        let disk = self.load_cached()?;
+        let mut table = self.table.write();
+        for (collection_id, disk_entry) in disk {
+            match table.get_mut(&collection_id) {
+                Some(entry) => {
+                    entry.floor_seq = entry.floor_seq.max(disk_entry.floor_seq);
+                    entry.state = disk_entry.state;
+                }
+                None => {
+                    table.insert(collection_id, disk_entry);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Collection ids currently marked deleted in `table`.

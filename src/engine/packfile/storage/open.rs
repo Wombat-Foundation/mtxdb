@@ -513,7 +513,7 @@ impl PackfileStorage {
         // pack on disk still matches the fingerprint it was written against.
         let lifecycle_ledger = match lifecycle_override {
             Some(table) => Some(table),
-            None => Self::load_lifecycle(&base_dir)?,
+            None => crate::lifecycle::load(&base_dir)?,
         };
         let mut lifecycle = lifecycle_ledger.clone().unwrap_or_default();
         // Capture the journal coverage *before* loading the index, so the bound
@@ -560,7 +560,7 @@ impl PackfileStorage {
         // initialization concurrently.
         if lifecycle_ledger.is_none() {
             if !pool_empty {
-                if let Some(table) = Self::load_lifecycle(&base_dir)? {
+                if let Some(table) = crate::lifecycle::load(&base_dir)? {
                     lifecycle = table;
                 } else {
                     return Err(std::io::Error::new(
@@ -574,6 +574,12 @@ impl PackfileStorage {
         }
         let deleted_collections = crate::lifecycle::deleted_ids(&lifecycle);
         let collection_generation_fences = crate::lifecycle::live_floors(&lifecycle);
+        let lifecycle = Arc::new(crate::lifecycle::PoolLifecycle::new(
+            base_dir.clone(),
+            writable,
+            lifecycle,
+        ));
+        shards.attach_lifecycle(Arc::clone(&lifecycle));
         // Every writable open that can delete a delta log (the pack-set and
         // fingerprint gates, and the rescan below) must first make the log's
         // version table durable elsewhere. Do it once, up front, so no
@@ -803,7 +809,7 @@ impl PackfileStorage {
         shards: ShardPool,
         scan_out: CollectionScanOutput,
         collection_order: Vec<[u8; 16]>,
-        lifecycle: crate::lifecycle::LifecycleMap,
+        lifecycle: Arc<crate::lifecycle::PoolLifecycle>,
         base_dir: PathBuf,
         cache_capacity: usize,
         cache_budget: Option<Arc<crate::cache::CacheBudget>>,
@@ -813,9 +819,6 @@ impl PackfileStorage {
         initial_durable_fp: u64,
         omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Self {
-        for (collection_id, entry) in &lifecycle {
-            shards.set_collection_floor(collection_id, entry.floor_seq);
-        }
         let initial_index_identity_reads = scan_out.index_identity_reads;
         let index_config = crate::index::IndexConfig {
             seed: shards.bucket_seed(),
@@ -864,9 +867,7 @@ impl PackfileStorage {
             last_refresh_fingerprint: parking_lot::Mutex::new(initial_fingerprints),
             initial_durable_fingerprint: initial_durable_fp,
             collection_creation: parking_lot::RwLock::new(()),
-            lifecycle: parking_lot::Mutex::new(lifecycle),
-            lifecycle_cache: parking_lot::Mutex::new(None),
-            lifecycle_dirty: AtomicBool::new(false),
+            lifecycle,
             live_roots: RwLock::new(HashMap::new()),
             cache_capacity,
             cache_budget,

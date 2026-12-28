@@ -650,7 +650,7 @@ impl PackfileStorage {
         // The repack index is rebuilt from current frames and is therefore
         // complete.
         let cache = self.generation(collection_id).map(|g| g.cache.clone());
-        self.store_generation(collection_id, index, cache, true)?;
+        self.store_generation(collection_id, index, cache, true);
         Ok(())
     }
 
@@ -704,10 +704,7 @@ impl PackfileStorage {
         // A deleted collection's old frames remain in packs until garbage
         // collection. Never let a repack scan those historical frames back
         // into the live index.
-        if self
-            .load_deleted_collections_cached()?
-            .contains(collection_id)
-        {
+        if self.is_deleted_collection(collection_id) {
             return Ok((0, 0));
         }
 
@@ -1419,12 +1416,6 @@ impl PackfileStorage {
                 .into_iter()
                 .map(|(slot, shard)| (shard.pack_id, (slot, shard.creation_seq)))
                 .collect();
-            let floors: HashMap<[u8; 16], u32> = self
-                .lifecycle
-                .lock()
-                .iter()
-                .map(|(collection_id, entry)| (*collection_id, entry.floor_seq))
-                .collect();
             for (collection_id, pack_id) in omitted_packs {
                 if self.is_deleted_collection(&collection_id) {
                     continue;
@@ -1432,9 +1423,10 @@ impl PackfileStorage {
                 let Some(&(slot, creation_seq)) = slots.get(&pack_id) else {
                     continue;
                 };
-                if floors
-                    .get(&collection_id)
-                    .is_some_and(|floor| creation_seq < *floor)
+                if self
+                    .lifecycle
+                    .floor(&collection_id)
+                    .is_some_and(|floor| creation_seq < floor)
                 {
                     continue;
                 }

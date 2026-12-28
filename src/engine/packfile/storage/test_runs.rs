@@ -193,6 +193,96 @@ fn read_only_run_binding_hides_deleted_collection_until_recreated() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// A worker that reads a recreated collection's live lifecycle entry must not
+/// expose the runs from the previous incarnation before the run store reloads.
+#[test]
+fn a_worker_hides_runs_loaded_under_an_old_floor_until_they_reload() {
+    use crate::database::{Database, PoolPolicies, PoolPolicy};
+    use crate::layout::ShardType;
+    use crate::storage::{NodeData, StorageEngine};
+
+    let root = crate::test_scratch::root().join(format!("mtxdb-run-floor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let collection = [0x76; 16];
+    let run = RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(run),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let old_node = [0x01; 16];
+    let new_node = [0x02; 16];
+    let writer = db.pool(ShardType::State);
+    let old = db.begin_transaction();
+    old.put(
+        ShardType::State,
+        collection,
+        old_node,
+        &NodeData::new(bytes::Bytes::from_static(b"oldvalue")),
+    )
+    .unwrap();
+    old.commit().unwrap();
+    writer.sync_all().unwrap();
+    writer.wait_for_checkpoint();
+
+    let pool_dir = root.join("mtpl-state");
+    let reader = PackfileStorage::open_with(
+        pool_dir,
+        crate::OpenOptions::read_only().run_collection(run),
+    )
+    .unwrap();
+    assert!(reader.get(&collection, &old_node).unwrap().is_some());
+
+    let recreate = db.begin_transaction();
+    recreate
+        .delete_collection(ShardType::State, collection)
+        .unwrap();
+    recreate
+        .put(
+            ShardType::State,
+            collection,
+            new_node,
+            &NodeData::new(bytes::Bytes::from_static(b"newvalue")),
+        )
+        .unwrap();
+    recreate.commit().unwrap();
+    writer.sync_all().unwrap();
+    writer.wait_for_checkpoint();
+
+    // Adopt the writer's live lifecycle entry and floor without reloading the
+    // run store. The old runs belong to the previous floor and stay hidden.
+    reader.lifecycle.reload_reader().unwrap();
+    assert!(!reader.lifecycle.is_deleted(&collection));
+    assert!(
+        reader.get(&collection, &old_node).unwrap().is_none(),
+        "old runs must stay hidden under the new floor before reload"
+    );
+    assert!(
+        reader.get(&collection, &new_node).unwrap().is_none(),
+        "the new incarnation is not visible before the runs reload"
+    );
+    reader.run_binding(&collection).unwrap().reload().unwrap();
+    assert!(reader.get(&collection, &old_node).unwrap().is_none());
+    assert_eq!(
+        reader
+            .get(&collection, &new_node)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"newvalue"
+    );
+    drop(reader);
+    drop(db);
+    let _ = fs::remove_dir_all(root);
+}
+
 /// A sync logs which packs hold the run collection's records. A worker must
 /// still read that log: looking up a missing key in any of the pool's
 /// collections checks where the log ends.
