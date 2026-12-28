@@ -106,6 +106,14 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
+/// `mtxdb verify` accepts the store and leaves every file as it was.
+fn assert_verified(store: &Path) {
+    let before = snapshot(store);
+    let report = crate::verify::verify_database(store).unwrap();
+    assert!(report.ok(), "{}", report.render());
+    assert_eq!(snapshot(store), before, "verify changed the store");
+}
+
 #[test]
 fn check_recovers_every_event_id_and_leaves_the_store_alone() {
     let dir = unique_temp_dir();
@@ -338,6 +346,7 @@ fn migrate_converts_events_locators_and_flat_kv_into_a_fresh_store() {
     let before = snapshot(&source);
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
     assert!(snapshot(&source) == before, "migration modified the source");
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
@@ -567,6 +576,7 @@ fn migrate_converts_state_roots_auth_and_room_index() {
     assert_eq!(report.counts["state group pointers"], 1);
     assert_eq!(report.counts["state tree nodes"], state_tree.nodes.len());
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
     let new_stat = blake3_node(&[b"mtxdb/member/v1", b"STAT", &new_prefix]);
 
     let layout = DatabaseLayout::open_read_only(dest.clone()).unwrap();
@@ -668,6 +678,7 @@ fn converted_events_keep_their_auth_edges() {
 
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -905,6 +916,7 @@ fn converted_state_events_carry_their_auth_closure() {
     drop(db);
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -967,6 +979,7 @@ fn a_missing_previous_event_gets_a_locator() {
     drop(db);
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -1436,6 +1449,7 @@ fn flags_are_listed_for_every_room_of_a_converted_store() {
     drop(db);
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
 
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
@@ -1554,6 +1568,7 @@ fn statuses_are_worked_out_from_the_store() {
     assert_eq!(report.counts["rejected events"], 3);
     let dest = root.join("dest");
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
     let db =
         Database::open_with_policies(dest, mtxdb::interop::homeserver_pool_policies()).unwrap();
     let rooms = crate::event_flags::read_statuses(&db, None).unwrap();
@@ -1608,6 +1623,7 @@ fn migration_requires_a_source_lifecycle_and_initializes_every_destination_pool(
     )
     .unwrap();
     migrate(&source, &dest, SERVER, SERVER).unwrap();
+    assert_verified(&dest);
 
     let layout = DatabaseLayout::open_read_only(dest).unwrap();
     for pool in ShardType::ALL {

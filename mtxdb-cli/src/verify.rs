@@ -862,6 +862,44 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
+    /// Deleted, recreated, not yet synced, and synced with the WAL reclaimed:
+    /// all are healthy states a stopped server can leave.
+    #[test]
+    fn verify_accepts_deleted_and_recreated_collections_and_a_reclaimed_wal() {
+        let root = temp_root("lifecycle-reclaim");
+        let db = mtxdb::Database::open(root.clone()).unwrap();
+        let event = ShardType::EventDag;
+        let record = NodeData::from_slice(b"record");
+        for collection in [[0x61; 16], [0x62; 16]] {
+            db.pool(event).put(&collection, &[1; 16], &record).unwrap();
+            db.pool(event).delete_collection(&collection).unwrap();
+        }
+        db.pool(event).put(&[0x62; 16], &[2; 16], &record).unwrap();
+        db.coordinator().flush_durable().unwrap();
+        drop(db);
+        let report = verify_database(&root).unwrap();
+        assert!(report.ok(), "not synced: {}", report.render());
+
+        let db = mtxdb::Database::open(root.clone()).unwrap();
+        for pool in ShardType::ALL {
+            db.pool(pool).sync_all().unwrap();
+        }
+        db.coordinator().reclaim_shared().unwrap();
+        drop(db);
+        let report = verify_database(&root).unwrap();
+        assert!(report.ok(), "reclaimed: {}", report.render());
+        assert_eq!(report.wal.groups, 0, "{}", report.render());
+        let pool = report
+            .pools
+            .iter()
+            .find(|pool| pool.name == event.as_str())
+            .unwrap();
+        let lifecycle = pool.lifecycle.as_ref().unwrap();
+        assert_eq!((lifecycle.live, lifecycle.deleted), (1, 1));
+        assert_eq!(pool.live_records, 1, "{}", report.render());
+        fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn verify_accepts_a_homeserver_database_with_runs() {
         let root = temp_root("homeserver");
