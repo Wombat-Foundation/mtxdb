@@ -124,22 +124,23 @@ impl PackfileStorage {
         node_id: &NodeId,
     ) -> Result<bool, StorageError> {
         self.reject_direct_write(collection_id)?;
-        self.wait_for_wal_space(TXN_STAGE_PUT_OVERHEAD_BYTES)?;
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-        if self.get(collection_id, node_id)?.is_none() {
-            return Ok(false);
-        }
-        let mutation = JournalMutation::RemoveRecord {
-            collection_id: *collection_id,
-            node_id: *node_id,
-        };
-        let published = self.publish_mutation(|| mutation.clone())?;
-        let published_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
-        self.apply_logged_mutation_locked(&mutation, published_lsn)?;
-        self.note_published_materialized(published);
-        Ok(true)
+        self.retry_wal_full(TXN_STAGE_PUT_OVERHEAD_BYTES, || {
+            let _snapshot_gate = self.read_snapshot_gate.lock();
+            let collection_arc = self.put_mutex(collection_id);
+            let _collection_guard = collection_arc.lock();
+            if self.get(collection_id, node_id)?.is_none() {
+                return Ok(false);
+            }
+            let mutation = JournalMutation::RemoveRecord {
+                collection_id: *collection_id,
+                node_id: *node_id,
+            };
+            let published = self.publish_mutation(|| mutation.clone())?;
+            let published_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
+            self.apply_logged_mutation_locked(&mutation, published_lsn)?;
+            self.note_published_materialized(published);
+            Ok(true)
+        })
     }
 
     /// Live and removed key counts from the in-memory index, with no pack

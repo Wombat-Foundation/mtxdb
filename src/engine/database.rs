@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::config::RuntimeConfig;
 use crate::journal::{
     CommitReceipt, Journal, JournalCoordinator, SharedWalLock, StagedLookup, TxnStage,
-    TxnStageState,
+    TxnStageState, WAL_FULL_RETRY_ATTEMPTS,
 };
 use crate::layout::{DatabaseLayout, ShardType};
 use crate::packfile::storage::{runs, OpenPath, PackfileStorage};
@@ -239,6 +239,8 @@ struct WalSpaceWait {
     maintenance: Option<Arc<MaintenanceSignal>>,
     #[cfg(test)]
     disabled: AtomicBool,
+    #[cfg(test)]
+    post_wait_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl WalSpaceWait {
@@ -253,14 +255,30 @@ impl WalSpaceWait {
             maintenance,
             #[cfg(test)]
             disabled: AtomicBool::new(false),
+            #[cfg(test)]
+            post_wait_hook: parking_lot::Mutex::new(None),
         }
     }
 
     fn refusal(&self, detail: &str) -> StorageError {
-        StorageError::Io(self.coordinator.full_segment_refusal(detail))
+        StorageError::WalFull(self.coordinator.full_segment_refusal(detail).to_string())
     }
 
     fn wait(&self, bytes: usize) -> Result<(), StorageError> {
+        let result = self.wait_inner(bytes);
+        if result.is_ok() {
+            #[cfg(test)]
+            {
+                let hook = self.post_wait_hook.lock().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+        }
+        result
+    }
+
+    fn wait_inner(&self, bytes: usize) -> Result<(), StorageError> {
         #[cfg(test)]
         if self.disabled.load(Ordering::Acquire) {
             return Ok(());
@@ -934,14 +952,33 @@ impl DatabaseTransaction<'_> {
     /// returns [`StorageError::Internal`] with recovery guidance; the published
     /// transaction cannot be rolled back and recovery will retry it.
     pub fn commit(&self) -> Result<(), StorageError> {
-        // Wait for WAL space before taking any transaction or storage lock:
-        // reclaiming space checkpoints pools and needs those locks.
-        if self.stage.state() == TxnStageState::Active {
-            let bytes = self.stage.wal_bytes();
-            if bytes != 0 {
-                self.database.wait_for_wal_space(bytes)?;
+        let mut retries = 0usize;
+        loop {
+            // Wait for WAL space before taking any transaction or storage
+            // lock: reclaiming space checkpoints pools and needs those locks.
+            if self.stage.state() == TxnStageState::Active {
+                let bytes = self.stage.wal_bytes();
+                if bytes != 0 {
+                    self.database.wait_for_wal_space(bytes)?;
+                }
+            }
+            match self.commit_once() {
+                Err(error)
+                    if error.is_wal_full()
+                        && self.stage.state() == TxnStageState::Active
+                        && self.stage.published_receipt().is_none()
+                        && retries < WAL_FULL_RETRY_ATTEMPTS =>
+                {
+                    retries = retries.saturating_add(1);
+                }
+                result => return result,
             }
         }
+    }
+
+    /// One commit attempt. Locks are held only for this call, so the caller
+    /// can wait for WAL space outside them before retrying a WAL-full result.
+    fn commit_once(&self) -> Result<(), StorageError> {
         let _lifecycle = self.lifecycle.lock();
         if self.stage.state() == TxnStageState::Active && self.stage.is_empty() {
             return self.publish_empty_stage();
@@ -1476,8 +1513,8 @@ impl Database {
     /// because reclaiming space needs those same locks.
     ///
     /// # Errors
-    /// Returns `WouldBlock` when the write cannot fit or space cannot be
-    /// reclaimed in time, and propagates checkpoint I/O errors.
+    /// Returns [`StorageError::WalFull`] when the write cannot fit or space
+    /// cannot be reclaimed in time, and propagates checkpoint I/O errors.
     pub fn wait_for_wal_space(&self, bytes: usize) -> Result<(), StorageError> {
         self.wal_space.wait(bytes)
     }
@@ -1485,6 +1522,14 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn disable_wal_space_wait_for_test(&self) {
         self.wal_space.disabled.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_post_wal_wait_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.wal_space.post_wait_hook.lock() = hook;
     }
 
     /// The open store for `shard`.
@@ -1979,7 +2024,11 @@ fn stale_read_from_publish(error: std::io::Error) -> StorageError {
             actual: stale.actual,
         };
     }
-    StorageError::Io(error)
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        StorageError::WalFull(error.to_string())
+    } else {
+        StorageError::Io(error)
+    }
 }
 
 fn storage_error_to_io(error: StorageError) -> io::Error {

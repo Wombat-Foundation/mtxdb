@@ -570,6 +570,10 @@ pub enum StorageError {
     Io(std::io::Error),
     /// The operation was blocked by current storage activity and can be retried.
     WouldBlock(String),
+    /// The shared write-ahead log is full and reclaiming space did not make
+    /// room for the write. Distinct from [`Self::WouldBlock`] so callers can
+    /// tell WAL backpressure from stale reads and transient pack contention.
+    WalFull(String),
     /// The requested operation is not supported by this storage configuration.
     Unsupported(String),
     /// The requested node was not found.
@@ -618,8 +622,14 @@ impl StorageError {
     /// storage activity.
     #[must_use]
     pub fn is_would_block(&self) -> bool {
-        matches!(self, Self::WouldBlock(_))
+        matches!(self, Self::WouldBlock(_) | Self::WalFull(_))
             || matches!(self, Self::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    /// Whether the shared WAL is full and the operation published nothing.
+    #[must_use]
+    pub fn is_wal_full(&self) -> bool {
+        matches!(self, Self::WalFull(_))
     }
 
     /// Whether this storage configuration does not support the requested
@@ -700,7 +710,7 @@ impl StorageError {
     /// transient I/O: retrying or re-reading cannot turn them into success.
     #[must_use]
     pub fn is_io(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::WouldBlock(_))
+        matches!(self, Self::Io(_) | Self::WouldBlock(_) | Self::WalFull(_))
     }
 }
 
@@ -760,6 +770,7 @@ impl std::fmt::Display for StorageError {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::WouldBlock(msg) => write!(f, "operation blocked: {msg}"),
+            Self::WalFull(msg) => write!(f, "write-ahead log full: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
             Self::NotFound(id) => write!(f, "node not found: {id:?}"),
             Self::VerificationFailed(id) => write!(f, "verification failed for node {id:?}"),
@@ -809,7 +820,7 @@ impl From<StorageError> for std::io::Error {
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::Io(error) => error,
-            StorageError::WouldBlock(message) => {
+            StorageError::WouldBlock(message) | StorageError::WalFull(message) => {
                 std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
             }
             StorageError::Unsupported(message) => {

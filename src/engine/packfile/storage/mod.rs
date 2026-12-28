@@ -21,7 +21,7 @@ use crate::index::table::BucketUndo;
 use crate::index::{BucketIndex, InsertError};
 use crate::journal::{
     DurabilityToken, GroupCommitConfig, JournalCoordinator, Mutation as JournalMutation,
-    TXN_STAGE_PUT_OVERHEAD_BYTES,
+    TXN_STAGE_PUT_OVERHEAD_BYTES, WAL_FULL_RETRY_ATTEMPTS,
 };
 use crate::packfile::{self, FrameMetadata, PackId, Record};
 use crate::shard;
@@ -1831,11 +1831,11 @@ impl Drop for Published {
     }
 }
 
-/// Largest batch whose WAL payload is published as one group.
+/// Largest chunk of a batch whose WAL payload is published as one group.
 ///
 /// Kept well below the journal's 256 MiB group ceiling so framing and
-/// concurrent mutations always fit. Larger batches fall back to the historical
-/// one-group-per-record path rather than failing.
+/// concurrent mutations always fit. Larger batches are split at this boundary;
+/// a single record bigger than it still travels as one group.
 const PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES: usize = 64 << 20;
 
 /// Full pack scans one index-less lookup tries before giving up on a shard set
@@ -1856,10 +1856,7 @@ struct PutManyProgress {
     pending_shard_collection_counts: Vec<PackId>,
     invalidate_delta: bool,
     undo_log: Vec<BucketUndo>,
-    /// Per-entry publications used when the batch is too large to publish as
-    /// one WAL group (or when journaling is inactive).
-    pending_materialized: Vec<Option<Published>>,
-    /// One publication covering the whole batch, when it fits the group limit.
+    /// One publication covering the whole batch, when a journal is attached.
     published_group: Option<Published>,
 }
 
@@ -4948,7 +4945,7 @@ impl PackfileStorage {
     #[allow(
         clippy::too_many_arguments,
         reason = "the batch LSN is kept separate from the shared progress so the \
-                  per-record fallback and the one-group path stay explicit"
+                  one-group publication path stays explicit"
     )]
     fn append_put_many_entry(
         &self,
@@ -4960,20 +4957,7 @@ impl PackfileStorage {
         batch_lsn: Option<u64>,
         progress: &mut PutManyProgress,
     ) -> Result<(), StorageError> {
-        // A batch publication already assigned this entry's group LSN. Only
-        // the oversized-batch fallback publishes per record.
-        let published = if batch_lsn.is_some() {
-            None
-        } else {
-            self.publish_mutation(|| JournalMutation::Put {
-                collection_id: *collection_id,
-                node_id: *id,
-                payload: data.bytes.to_vec(),
-            })?
-        };
-        let receipt_lsn =
-            batch_lsn.or_else(|| published.as_ref().map(|published| published.last_lsn));
-        let metadata = Self::stamp_last_write_lsn(metadata, receipt_lsn);
+        let metadata = Self::stamp_last_write_lsn(metadata, batch_lsn);
         let record = Record {
             collection_id: *collection_id,
             hash: *id,
@@ -4981,7 +4965,6 @@ impl PackfileStorage {
             metadata,
         };
         let (slot, offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
-        progress.pending_materialized.push(published);
         if let Some(shard) = self.shards.get_shard(slot) {
             progress
                 .pending_shard_collections
@@ -5194,7 +5177,7 @@ impl PackfileStorage {
             removed: false,
             unknown: Vec::new(),
         };
-        self.put_internal(collection_id, id, data, Some(metadata))
+        self.put_internal(collection_id, id, data, Some(&metadata))
     }
 
     fn prepare_put_many_progress(
@@ -5233,7 +5216,6 @@ impl PackfileStorage {
             pending_shard_collection_counts: Vec::with_capacity(entries_len),
             invalidate_delta: false,
             undo_log: Vec::new(),
-            pending_materialized: Vec::with_capacity(entries_len),
             published_group: None,
         }
     }
@@ -5275,30 +5257,21 @@ impl PackfileStorage {
         // visible at once and a later materialization failure fails the
         // database rather than leaving a partially published batch.
         let batch_lsn = if self.journaling_active() {
-            let payload_bytes = entries.iter().fold(0_usize, |total, (_, data)| {
-                total
-                    .saturating_add(data.bytes.len())
-                    .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
-            });
-            if payload_bytes <= PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES {
-                let mutations: Vec<JournalMutation> = entries
-                    .iter()
-                    .map(|(id, data)| JournalMutation::Put {
-                        collection_id: *collection_id,
-                        node_id: *id,
-                        payload: data.bytes.to_vec(),
-                    })
-                    .collect();
-                match self.publish_mutations(&mutations)? {
-                    Some(published) => {
-                        let lsn = published.last_lsn;
-                        progress.published_group = Some(published);
-                        Some(lsn)
-                    }
-                    None => None,
+            let mutations: Vec<JournalMutation> = entries
+                .iter()
+                .map(|(id, data)| JournalMutation::Put {
+                    collection_id: *collection_id,
+                    node_id: *id,
+                    payload: data.bytes.to_vec(),
+                })
+                .collect();
+            match self.publish_mutations(&mutations)? {
+                Some(published) => {
+                    let lsn = published.last_lsn;
+                    progress.published_group = Some(published);
+                    Some(lsn)
                 }
-            } else {
-                None
+                None => None,
             }
         } else {
             None
@@ -5398,9 +5371,6 @@ impl PackfileStorage {
         if let Some(published) = progress.published_group.take() {
             published.complete(self);
         }
-        for published in progress.pending_materialized.drain(..) {
-            self.note_published_materialized(published);
-        }
     }
 
     fn put_internal(
@@ -5408,17 +5378,18 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         id: &NodeId,
         data: &NodeData,
-        metadata: Option<FrameMetadata>,
+        metadata: Option<&FrameMetadata>,
     ) -> Result<(), StorageError> {
-        self.wait_for_wal_space(
-            data.bytes
-                .len()
-                .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES),
-        )?;
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-        self.put_internal_locked(collection_id, id, data, metadata)
+        let bytes = data
+            .bytes
+            .len()
+            .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES);
+        self.retry_wal_full(bytes, || {
+            let _snapshot_gate = self.read_snapshot_gate.lock();
+            let collection_arc = self.put_mutex(collection_id);
+            let _collection_guard = collection_arc.lock();
+            self.put_internal_locked(collection_id, id, data, metadata.cloned())
+        })
     }
 
     fn recover_index_after_failed_insert(
@@ -5715,14 +5686,15 @@ impl PackfileStorage {
             }
             let chunk_entries = &entries[start..end];
             let chunk_metadatas = metadatas.map(|values| &values[start..end]);
-            self.wait_for_wal_space(chunk_bytes)?;
-            let written = self.write_batch(collection_id, |needs_boundary| {
-                self.put_many_internal_locked(
-                    collection_id,
-                    chunk_entries,
-                    chunk_metadatas,
-                    needs_boundary,
-                )
+            let written = self.retry_wal_full(chunk_bytes, || {
+                self.write_batch(collection_id, |needs_boundary| {
+                    self.put_many_internal_locked(
+                        collection_id,
+                        chunk_entries,
+                        chunk_metadatas,
+                        needs_boundary,
+                    )
+                })
             })?;
             total_written = total_written.saturating_add(written);
             start = end;
@@ -5752,25 +5724,19 @@ impl PackfileStorage {
         metadatas: Option<&[Option<FrameMetadata>]>,
     ) -> Result<usize, StorageError> {
         self.prepare_recreated_collection(collection_id)?;
-        let payload_bytes = entries.iter().fold(0_usize, |total, (_, data)| {
-            total
-                .saturating_add(data.bytes.len())
-                .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
-        });
-        let batch =
-            if self.journaling_active() && payload_bytes <= PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES {
-                let mutations: Vec<_> = entries
-                    .iter()
-                    .map(|(id, data)| JournalMutation::Put {
-                        collection_id: *collection_id,
-                        node_id: *id,
-                        payload: data.bytes.to_vec(),
-                    })
-                    .collect();
-                self.publish_mutations(&mutations)?
-            } else {
-                None
-            };
+        let batch = if self.journaling_active() {
+            let mutations: Vec<_> = entries
+                .iter()
+                .map(|(id, data)| JournalMutation::Put {
+                    collection_id: *collection_id,
+                    node_id: *id,
+                    payload: data.bytes.to_vec(),
+                })
+                .collect();
+            self.publish_mutations(&mutations)?
+        } else {
+            None
+        };
         let batch_lsn = batch.as_ref().map(|published| published.last_lsn);
         for (index, (id, data)) in entries.iter().enumerate() {
             let metadata = metadatas
@@ -6659,33 +6625,34 @@ impl StorageEngine for PackfileStorage {
 
     fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         self.reject_direct_write(collection_id)?;
-        self.wait_for_wal_space(TXN_STAGE_PUT_OVERHEAD_BYTES)?;
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        // Acquire the collection's put mutex to serialize with any in-flight put,
-        // preventing a concurrent put from resurrecting the collection after we
-        // remove it from the generation map.
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-        let mutation = JournalMutation::DeleteCollection {
-            collection_id: *collection_id,
-        };
-        let published = self.publish_mutation(|| mutation.clone())?;
-        if let Some(Published {
-            last_lsn,
-            journal: Some(journal),
-            ..
-        }) = &published
-        {
-            journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
-        }
-        let write_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
-        let result = self
-            .apply_logged_mutation_locked(&mutation, write_lsn)
-            .and_then(|()| self.flush_lifecycle_dirty());
-        if result.is_ok() {
-            self.note_published_materialized(published);
-        }
-        result
+        self.retry_wal_full(TXN_STAGE_PUT_OVERHEAD_BYTES, || {
+            let _snapshot_gate = self.read_snapshot_gate.lock();
+            // Acquire the collection's put mutex to serialize with any in-flight
+            // put, preventing a concurrent put from resurrecting the collection
+            // after we remove it from the generation map.
+            let collection_arc = self.put_mutex(collection_id);
+            let _collection_guard = collection_arc.lock();
+            let mutation = JournalMutation::DeleteCollection {
+                collection_id: *collection_id,
+            };
+            let published = self.publish_mutation(|| mutation.clone())?;
+            if let Some(Published {
+                last_lsn,
+                journal: Some(journal),
+                ..
+            }) = &published
+            {
+                journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
+            }
+            let write_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
+            let result = self
+                .apply_logged_mutation_locked(&mutation, write_lsn)
+                .and_then(|()| self.flush_lifecycle_dirty());
+            if result.is_ok() {
+                self.note_published_materialized(published);
+            }
+            result
+        })
     }
 
     fn sync(&self) -> Result<(), StorageError> {
@@ -7410,7 +7377,8 @@ impl PackfileStorage {
         if bytes == 0 || !self.journaling_active() {
             return Ok(());
         }
-        if let Some(waiter) = self.wal_space_waiter.lock().clone() {
+        let waiter = self.wal_space_waiter.lock().clone();
+        if let Some(waiter) = waiter {
             return waiter(bytes);
         }
         let Some(journal) = self.journal() else {
@@ -7418,10 +7386,14 @@ impl PackfileStorage {
         };
         let mutation_bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         if !journal.wal_write_can_fit(mutation_bytes) {
-            return Err(StorageError::Io(journal.full_segment_refusal(&format!(
-                "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
-                journal.segment_cap()
-            ))));
+            return Err(StorageError::WalFull(
+                journal
+                    .full_segment_refusal(&format!(
+                        "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
+                        journal.segment_cap()
+                    ))
+                    .to_string(),
+            ));
         }
         if journal.has_wal_space_for(mutation_bytes) {
             return Ok(());
@@ -7430,9 +7402,33 @@ impl PackfileStorage {
         if journal.has_wal_space_for(mutation_bytes) {
             Ok(())
         } else {
-            Err(StorageError::Io(journal.full_segment_refusal(&format!(
-                "could not reclaim space for a {mutation_bytes}-byte write"
-            ))))
+            Err(StorageError::WalFull(
+                journal
+                    .full_segment_refusal(&format!(
+                        "could not reclaim space for a {mutation_bytes}-byte write"
+                    ))
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Wait for space before taking locks, then retry a write that lost the
+    /// race to another publisher. The wait on every attempt runs outside
+    /// `attempt`, so checkpointing never needs a lock the attempt held.
+    fn retry_wal_full<T>(
+        &self,
+        bytes: usize,
+        mut attempt: impl FnMut() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut retries = 0usize;
+        loop {
+            self.wait_for_wal_space(bytes)?;
+            match attempt() {
+                Err(error) if error.is_wal_full() && retries < WAL_FULL_RETRY_ATTEMPTS => {
+                    retries = retries.saturating_add(1);
+                }
+                result => return result,
+            }
         }
     }
 
@@ -7870,7 +7866,13 @@ impl PackfileStorage {
         self.require_shared_journal().map_err(StorageError::Io)?;
         let result = journal
             .publish_group_tagged(pool, mutations)
-            .map_err(StorageError::Io)?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    StorageError::WalFull(error.to_string())
+                } else {
+                    StorageError::Io(error)
+                }
+            })?;
         self.record_published_mutation(started);
         Ok(Some(Published {
             first_lsn: result.first_lsn,

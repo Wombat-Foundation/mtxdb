@@ -411,7 +411,8 @@ fn a_wal_refusal_leaves_the_database_usable() {
                 &NodeData::new(bytes::Bytes::from(vec![0x01; 1 << 20])),
             )
             .unwrap_err();
-        assert!(error.is_would_block(), "expected WouldBlock, got {error}");
+        assert!(error.is_wal_full(), "expected a WalFull error, got {error}");
+        assert!(matches!(error, crate::storage::StorageError::WalFull(_)));
         assert!(error.to_string().contains("segment is full"), "{error}");
 
         let txn = db.begin_transaction();
@@ -425,7 +426,8 @@ fn a_wal_refusal_leaves_the_database_usable() {
             .unwrap();
         }
         let error = txn.commit().unwrap_err();
-        assert!(error.is_would_block(), "expected WouldBlock, got {error}");
+        assert!(error.is_wal_full(), "expected a WalFull error, got {error}");
+        assert!(matches!(error, crate::storage::StorageError::WalFull(_)));
         assert!(error.to_string().contains("segment is full"), "{error}");
         drop(txn);
 
@@ -456,5 +458,158 @@ fn a_wal_refusal_leaves_the_database_usable() {
             .is_some());
         drop(db);
         let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_concurrent_full_wal_case(maintenance_interval_ms: u64, operation: &str) {
+    use std::sync::{Arc, Barrier};
+
+    let root = test_root(&format!(
+        "concurrent-wal-{operation}-{maintenance_interval_ms}"
+    ));
+    let config = RuntimeConfig {
+        maintenance_interval_ms,
+        ..RuntimeConfig::default()
+    };
+    let db = Arc::new(Database::open_with_config(root.clone(), config).unwrap());
+    let cap = 2 << 20;
+    db.coordinator().set_segment_cap(cap);
+    let collection = [0x7d; 16];
+    let payload = 280 << 10;
+    for index in 0..6_u8 {
+        db.pool(ShardType::State)
+            .put(
+                &collection,
+                &{
+                    let mut id = [0_u8; 16];
+                    id[0] = index;
+                    id[15] = 0xEE;
+                    id
+                },
+                &NodeData::new(bytes::Bytes::from(vec![index; payload])),
+            )
+            .unwrap();
+    }
+
+    let arrivals = Arc::new((
+        parking_lot::Mutex::new(0_usize),
+        parking_lot::Condvar::new(),
+    ));
+    let hook_arrivals = Arc::clone(&arrivals);
+    db.set_post_wal_wait_hook_for_test(Some(Arc::new(move || {
+        let mut count = hook_arrivals.0.lock();
+        *count = count.saturating_add(1);
+        if *count <= 2 {
+            if *count < 2 {
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_secs(10))
+                    .expect("deadline fits in Instant");
+                while *count < 2 {
+                    let result = hook_arrivals.1.wait_until(&mut count, deadline);
+                    assert!(
+                        !result.timed_out(),
+                        "the peer writer never reached the WAL wait"
+                    );
+                }
+            } else {
+                hook_arrivals.1.notify_all();
+            }
+        }
+    })));
+
+    let barrier = Arc::new(Barrier::new(3));
+    std::thread::scope(|scope| {
+        for slot in 0..2_u8 {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                match operation {
+                    "put" => {
+                        db.pool(ShardType::State)
+                            .put(
+                                &collection,
+                                &[slot; 16],
+                                &NodeData::new(bytes::Bytes::from(vec![slot; payload])),
+                            )
+                            .unwrap();
+                    }
+                    "put_many" => {
+                        let batch = [0_u8, 1].map(|index| {
+                            let mut id = [slot; 16];
+                            id[0] = index;
+                            (id, NodeData::new(bytes::Bytes::from(vec![slot; 140 << 10])))
+                        });
+                        assert_eq!(
+                            db.pool(ShardType::State)
+                                .put_many(&collection, &batch)
+                                .unwrap(),
+                            2
+                        );
+                    }
+                    "commit" => {
+                        let txn = db.begin_transaction();
+                        for index in 0..2_u8 {
+                            let mut id = [slot; 16];
+                            id[0] = index;
+                            txn.put(
+                                ShardType::State,
+                                collection,
+                                id,
+                                &NodeData::new(bytes::Bytes::from(vec![slot; 140 << 10])),
+                            )
+                            .unwrap();
+                        }
+                        txn.commit().unwrap();
+                    }
+                    other => panic!("unknown operation {other}"),
+                }
+            });
+        }
+        barrier.wait();
+    });
+
+    let waits = *arrivals.0.lock();
+    assert!(
+        waits >= 3,
+        "{operation} ({maintenance_interval_ms}ms): expected a retry after WAL-full, saw {waits} waits"
+    );
+    assert!(
+        db.coordinator().segment_len() <= cap,
+        "{operation}: the WAL grew past its cap"
+    );
+    let expected = if operation == "put" { 8 } else { 10 };
+    assert_eq!(
+        db.pool(ShardType::State)
+            .collection_len(&collection)
+            .unwrap(),
+        Some(expected),
+        "{operation}: a concurrent write was lost"
+    );
+    drop(db);
+    let db = Database::open(root.clone()).unwrap();
+    assert_eq!(
+        db.pool(ShardType::State)
+            .collection_len(&collection)
+            .unwrap(),
+        Some(expected),
+        "{operation}: a concurrent write was lost after reopen"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Two writers can both see space before either publishes; the loser must
+/// release its locks, reclaim space, and retry rather than returning a
+/// WAL-full refusal.
+#[test]
+fn concurrent_publishers_retry_when_the_wal_fills_between_check_and_publish() {
+    finishes("concurrent full-WAL publishers", || {
+        for maintenance_interval_ms in [0, 3_600_000] {
+            for operation in ["put", "put_many", "commit"] {
+                run_concurrent_full_wal_case(maintenance_interval_ms, operation);
+            }
+        }
     });
 }

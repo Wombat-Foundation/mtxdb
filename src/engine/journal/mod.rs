@@ -124,6 +124,10 @@ const MAX_SEGMENT_LEN: u64 = (256 << 20) + FILE_HEADER_LEN as u64;
 /// group header, trailer, and any rounding between the two.
 pub(crate) const WAL_GROUP_FRAMING_RESERVE: u64 = 256;
 
+/// Bounded retry count when another publisher fills the WAL between a space
+/// wait and publication.
+pub(crate) const WAL_FULL_RETRY_ATTEMPTS: usize = 16;
+
 /// Segment size above which a sync forces a full index checkpoint, because only
 /// a full checkpoint records journal coverage and lets the segment be
 /// reclaimed. A quarter of [`MAX_SEGMENT_LEN`] leaves headroom for writes that
