@@ -17881,6 +17881,46 @@ fn a_reader_refresh_never_rewrites_the_deletion_ledger() {
 }
 
 #[test]
+fn a_failed_wal_less_delete_keeps_the_collection_visible() {
+    let dir = test_dir("failed_wal_less_delete");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD1; 16];
+    let id = [0x21; 16];
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    store
+        .put(
+            &collection,
+            &id,
+            &NodeData::new(bytes::Bytes::from_static(b"still live")),
+        )
+        .unwrap();
+    store.sync_all().unwrap();
+
+    // Make the atomic lifecycle replacement fail before it can rename a new
+    // table over the old one.
+    let temp = dir.join("collection.lifecycle.tmp");
+    fs::create_dir(&temp).unwrap();
+    assert!(store.delete_collection(&collection).is_err());
+    assert_eq!(
+        store.get(&collection, &id).unwrap().unwrap().bytes.as_ref(),
+        b"still live"
+    );
+    fs::remove_dir(&temp).unwrap();
+    drop(store);
+
+    let reopened = PackfileStorage::open_read_only(dir).unwrap();
+    assert_eq!(
+        reopened
+            .get(&collection, &id)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"still live"
+    );
+}
+
+#[test]
 fn a_read_only_handle_refuses_every_write() {
     use crate::template::{
         derive_collection_id, CollectionMetadata, FrameIdPolicy, PayloadPolicy, RecordIdentityRule,

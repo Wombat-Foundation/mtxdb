@@ -238,8 +238,15 @@ pub(crate) struct PoolLifecycle {
     base_dir: PathBuf,
     writable: bool,
     table: RwLock<LifecycleMap>,
+    /// Serializes durable transitions without blocking readers of `table` on
+    /// the lifecycle file's fsync and directory sync.
+    persist_lock: Mutex<()>,
+    /// Set while the file may differ from `table`: a delete is not saved yet,
+    /// or a save failed partway.
     dirty: AtomicBool,
-    cache: Mutex<Option<(LedgerStamp, LifecycleMap)>>,
+    /// The file version a reader last merged into `table`. Held across the
+    /// load and the merge, so an older version is never merged last.
+    merged: Mutex<Option<LedgerStamp>>,
 }
 
 impl PoolLifecycle {
@@ -248,8 +255,9 @@ impl PoolLifecycle {
             base_dir,
             writable,
             table: RwLock::new(table),
+            persist_lock: Mutex::new(()),
             dirty: AtomicBool::new(false),
-            cache: Mutex::new(None),
+            merged: Mutex::new(None),
         }
     }
 
@@ -288,21 +296,31 @@ impl PoolLifecycle {
             .max()
     }
 
-    /// Persist one transition immediately, before a recreated collection's
-    /// first frame.
+    /// Save one transition before it takes effect in memory: a direct delete,
+    /// or a recreation before its first frame.
+    ///
+    /// A failed save can already have replaced the file, for example when only
+    /// the directory sync failed. The old table is then written back at once;
+    /// if that fails too, the table stays dirty and the next sync repeats it
+    /// before reporting anything durable.
     pub(crate) fn set_entry_writer(
         &self,
         collection_id: &[u8; 16],
         entry: LifecycleEntry,
     ) -> Result<(), StorageError> {
         self.ensure_writable()?;
-        let mut table = self.table.write();
-        let mut next = table.clone();
+        let _persist = self.persist_lock.lock();
+        let mut next = self.table.read().clone();
         next.insert(*collection_id, entry);
-        write_atomic(&self.base_dir, &next)?;
-        *table = next;
+        if let Err(error) = write_atomic(&self.base_dir, &next) {
+            self.dirty.store(true, Ordering::Release);
+            if write_atomic(&self.base_dir, &self.table.read().clone()).is_ok() {
+                self.dirty.store(false, Ordering::Release);
+            }
+            return Err(error);
+        }
+        *self.table.write() = next;
         self.dirty.store(false, Ordering::Release);
-        *self.cache.lock() = None;
         Ok(())
     }
 
@@ -313,10 +331,10 @@ impl PoolLifecycle {
         entry: LifecycleEntry,
     ) -> Result<(), StorageError> {
         self.ensure_writable()?;
+        let _persist = self.persist_lock.lock();
         let mut table = self.table.write();
         table.insert(*collection_id, entry);
         self.dirty.store(true, Ordering::Release);
-        *self.cache.lock() = None;
         Ok(())
     }
 
@@ -326,30 +344,31 @@ impl PoolLifecycle {
             return Ok(());
         }
         self.ensure_writable()?;
-        let table = self.table.write();
+        let _persist = self.persist_lock.lock();
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
+        let table = self.table.read().clone();
         write_atomic(&self.base_dir, &table)?;
         self.dirty.store(false, Ordering::Release);
-        *self.cache.lock() = None;
         Ok(())
     }
 
-    fn load_cached(&self) -> Result<LifecycleMap, StorageError> {
+    /// The version of the lifecycle file on disk, or `None` for a pool nothing
+    /// has written yet.
+    fn file_stamp(&self) -> Result<Option<LedgerStamp>, StorageError> {
         let path = path(&self.base_dir);
         let mut retried = false;
         let metadata = loop {
             match fs::metadata(&path) {
                 Ok(metadata) => break metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    *self.cache.lock() = None;
                     // A reader can be attached to a pool nothing has written
                     // yet. With history, a missing lifecycle file was lost. A
                     // writer racing initialization may create it just before
                     // its first history file, so re-check once before refusing.
                     if !crate::shard::pool_has_history(&self.base_dir).map_err(StorageError::Io)? {
-                        return Ok(HashMap::new());
+                        return Ok(None);
                     }
                     if !retried {
                         retried = true;
@@ -364,20 +383,7 @@ impl PoolLifecycle {
         let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
         #[cfg(not(unix))]
         let inode = 0;
-        let stamp: LedgerStamp = (metadata.len(), metadata.modified().ok(), inode);
-        {
-            let cache = self.cache.lock();
-            if let Some((cached_stamp, cached_table)) = cache.as_ref() {
-                if *cached_stamp == stamp {
-                    return Ok(cached_table.clone());
-                }
-            }
-        }
-        let Some(table) = load(&self.base_dir)? else {
-            return Err(StorageError::Corrupt(missing_message(&path)));
-        };
-        *self.cache.lock() = Some((stamp, table.clone()));
-        Ok(table)
+        Ok(Some((metadata.len(), metadata.modified().ok(), inode)))
     }
 
     /// Merge the durable table into a reader's copy. Floors only rise, so the
@@ -387,19 +393,27 @@ impl PoolLifecycle {
         if self.writable {
             return Ok(());
         }
-        let disk = self.load_cached()?;
+        let mut merged = self.merged.lock();
+        let stamp = self.file_stamp()?;
+        if stamp.is_none() || *merged == stamp {
+            return Ok(());
+        }
+        let Some(disk) = load(&self.base_dir)? else {
+            return Err(StorageError::Corrupt(missing_message(&path(
+                &self.base_dir,
+            ))));
+        };
         let mut table = self.table.write();
         for (collection_id, disk_entry) in disk {
-            match table.get_mut(&collection_id) {
-                Some(entry) => {
+            table
+                .entry(collection_id)
+                .and_modify(|entry| {
                     entry.floor_seq = entry.floor_seq.max(disk_entry.floor_seq);
                     entry.state = disk_entry.state;
-                }
-                None => {
-                    table.insert(collection_id, disk_entry);
-                }
-            }
+                })
+                .or_insert(disk_entry);
         }
+        *merged = stamp;
         Ok(())
     }
 }

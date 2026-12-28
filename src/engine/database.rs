@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::config::RuntimeConfig;
 use crate::journal::{
     CommitReceipt, Journal, JournalCoordinator, SharedWalLock, StagedLookup, TxnStage,
-    TxnStageState, WAL_FULL_RETRY_ATTEMPTS,
+    TxnStageState, WAL_FULL_WAIT_BUDGET, WAL_SPACE_RETRY_POLL,
 };
 use crate::layout::{DatabaseLayout, ShardType};
 use crate::packfile::storage::{runs, OpenPath, PackfileStorage};
@@ -202,20 +202,20 @@ impl MaintenanceSignal {
         }
     }
 
-    fn request(&self) {
-        let mut state = self.state.lock();
-        state.requested = true;
-        self.cv.notify_all();
-    }
-
     fn stop(&self) {
         let mut state = self.state.lock();
         state.stop = true;
         self.cv.notify_all();
     }
 
-    fn completed(&self) -> u64 {
-        self.state.lock().completed
+    /// Ask for a checkpoint and wait up to `limit` for a pass to finish.
+    fn request_and_wait(&self, limit: Duration) {
+        let mut state = self.state.lock();
+        let completed = state.completed;
+        state.requested = true;
+        self.cv.notify_all();
+        self.cv
+            .wait_while_for(&mut state, |state| state.completed == completed, limit);
     }
 
     fn finish_pass(&self) {
@@ -224,12 +224,6 @@ impl MaintenanceSignal {
         self.cv.notify_all();
     }
 }
-
-/// Upper bound on how long a writer waits for WAL space to be reclaimed.
-const WAL_SPACE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Poll slice while waiting, also the pause between repeated maintenance
-/// requests when one checkpoint did not free enough space.
-const WAL_SPACE_RETRY_POLL: Duration = Duration::from_millis(25);
 
 /// Bounded full-WAL backpressure shared by direct pool writes and transaction
 /// commits. Callers invoke this before taking any collection or recovery lock.
@@ -260,101 +254,26 @@ impl WalSpaceWait {
         }
     }
 
-    fn refusal(&self, detail: &str) -> StorageError {
-        StorageError::WalFull(self.coordinator.full_segment_refusal(detail).to_string())
-    }
-
-    fn wait(&self, bytes: usize) -> Result<(), StorageError> {
-        let result = self.wait_inner(bytes);
-        if result.is_ok() {
-            #[cfg(test)]
-            {
-                let hook = self.post_wait_hook.lock().clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-        }
-        result
-    }
-
-    fn wait_inner(&self, bytes: usize) -> Result<(), StorageError> {
+    fn wait(&self, bytes: usize, budget: Duration) -> Result<(), StorageError> {
         #[cfg(test)]
         if self.disabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        if bytes == 0 {
-            return Ok(());
-        }
-        let mutation_bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let coordinator = &self.coordinator;
-        if !coordinator.wal_write_can_fit(mutation_bytes) {
-            return Err(self.refusal(&format!(
-                "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
-                coordinator.segment_cap()
-            )));
-        }
-        if coordinator.has_wal_space_for(mutation_bytes) {
-            return Ok(());
-        }
-        if let Some(signal) = &self.maintenance {
-            let started = Instant::now();
-            let mut completed = signal.completed();
-            signal.request();
-            loop {
-                if coordinator.has_wal_space_for(mutation_bytes) {
-                    return Ok(());
-                }
-                if !coordinator.wal_write_can_fit(mutation_bytes) {
-                    return Err(self.refusal(&format!(
-                        "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
-                        coordinator.segment_cap()
-                    )));
-                }
-                let elapsed = started.elapsed();
-                if elapsed >= WAL_SPACE_WAIT_TIMEOUT {
-                    return Err(self.refusal(&format!(
-                        "could not reclaim space for a {mutation_bytes}-byte write within {}ms",
-                        WAL_SPACE_WAIT_TIMEOUT.as_millis()
-                    )));
-                }
-                let wait = WAL_SPACE_WAIT_TIMEOUT
-                    .saturating_sub(elapsed)
-                    .min(WAL_SPACE_RETRY_POLL);
-                let observed = {
-                    let mut state = signal.state.lock();
-                    if state.completed == completed {
-                        signal.cv.wait_for(&mut state, wait);
-                    }
-                    state.completed
-                };
-                if observed != completed {
-                    completed = observed;
-                    // A pass finished without enough space; pause before
-                    // asking maintenance for another checkpoint.
-                    let remaining = WAL_SPACE_WAIT_TIMEOUT.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
-                        return Err(self.refusal(&format!(
-                            "could not reclaim space for a {mutation_bytes}-byte write within {}ms",
-                            WAL_SPACE_WAIT_TIMEOUT.as_millis()
-                        )));
-                    }
-                    std::thread::sleep(remaining.min(WAL_SPACE_RETRY_POLL));
-                }
-                if coordinator.has_wal_space_for(mutation_bytes) {
-                    return Ok(());
-                }
-                signal.request();
+        self.coordinator.wait_for_wal_space(bytes, budget, || {
+            if let Some(signal) = &self.maintenance {
+                signal.request_and_wait(WAL_SPACE_RETRY_POLL);
+                return Ok(());
+            }
+            DatabaseMaintenance::sync_pools(&self.pools)
+        })?;
+        #[cfg(test)]
+        {
+            let hook = self.post_wait_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
             }
         }
-        DatabaseMaintenance::sync_pools(&self.pools)?;
-        if coordinator.has_wal_space_for(mutation_bytes) {
-            Ok(())
-        } else {
-            Err(self.refusal(&format!(
-                "could not reclaim space for a {mutation_bytes}-byte write"
-            )))
-        }
+        Ok(())
     }
 }
 
@@ -952,25 +871,22 @@ impl DatabaseTransaction<'_> {
     /// returns [`StorageError::Internal`] with recovery guidance; the published
     /// transaction cannot be rolled back and recovery will retry it.
     pub fn commit(&self) -> Result<(), StorageError> {
-        let mut retries = 0usize;
+        let started = Instant::now();
         loop {
             // Wait for WAL space before taking any transaction or storage
             // lock: reclaiming space checkpoints pools and needs those locks.
             if self.stage.state() == TxnStageState::Active {
-                let bytes = self.stage.wal_bytes();
-                if bytes != 0 {
-                    self.database.wait_for_wal_space(bytes)?;
-                }
+                self.database.wal_space.wait(
+                    self.stage.wal_bytes(),
+                    WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed()),
+                )?;
             }
             match self.commit_once() {
                 Err(error)
                     if error.is_wal_full()
                         && self.stage.state() == TxnStageState::Active
                         && self.stage.published_receipt().is_none()
-                        && retries < WAL_FULL_RETRY_ATTEMPTS =>
-                {
-                    retries = retries.saturating_add(1);
-                }
+                        && started.elapsed() < WAL_FULL_WAIT_BUDGET => {}
                 result => return result,
             }
         }
@@ -1458,11 +1374,11 @@ impl Database {
         ));
         for pool in &pools {
             let weak = Arc::downgrade(&wal_space);
-            pool.set_wal_space_waiter(Arc::new(move |bytes| {
+            pool.set_wal_space_waiter(Arc::new(move |bytes, budget| {
                 let Some(wal_space) = weak.upgrade() else {
                     return Ok(());
                 };
-                wal_space.wait(bytes)
+                wal_space.wait(bytes, budget)
             }));
         }
 
@@ -1513,10 +1429,11 @@ impl Database {
     /// because reclaiming space needs those same locks.
     ///
     /// # Errors
-    /// Returns [`StorageError::WalFull`] when the write cannot fit or space
-    /// cannot be reclaimed in time, and propagates checkpoint I/O errors.
+    /// Returns [`StorageError::WalFull`] when space cannot be reclaimed in
+    /// time and an `InvalidInput` [`StorageError::Io`] when the write could not
+    /// fit even an empty WAL, and propagates checkpoint I/O errors.
     pub fn wait_for_wal_space(&self, bytes: usize) -> Result<(), StorageError> {
-        self.wal_space.wait(bytes)
+        self.wal_space.wait(bytes, WAL_FULL_WAIT_BUDGET)
     }
 
     #[cfg(test)]

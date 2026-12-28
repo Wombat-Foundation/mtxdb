@@ -124,9 +124,11 @@ const MAX_SEGMENT_LEN: u64 = (256 << 20) + FILE_HEADER_LEN as u64;
 /// group header, trailer, and any rounding between the two.
 pub(crate) const WAL_GROUP_FRAMING_RESERVE: u64 = 256;
 
-/// Bounded retry count when another publisher fills the WAL between a space
-/// wait and publication.
-pub(crate) const WAL_FULL_RETRY_ATTEMPTS: usize = 16;
+/// Total time one logical write may spend waiting and retrying a WAL-full
+/// publication. Retries share this budget rather than starting a new timeout.
+pub(crate) const WAL_FULL_WAIT_BUDGET: Duration = Duration::from_secs(10);
+/// Pause between attempts to reclaim WAL space for a waiting write.
+pub(crate) const WAL_SPACE_RETRY_POLL: Duration = Duration::from_millis(25);
 
 /// Segment size above which a sync forces a full index checkpoint, because only
 /// a full checkpoint records journal coverage and lets the segment be

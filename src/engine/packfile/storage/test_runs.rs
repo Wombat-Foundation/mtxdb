@@ -252,8 +252,6 @@ fn a_worker_hides_runs_loaded_under_an_old_floor_until_they_reload() {
         )
         .unwrap();
     recreate.commit().unwrap();
-    writer.sync_all().unwrap();
-    writer.wait_for_checkpoint();
 
     // Adopt the writer's live lifecycle entry and floor without reloading the
     // run store. The old runs belong to the previous floor and stay hidden.
@@ -267,6 +265,8 @@ fn a_worker_hides_runs_loaded_under_an_old_floor_until_they_reload() {
         reader.get(&collection, &new_node).unwrap().is_none(),
         "the new incarnation is not visible before the runs reload"
     );
+    writer.sync_all().unwrap();
+    writer.wait_for_checkpoint();
     reader.run_binding(&collection).unwrap().reload().unwrap();
     assert!(reader.get(&collection, &old_node).unwrap().is_none());
     assert_eq!(
@@ -343,5 +343,110 @@ fn a_worker_reads_past_the_pack_ownership_of_a_run_collection() {
     }
     drop(worker);
     drop(db);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A pool with one run-backed collection holding record 1, saved.
+fn run_pool(
+    name: &str,
+) -> (
+    PathBuf,
+    crate::database::Database,
+    RunCollectionConfig,
+    PackfileStorage,
+) {
+    use crate::database::{Database, PoolPolicies, PoolPolicy};
+    use crate::layout::ShardType;
+
+    let root = crate::test_scratch::root().join(format!("mtxdb-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let run = RunCollectionConfig {
+        collection_id: [0x77; 16],
+        value_len: 8,
+    };
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(run),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    put_run(&db, run, 1, false);
+    sync_state(&db);
+    let reader = PackfileStorage::open_with(
+        db.layout().pool_path(ShardType::State),
+        crate::OpenOptions::read_only().run_collection(run),
+    )
+    .unwrap();
+    (root, db, run, reader)
+}
+
+fn put_run(db: &crate::database::Database, run: RunCollectionConfig, id: u8, recreate: bool) {
+    use crate::layout::ShardType;
+    let txn = db.begin_transaction();
+    if recreate {
+        txn.delete_collection(ShardType::State, run.collection_id)
+            .unwrap();
+    }
+    let data = crate::storage::NodeData::new(bytes::Bytes::from(vec![id; 8]));
+    txn.put(ShardType::State, run.collection_id, [id; 16], &data)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+fn sync_state(db: &crate::database::Database) {
+    let pool = db.pool(crate::layout::ShardType::State);
+    pool.sync_all().unwrap();
+    pool.wait_for_checkpoint();
+}
+
+fn holds(reader: &PackfileStorage, run: RunCollectionConfig, id: u8) -> bool {
+    use crate::storage::StorageEngine;
+    reader.get(&run.collection_id, &[id; 16]).unwrap().is_some()
+}
+
+/// A reader can load the recreated collection's runs before it rereads the
+/// lifecycle file. The next refresh then finds no newer manifest, and must
+/// still show the live records.
+#[test]
+fn a_reader_keeps_recreated_runs_it_loaded_before_their_floor() {
+    let (root, db, run, reader) = run_pool("runs-before-floor");
+    put_run(&db, run, 2, true);
+    sync_state(&db);
+    reader
+        .run_binding(&run.collection_id)
+        .unwrap()
+        .reload()
+        .unwrap();
+    for refresh in 0..2 {
+        reader.refresh_collection(&run.collection_id).unwrap();
+        assert!(!holds(&reader, run, 1), "refresh {refresh}");
+        assert!(holds(&reader, run, 2), "refresh {refresh}");
+    }
+    drop((reader, db));
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The collection is recreated, and another thread adopts its floor, after this
+/// reload read the old runs. They must not be marked with the new floor.
+#[test]
+fn a_reload_racing_a_recreation_loads_the_runs_again() {
+    let (root, db, run, reader) = run_pool("reload-race");
+    let db = std::sync::Arc::new(db);
+    let binding = reader.run_binding(&run.collection_id).unwrap();
+    let (writer, lifecycle) = (
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&reader.lifecycle),
+    );
+    *binding.reload_hook.lock() = Some(Box::new(move || {
+        put_run(&writer, run, 2, true);
+        sync_state(&writer);
+        lifecycle.reload_reader().unwrap();
+    }));
+    binding.reload().unwrap();
+    assert!(!holds(&reader, run, 1), "the old runs took the new floor");
+    assert!(holds(&reader, run, 2), "the live runs stayed hidden");
+    drop((binding, reader, db));
     let _ = fs::remove_dir_all(root);
 }

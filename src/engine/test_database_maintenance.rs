@@ -389,7 +389,218 @@ fn a_batch_larger_than_the_group_limit_reclaims_between_chunks() {
     });
 }
 
-/// A write too large for the WAL is refused before publication, and the
+fn established_collection() -> ([u8; 16], crate::template::CollectionMetadata) {
+    use crate::template::{
+        derive_collection_id, CollectionMetadata, FrameIdPolicy, PayloadPolicy, RecordIdentityRule,
+        MEMBER_NAMESPACE_INTL,
+    };
+
+    let canonical_id = b"wal-full-established";
+    let metadata = CollectionMetadata {
+        member_namespace: Some(MEMBER_NAMESPACE_INTL),
+        collection_canonical_id: canonical_id.to_vec(),
+        record_id_rule: RecordIdentityRule {
+            policy: FrameIdPolicy::Key,
+            digest_algorithm: crate::storage::DigestAlgorithm::Blake3,
+        },
+        payload: PayloadPolicy::Source,
+        extension: None,
+        role: Some("system_auxiliary".to_owned()),
+        schema: None,
+    };
+    let collection = derive_collection_id(Some(MEMBER_NAMESPACE_INTL), canonical_id);
+    (collection, metadata)
+}
+
+/// A batch split over several journal groups is checked whole first: a
+/// collision or an entry that can never fit, however late in the batch, leaves
+/// nothing written.
+#[test]
+fn a_bad_entry_late_in_a_split_batch_writes_nothing() {
+    finishes("a split batch with a bad entry", || {
+        let root = test_root("split-batch-checked-first");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        db.coordinator().set_segment_cap(1 << 20);
+        let pool = db.pool(ShardType::State);
+        let (collection, metadata) = established_collection();
+        let record = |id: u8, len: usize| ([id; 16], NodeData::new(vec![id; len].into()));
+        pool.create_or_put_established(&collection, &metadata, &[record(9, 8)])
+            .unwrap();
+
+        let mut batch: Vec<_> = (1..9).map(|id| record(id, 200 << 10)).collect();
+        batch.push(record(9, 16));
+        for error in [
+            pool.create_or_put_established(&collection, &metadata, &batch),
+            pool.put_many_established(&collection, &batch),
+        ] {
+            let error = error.unwrap_err();
+            assert!(
+                matches!(error, crate::storage::StorageError::Collision(_)),
+                "{error}"
+            );
+        }
+        *batch.last_mut().unwrap() = record(10, 2 << 20);
+        for error in [
+            pool.create_or_put_established(&collection, &metadata, &batch),
+            pool.put_many_established(&collection, &batch),
+            pool.put_many(&collection, &batch).map(|_| ()),
+        ] {
+            let error = error.unwrap_err();
+            assert!(!error.is_would_block(), "{error}");
+        }
+        assert_eq!(pool.collection_len(&collection).unwrap(), Some(2));
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// The space a write waits for must cover what it encodes to. If it did not,
+/// the wait would succeed, the publish would fail, and the two would repeat.
+#[test]
+fn the_space_waited_for_covers_the_encoded_group() {
+    use crate::journal::{Mutation, TXN_STAGE_PUT_OVERHEAD_BYTES};
+
+    let root = test_root("wal-charge-covers-encoding");
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
+    let pool = db.pool(ShardType::State);
+    let put = |len: usize| Mutation::Put {
+        collection_id: [1; 16],
+        node_id: [2; 16],
+        payload: vec![0; len],
+    };
+    let remove = Mutation::RemoveRecord {
+        collection_id: [1; 16],
+        node_id: [2; 16],
+    };
+    let delete = Mutation::DeleteCollection {
+        collection_id: [1; 16],
+    };
+    for (group, payload) in [
+        (vec![put(0)], 0),
+        (vec![put(1000)], 1000),
+        (vec![remove], 0),
+        (vec![delete], 0),
+        ((0..500).map(|_| put(3)).collect(), 1500),
+    ] {
+        let before = db.coordinator().segment_len();
+        let published = pool.publish_mutations(&group).unwrap();
+        let encoded = db.coordinator().segment_len() - before;
+        let charged = payload + group.len() * TXN_STAGE_PUT_OVERHEAD_BYTES + 256;
+        assert!(encoded <= charged as u64, "{encoded} > {charged}");
+        pool.note_published_materialized(published);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// One write's waits and retries share one time limit, however often another
+/// writer takes the space first.
+#[test]
+fn retries_share_one_wait_budget() {
+    finishes("retries within one wait budget", || {
+        let root = test_root("one-wait-budget");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        db.coordinator().set_segment_cap(1 << 20);
+        // Nothing can reclaim: this pool never applies the group it published.
+        let pool = db.pool(ShardType::State);
+        let blocker = pool
+            .publish_mutations(&[crate::journal::Mutation::Put {
+                collection_id: [1; 16],
+                node_id: [1; 16],
+                payload: vec![0; 900 << 10],
+            }])
+            .unwrap();
+        let started = Instant::now();
+        let error = db
+            .pool(ShardType::EventDag)
+            .put(
+                &[2; 16],
+                &[2; 16],
+                &NodeData::new(vec![0; 200 << 10].into()),
+            )
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert!(error.is_wal_full(), "{error}");
+        assert!(waited >= Duration::from_secs(9), "gave up after {waited:?}");
+        assert!(waited < Duration::from_secs(15), "waited {waited:?}");
+        pool.note_published_materialized(blocker);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+#[test]
+fn established_writes_chunk_and_retry_at_a_small_wal_cap() {
+    finishes("established writes across a small WAL cap", || {
+        let root = test_root("established-full-wal-chunks");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        db.coordinator().set_segment_cap(1 << 20);
+        let (collection, metadata) = established_collection();
+        let records = |base: u8| {
+            (0..12_u8)
+                .map(|index| {
+                    let mut id = [0; 16];
+                    id[0] = base;
+                    id[1] = index;
+                    (
+                        id,
+                        NodeData::new(bytes::Bytes::from(vec![
+                            base.wrapping_add(index);
+                            128 << 10
+                        ])),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let pool = db.pool(ShardType::State);
+        let first = records(1);
+        pool.create_or_put_established(&collection, &metadata, &first)
+            .unwrap();
+        let second = records(2);
+        pool.put_many_established(&collection, &second).unwrap();
+        let upsert_id = [0xFE; 16];
+        pool.create_or_upsert_established_validated(
+            &collection,
+            &metadata,
+            &upsert_id,
+            &NodeData::new(bytes::Bytes::from(vec![0xFE; 128 << 10])),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        for (id, _) in first.iter().chain(&second) {
+            assert!(pool.get(&collection, id).unwrap().is_some());
+        }
+        assert!(pool.get(&collection, &upsert_id).unwrap().is_some());
+        drop(db);
+
+        let db = Database::open(root.clone()).unwrap();
+        assert!(db
+            .pool(ShardType::State)
+            .get(&collection, &upsert_id)
+            .unwrap()
+            .is_some());
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// A write too large for an empty WAL is rejected as invalid input, and the
 /// database remains usable without reopening.
 #[test]
 fn a_wal_refusal_leaves_the_database_usable() {
@@ -411,9 +622,15 @@ fn a_wal_refusal_leaves_the_database_usable() {
                 &NodeData::new(bytes::Bytes::from(vec![0x01; 1 << 20])),
             )
             .unwrap_err();
-        assert!(error.is_wal_full(), "expected a WalFull error, got {error}");
-        assert!(matches!(error, crate::storage::StorageError::WalFull(_)));
-        assert!(error.to_string().contains("segment is full"), "{error}");
+        assert!(
+            !error.is_wal_full(),
+            "an impossible write is not retryable: {error}"
+        );
+        assert!(matches!(
+            error,
+            crate::storage::StorageError::Io(ref io)
+                if io.kind() == std::io::ErrorKind::InvalidInput
+        ));
 
         let txn = db.begin_transaction();
         for index in 0..2_u8 {
@@ -426,9 +643,15 @@ fn a_wal_refusal_leaves_the_database_usable() {
             .unwrap();
         }
         let error = txn.commit().unwrap_err();
-        assert!(error.is_wal_full(), "expected a WalFull error, got {error}");
-        assert!(matches!(error, crate::storage::StorageError::WalFull(_)));
-        assert!(error.to_string().contains("segment is full"), "{error}");
+        assert!(
+            !error.is_wal_full(),
+            "an impossible transaction is not retryable: {error}"
+        );
+        assert!(matches!(
+            error,
+            crate::storage::StorageError::Io(ref io)
+                if io.kind() == std::io::ErrorKind::InvalidInput
+        ));
         drop(txn);
 
         // The refusals wrote nothing, and later small writes still work.
@@ -612,4 +835,59 @@ fn concurrent_publishers_retry_when_the_wal_fills_between_check_and_publish() {
             }
         }
     });
+}
+
+#[test]
+fn a_waiting_direct_write_does_not_hold_the_waiter_registration_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    let root = test_root("wal-waiter-lock");
+    let db = Arc::new(Database::open(root.clone()).unwrap());
+    let first_wait = Arc::new(AtomicBool::new(true));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    db.set_post_wal_wait_hook_for_test(Some(Arc::new(move || {
+        if first_wait.swap(false, Ordering::AcqRel) {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        }
+    })));
+
+    let first_db = Arc::clone(&db);
+    let first = std::thread::spawn(move || {
+        first_db
+            .pool(ShardType::State)
+            .put(
+                &[0xA1; 16],
+                &[0x01; 16],
+                &NodeData::new(bytes::Bytes::from_static(b"first")),
+            )
+            .unwrap();
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the first writer reached the wait callback");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let second_db = Arc::clone(&db);
+    let second = std::thread::spawn(move || {
+        let result = second_db.pool(ShardType::State).put(
+            &[0xA2; 16],
+            &[0x02; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"second")),
+        );
+        done_tx.send(result).unwrap();
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("another collection's writer must not wait on the callback lock")
+        .unwrap();
+    release_tx.send(()).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
 }

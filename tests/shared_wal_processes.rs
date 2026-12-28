@@ -412,12 +412,13 @@ const CLIMB_TO: u64 = 600;
 
 /// Read a counter the writer keeps raising, and a record it never changes,
 /// until the counter arrives. Neither may ever go back in time; a retryable
-/// refusal is allowed.
+/// refusal is allowed. How long the whole climb takes is up to the disk the
+/// writer syncs to, so only a counter that stops moving counts as stuck.
 fn climb(reader: &PackfileStorage) -> String {
-    let started = Instant::now();
+    let mut progressed = Instant::now();
     let (mut last, mut steps, mut reads, mut refused) = (0, 0_u64, 0_u64, 0_u64);
     while last < CLIMB_TO {
-        if started.elapsed() > READER_TIMEOUT {
+        if progressed.elapsed() > READER_TIMEOUT {
             return format!("stuck at {last} after {reads} reads, {refused} refused");
         }
         match reader.get_read_committed(&RUN_COLLECTION, &[run_node(1), run_node(2)]) {
@@ -433,7 +434,10 @@ fn climb(reader: &PackfileStorage) -> String {
                 if counter < last {
                     return format!("went back from {last} to {counter}");
                 }
-                steps = steps.saturating_add(u64::from(counter > last));
+                if counter > last {
+                    steps = steps.saturating_add(1);
+                    progressed = Instant::now();
+                }
                 last = counter;
                 reads = reads.saturating_add(1);
             }

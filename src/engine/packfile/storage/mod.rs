@@ -21,13 +21,13 @@ use crate::index::table::BucketUndo;
 use crate::index::{BucketIndex, InsertError};
 use crate::journal::{
     DurabilityToken, GroupCommitConfig, JournalCoordinator, Mutation as JournalMutation,
-    TXN_STAGE_PUT_OVERHEAD_BYTES, WAL_FULL_RETRY_ATTEMPTS,
+    TXN_STAGE_PUT_OVERHEAD_BYTES, WAL_FULL_WAIT_BUDGET,
 };
 use crate::packfile::{self, FrameMetadata, PackId, Record};
 use crate::shard;
 use crate::shard::{Shard, ShardPool};
 use crate::storage::{
-    collect_missing_established_records, hex16, validate_established_batch_inputs,
+    collect_missing_established_records, validate_established_batch_inputs,
     validate_established_upsert_inputs, Digest32, DigestAlgorithm, NodeData, NodeId, NodeRef,
     StorageEngine, StorageError,
 };
@@ -1838,12 +1838,23 @@ impl Drop for Published {
 /// a single record bigger than it still travels as one group.
 const PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES: usize = 64 << 20;
 
+/// Journal bytes charged for one put.
+fn put_journal_bytes(data: &NodeData) -> usize {
+    data.bytes
+        .len()
+        .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+}
+
+/// One journal group's share of a batch: its entries and the bytes it charges.
+type JournalChunk = (std::ops::Range<usize>, usize);
+
 /// Full pack scans one index-less lookup tries before giving up on a shard set
 /// that keeps changing underneath it.
 const OMITTED_SCAN_ATTEMPTS: usize = 8;
 
 /// Shared full-WAL policy installed by [`crate::Database`] on its pools.
-pub(crate) type WalSpaceWaiter = Arc<dyn Fn(usize) -> Result<(), StorageError> + Send + Sync>;
+pub(crate) type WalSpaceWaiter =
+    Arc<dyn Fn(usize, std::time::Duration) -> Result<(), StorageError> + Send + Sync>;
 
 struct PutManyProgress {
     generation: u64,
@@ -3517,18 +3528,27 @@ impl PackfileStorage {
     /// table write is flushed once after the logged group or direct mutation
     /// finishes applying.
     fn mark_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.lifecycle
+            .mark_entry(collection_id, self.deleted_entry()?)
+    }
+
+    fn deleted_entry(&self) -> Result<crate::lifecycle::LifecycleEntry, StorageError> {
         self.ensure_writable()?;
-        let floor_seq = self
-            .shards
-            .reserve_creation_seq()
-            .map_err(StorageError::Io)?;
-        self.lifecycle.mark_entry(
-            collection_id,
-            crate::lifecycle::LifecycleEntry {
-                floor_seq,
-                state: crate::lifecycle::LifecycleState::Deleted,
-            },
-        )
+        Ok(crate::lifecycle::LifecycleEntry {
+            floor_seq: self
+                .shards
+                .reserve_creation_seq()
+                .map_err(StorageError::Io)?,
+            state: crate::lifecycle::LifecycleState::Deleted,
+        })
+    }
+
+    /// Persist a direct delete before changing the live in-memory view. Unlike
+    /// transaction groups, this path has no durable WAL entry to replay if the
+    /// lifecycle write fails.
+    fn persist_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.lifecycle
+            .set_entry_writer(collection_id, self.deleted_entry()?)
     }
 
     /// Write the lifecycle table once if any delete in the completed group (or
@@ -5061,48 +5081,6 @@ impl PackfileStorage {
         .map_err(StorageError::Io)
     }
 
-    fn append_put_record(
-        &self,
-        collection_id: &[u8; 16],
-        id: &NodeId,
-        data: &NodeData,
-        metadata: Option<FrameMetadata>,
-    ) -> Result<(u16, u64, u64, Option<Published>), StorageError> {
-        // Reject an unwritable record before publishing: a failure after
-        // publication fails the whole database (see `Published`), and a bad
-        // input is the caller's error, not a storage failure.
-        let mut record = Record {
-            collection_id: *collection_id,
-            hash: *id,
-            data: data.bytes.clone(),
-            metadata,
-        };
-        Self::validate_put_record(
-            collection_id,
-            id,
-            data,
-            record.metadata.as_ref(),
-            self.journal().is_some(),
-        )?;
-        // Publish the group before writing its frame so the frame can carry the
-        // group's LSN as its record version. This mirrors the transaction path:
-        // the group is durable and visible from the WAL (and replayed on
-        // reopen), and the frame materializes it. A frame write that fails after
-        // publication fails the database until a reopen, when `replay_journal`
-        // stamps the same LSN, so the mutation never becomes an orphan.
-        let published = self.publish_mutation(|| JournalMutation::Put {
-            collection_id: *collection_id,
-            node_id: *id,
-            payload: data.bytes.to_vec(),
-        })?;
-        record.metadata = Self::stamp_last_write_lsn(
-            record.metadata,
-            published.as_ref().map(|published| published.last_lsn),
-        );
-        let (slot, offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
-        Ok((slot, offset, disk_bytes, published))
-    }
-
     /// Merge a group's LSN into a frame's metadata as its `last_write_lsn`.
     /// `None` (no journal, or replaying a group that already carries it) leaves
     /// the metadata as given.
@@ -5380,11 +5358,7 @@ impl PackfileStorage {
         data: &NodeData,
         metadata: Option<&FrameMetadata>,
     ) -> Result<(), StorageError> {
-        let bytes = data
-            .bytes
-            .len()
-            .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES);
-        self.retry_wal_full(bytes, || {
+        self.retry_wal_full(put_journal_bytes(data), || {
             let _snapshot_gate = self.read_snapshot_gate.lock();
             let collection_arc = self.put_mutex(collection_id);
             let _collection_guard = collection_arc.lock();
@@ -5653,51 +5627,21 @@ impl PackfileStorage {
         if entries.is_empty() {
             return Ok(0);
         }
-        // A batch larger than one journal group is published and applied in
-        // bounded chunks. The chunk cap also respects a small segment cap so
-        // each chunk can fit after a checkpoint.
-        let chunk_limit = if self.journaling_active() {
-            let half_cap = self.journal().map_or(usize::MAX, |journal| {
-                usize::try_from(journal.segment_cap() / 2).unwrap_or(usize::MAX)
-            });
-            PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES.min(half_cap).max(1)
-        } else {
-            usize::MAX
-        };
+        let chunks = self.journal_chunks(collection_id, entries, metadatas, 0)?;
         let mut total_written = 0usize;
-        let mut start = 0usize;
-        while start < entries.len() {
-            let mut end = start;
-            let mut chunk_bytes = 0usize;
-            while end < entries.len() {
-                let entry_bytes = entries[end]
-                    .1
-                    .bytes
-                    .len()
-                    .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES);
-                if end > start && chunk_bytes.saturating_add(entry_bytes) > chunk_limit {
-                    break;
-                }
-                chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
-                end = end.saturating_add(1);
-                if end > start && chunk_bytes >= chunk_limit {
-                    break;
-                }
-            }
-            let chunk_entries = &entries[start..end];
-            let chunk_metadatas = metadatas.map(|values| &values[start..end]);
-            let written = self.retry_wal_full(chunk_bytes, || {
+        for (range, bytes) in chunks {
+            let chunk_metadatas = metadatas.map(|values| &values[range.clone()]);
+            let written = self.retry_wal_full(bytes, || {
                 self.write_batch(collection_id, |needs_boundary| {
                     self.put_many_internal_locked(
                         collection_id,
-                        chunk_entries,
+                        &entries[range.clone()],
                         chunk_metadatas,
                         needs_boundary,
                     )
                 })
             })?;
             total_written = total_written.saturating_add(written);
-            start = end;
         }
         if total_written > 0 {
             self.put_many_calls.fetch_add(1, Ordering::Relaxed);
@@ -5714,9 +5658,110 @@ impl PackfileStorage {
         Ok(total_written)
     }
 
-    /// Append a batch for a collection whose packs are authoritative. Every
-    /// frame is published independently (as a single `put` would be), and no
-    /// index, cache, or delta entry is built.
+    /// Split a batch into chunks that each publish as one journal group. The
+    /// limit also respects a small segment cap, so every chunk can fit after a
+    /// checkpoint. `reserved` bytes (a genesis record) are charged to the first
+    /// chunk, which holds no entry when they leave no room for one. There is
+    /// always at least one chunk.
+    ///
+    /// A split batch is checked whole here, so an entry that can never be
+    /// written is refused before an earlier chunk is.
+    fn journal_chunks(
+        &self,
+        collection_id: &[u8; 16],
+        entries: &[(NodeId, NodeData)],
+        metadatas: Option<&[Option<FrameMetadata>]>,
+        reserved: usize,
+    ) -> Result<Vec<JournalChunk>, StorageError> {
+        let Some(journal) = self.journal() else {
+            // One chunk of everything; without a journal nothing is charged.
+            return Ok(std::iter::once((0..entries.len(), 0)).collect());
+        };
+        let limit = usize::try_from(journal.segment_cap() / 2)
+            .unwrap_or(usize::MAX)
+            .min(PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES);
+        let mut chunks = Vec::with_capacity(1);
+        let (mut start, mut bytes) = (0, reserved);
+        for (index, (_, data)) in entries.iter().enumerate() {
+            let charge = put_journal_bytes(data);
+            if bytes > 0 && bytes.saturating_add(charge) > limit {
+                chunks.push((start..index, bytes));
+                (start, bytes) = (index, 0);
+            }
+            bytes = bytes.saturating_add(charge);
+        }
+        chunks.push((start..entries.len(), bytes));
+        if chunks.len() > 1 {
+            Self::validate_put_many_inputs(collection_id, entries, metadatas, true)?;
+            for (_, bytes) in &chunks {
+                journal.check_wal_write_fits(*bytes)?;
+            }
+        }
+        Ok(chunks)
+    }
+
+    /// [`Self::journal_chunks`] for records that may already be stored. A split
+    /// batch is also refused here if any record collides with a stored one.
+    fn established_chunks(
+        &self,
+        collection_id: &[u8; 16],
+        records: &[(NodeId, NodeData)],
+        reserved: usize,
+    ) -> Result<Vec<JournalChunk>, StorageError> {
+        let chunks = self.journal_chunks(collection_id, records, None, reserved)?;
+        if chunks.len() > 1 {
+            collect_missing_established_records(records, |id| self.get(collection_id, id))?;
+        }
+        Ok(chunks)
+    }
+
+    /// Append the records an established collection does not hold yet, creating
+    /// it with its genesis record first when `may_create`.
+    fn put_established_chunk_locked(
+        &self,
+        collection_id: &[u8; 16],
+        expected_metadata: &CollectionMetadata,
+        records: &[(NodeId, NodeData)],
+        may_create: bool,
+        needs_boundary: &mut bool,
+    ) -> Result<usize, StorageError> {
+        let existing = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)?;
+        let mut candidates = Vec::with_capacity(records.len().saturating_add(1));
+        if let Some(existing) = existing {
+            let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
+                StorageError::Corrupt("malformed collection metadata record".to_owned())
+            })?;
+            if found != *expected_metadata {
+                found.validate_identity_collision(expected_metadata, collection_id)?;
+                return Err(StorageError::Internal(
+                    "collection metadata mismatch: existing genesis record differs".to_owned(),
+                ));
+            }
+            candidates.extend_from_slice(records);
+        } else {
+            if !may_create || self.try_collection_exists(collection_id)? {
+                return Err(StorageError::Internal(
+                    "genesis metadata must be written before the collection's first record"
+                        .to_owned(),
+                ));
+            }
+            candidates.push((
+                COLLECTION_METADATA_RECORD_ID,
+                NodeData::new(expected_metadata.encode().into()),
+            ));
+            candidates.extend_from_slice(records);
+        }
+
+        let missing =
+            collect_missing_established_records(&candidates, |id| self.get(collection_id, id))?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        self.put_many_internal_locked(collection_id, &missing, None, needs_boundary)
+    }
+
+    /// Append a batch for a collection whose packs are authoritative. No index,
+    /// cache, or delta entry is built.
     fn put_many_omitted_locked(
         &self,
         collection_id: &[u8; 16],
@@ -5743,25 +5788,15 @@ impl PackfileStorage {
                 .and_then(|metadatas| metadatas.get(index))
                 .cloned()
                 .flatten();
-            let (slot, disk_bytes, published) = if batch.is_some() {
-                let record = Record {
-                    collection_id: *collection_id,
-                    hash: *id,
-                    data: data.bytes.clone(),
-                    metadata: Self::stamp_last_write_lsn(metadata, batch_lsn),
-                };
-                let (slot, _offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
-                (slot, disk_bytes, None)
-            } else {
-                let (slot, _offset, disk_bytes, published) =
-                    self.append_put_record(collection_id, id, data, metadata)?;
-                (slot, disk_bytes, published)
+            let record = Record {
+                collection_id: *collection_id,
+                hash: *id,
+                data: data.bytes.clone(),
+                metadata: Self::stamp_last_write_lsn(metadata, batch_lsn),
             };
+            let (slot, _offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
             let pack_id = self.pack_id_for_slot(slot)?;
             self.record_new_shard_collection(pack_id, collection_id, disk_bytes);
-            if batch.is_none() {
-                self.note_published_materialized(published);
-            }
         }
         self.note_published_materialized(batch);
         // The first successful frame starts the new generation; only a
@@ -6219,63 +6254,24 @@ impl StorageEngine for PackfileStorage {
             ));
         }
 
-        self.wait_for_wal_space(
-            records
-                .iter()
-                .map(|(_, data)| {
-                    data.bytes
-                        .len()
-                        .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+        let genesis = put_journal_bytes(&NodeData::new(metadata.encode().into()));
+        let chunks = self.established_chunks(collection_id, records, genesis)?;
+        for (index, (range, bytes)) in chunks.into_iter().enumerate() {
+            self.retry_wal_full(bytes, || {
+                self.write_batch(collection_id, |needs_boundary| {
+                    // Only the first chunk may create the collection: a later
+                    // one must not bring back part of it after a delete.
+                    self.put_established_chunk_locked(
+                        collection_id,
+                        metadata,
+                        &records[range.clone()],
+                        index == 0,
+                        needs_boundary,
+                    )
                 })
-                .fold(256usize, usize::saturating_add),
-        )?;
-        self.write_batch(collection_id, |needs_boundary| {
-            if let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? {
-                let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
-                    StorageError::Corrupt("malformed collection metadata record".to_owned())
-                })?;
-                if found != *metadata {
-                    found.validate_identity_collision(metadata, collection_id)?;
-                    return Err(StorageError::Internal(
-                        "collection metadata mismatch: existing genesis record differs".to_owned(),
-                    ));
-                }
-                let mut to_append = Vec::with_capacity(records.len());
-                for (id, data) in records {
-                    if let Some(existing_rec) = self.get(collection_id, id)? {
-                        if existing_rec.bytes != data.bytes {
-                            return Err(StorageError::Collision(format!(
-                                "record collision on node {}",
-                                hex16(id)
-                            )));
-                        }
-                    } else {
-                        to_append.push((*id, data.clone()));
-                    }
-                }
-                if to_append.len() == 1 {
-                    let (id, data) = &to_append[0];
-                    return self.put_internal_locked(collection_id, id, data, None);
-                } else if !to_append.is_empty() {
-                    self.put_many_internal_locked(collection_id, &to_append, None, needs_boundary)?;
-                }
-            } else {
-                if self.try_collection_exists(collection_id)? {
-                    return Err(StorageError::Internal(
-                        "genesis metadata must be written before the collection's first record"
-                            .to_owned(),
-                    ));
-                }
-                let mut batch = Vec::with_capacity(records.len().saturating_add(1));
-                batch.push((
-                    COLLECTION_METADATA_RECORD_ID,
-                    NodeData::new(metadata.encode().into()),
-                ));
-                batch.extend_from_slice(records);
-                self.put_many_internal_locked(collection_id, &batch, None, needs_boundary)?;
-            }
-            Ok(())
-        })
+            })?;
+        }
+        Ok(())
     }
 
     fn put_many_established(
@@ -6288,50 +6284,53 @@ impl StorageEngine for PackfileStorage {
         if records.is_empty() {
             return Ok(());
         }
+        for (range, bytes) in self.established_chunks(collection_id, records, 0)? {
+            let chunk = &records[range];
+            self.retry_wal_full(bytes, || {
+                self.write_batch(collection_id, |needs_boundary| {
+                    let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)?
+                    else {
+                        return Err(StorageError::NotFound(*collection_id));
+                    };
+                    let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
+                        StorageError::Corrupt("malformed collection metadata record".to_owned())
+                    })?;
+                    if !found.verify_collection_id(collection_id) {
+                        return Err(StorageError::Corrupt(
+                            "stored collection metadata does not reproduce collection id"
+                                .to_owned(),
+                        ));
+                    }
 
-        self.wait_for_wal_space(
-            records
-                .iter()
-                .map(|(_, data)| {
-                    data.bytes
-                        .len()
-                        .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+                    let to_append = collect_missing_established_records(chunk, |id| {
+                        self.get(collection_id, id)
+                    })?;
+                    if to_append.is_empty() {
+                        return Ok(());
+                    }
+                    let written = self.put_many_internal_locked(
+                        collection_id,
+                        &to_append,
+                        None,
+                        needs_boundary,
+                    )?;
+                    if written > 0 {
+                        self.put_many_calls.fetch_add(1, Ordering::Relaxed);
+                        self.put_many_records
+                            .fetch_add(written as u64, Ordering::Relaxed);
+                        self.put_many_bytes.fetch_add(
+                            to_append
+                                .iter()
+                                .map(|(_, data)| data.bytes.len() as u64)
+                                .sum::<u64>(),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    Ok(())
                 })
-                .fold(256usize, usize::saturating_add),
-        )?;
-        self.write_batch(collection_id, |needs_boundary| {
-            let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? else {
-                return Err(StorageError::NotFound(*collection_id));
-            };
-            let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
-                StorageError::Corrupt("malformed collection metadata record".to_owned())
             })?;
-            if !found.verify_collection_id(collection_id) {
-                return Err(StorageError::Corrupt(
-                    "stored collection metadata does not reproduce collection id".to_owned(),
-                ));
-            }
-
-            let to_append =
-                collect_missing_established_records(records, |id| self.get(collection_id, id))?;
-            if !to_append.is_empty() {
-                let written =
-                    self.put_many_internal_locked(collection_id, &to_append, None, needs_boundary)?;
-                if written > 0 {
-                    self.put_many_calls.fetch_add(1, Ordering::Relaxed);
-                    self.put_many_records
-                        .fetch_add(written as u64, Ordering::Relaxed);
-                    self.put_many_bytes.fetch_add(
-                        to_append
-                            .iter()
-                            .map(|(_, data)| data.bytes.len() as u64)
-                            .sum::<u64>(),
-                        Ordering::Relaxed,
-                    );
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     fn create_or_upsert_established_validated(
@@ -6345,58 +6344,54 @@ impl StorageEngine for PackfileStorage {
         self.ensure_writable()?;
         validate_established_upsert_inputs(collection_id, metadata, node_id)?;
 
-        self.wait_for_wal_space(
-            data.bytes
-                .len()
-                .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
-                .saturating_add(256),
-        )?;
-        self.write_batch(collection_id, |needs_boundary| {
-            if let Some(existing_meta_rec) =
-                self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)?
-            {
-                let found =
-                    CollectionMetadata::decode(&existing_meta_rec.bytes).ok_or_else(|| {
-                        StorageError::Corrupt("malformed collection metadata record".to_owned())
-                    })?;
-                if found != *metadata {
-                    found.validate_identity_collision(metadata, collection_id)?;
-                    return Err(StorageError::Internal(
-                        "collection metadata mismatch: existing genesis record differs".to_owned(),
-                    ));
-                }
-
-                let existing = self.get(collection_id, node_id)?;
-                validate(existing.as_ref())?;
-
-                if let Some(existing) = existing {
-                    if existing.bytes == data.bytes {
-                        return Ok(());
+        let genesis = NodeData::new(metadata.encode().into());
+        let bytes = put_journal_bytes(&genesis).saturating_add(put_journal_bytes(data));
+        self.retry_wal_full(bytes, || {
+            self.write_batch(collection_id, |needs_boundary| {
+                if let Some(existing_meta_rec) =
+                    self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)?
+                {
+                    let found =
+                        CollectionMetadata::decode(&existing_meta_rec.bytes).ok_or_else(|| {
+                            StorageError::Corrupt("malformed collection metadata record".to_owned())
+                        })?;
+                    if found != *metadata {
+                        found.validate_identity_collision(metadata, collection_id)?;
+                        return Err(StorageError::Internal(
+                            "collection metadata mismatch: existing genesis record differs"
+                                .to_owned(),
+                        ));
                     }
+
+                    let existing = self.get(collection_id, node_id)?;
+                    validate(existing.as_ref())?;
+
+                    if let Some(existing) = existing {
+                        if existing.bytes == data.bytes {
+                            return Ok(());
+                        }
+                    }
+
+                    self.put_internal_locked(collection_id, node_id, data, None)?;
+                } else {
+                    if self.try_collection_exists(collection_id)? {
+                        return Err(StorageError::Internal(
+                            "genesis metadata must be written before the collection's first record"
+                                .to_owned(),
+                        ));
+                    }
+
+                    validate(None)?;
+
+                    let batch = [
+                        (COLLECTION_METADATA_RECORD_ID, genesis.clone()),
+                        (*node_id, data.clone()),
+                    ];
+                    self.put_many_internal_locked(collection_id, &batch, None, needs_boundary)?;
                 }
 
-                self.put_internal_locked(collection_id, node_id, data, None)?;
-            } else {
-                if self.try_collection_exists(collection_id)? {
-                    return Err(StorageError::Internal(
-                        "genesis metadata must be written before the collection's first record"
-                            .to_owned(),
-                    ));
-                }
-
-                validate(None)?;
-
-                let batch = [
-                    (
-                        COLLECTION_METADATA_RECORD_ID,
-                        NodeData::new(metadata.encode().into()),
-                    ),
-                    (*node_id, data.clone()),
-                ];
-                self.put_many_internal_locked(collection_id, &batch, None, needs_boundary)?;
-            }
-
-            Ok(())
+                Ok(())
+            })
         })
     }
 
@@ -6632,10 +6627,9 @@ impl StorageEngine for PackfileStorage {
             // after we remove it from the generation map.
             let collection_arc = self.put_mutex(collection_id);
             let _collection_guard = collection_arc.lock();
-            let mutation = JournalMutation::DeleteCollection {
+            let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
                 collection_id: *collection_id,
-            };
-            let published = self.publish_mutation(|| mutation.clone())?;
+            })?;
             if let Some(Published {
                 last_lsn,
                 journal: Some(journal),
@@ -6644,10 +6638,11 @@ impl StorageEngine for PackfileStorage {
             {
                 journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
             }
-            let write_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
-            let result = self
-                .apply_logged_mutation_locked(&mutation, write_lsn)
-                .and_then(|()| self.flush_lifecycle_dirty());
+            // Save the delete before hiding anything: without a journal there is
+            // nothing to replay if the save fails.
+            let result = self.persist_deleted_collection(collection_id).map(|()| {
+                self.finish_delete_collection_locked(collection_id);
+            });
             if result.is_ok() {
                 self.note_published_materialized(published);
             }
@@ -7370,45 +7365,22 @@ impl PackfileStorage {
         *self.wal_space_waiter.lock() = Some(waiter);
     }
 
-    /// Ensure the journal has room for a direct write carrying `bytes` of
-    /// charged mutation data. This must run before any collection lock is
-    /// taken, because reclaiming space checkpoints pools and takes those locks.
-    fn wait_for_wal_space(&self, bytes: usize) -> Result<(), StorageError> {
-        if bytes == 0 || !self.journaling_active() {
-            return Ok(());
-        }
-        let waiter = self.wal_space_waiter.lock().clone();
-        if let Some(waiter) = waiter {
-            return waiter(bytes);
-        }
+    /// Ensure the journal has room for a direct write charging `bytes`. This
+    /// must run before any collection lock is taken, because reclaiming space
+    /// checkpoints pools and takes those locks.
+    fn wait_for_wal_space(
+        &self,
+        bytes: usize,
+        budget: std::time::Duration,
+    ) -> Result<(), StorageError> {
         let Some(journal) = self.journal() else {
             return Ok(());
         };
-        let mutation_bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        if !journal.wal_write_can_fit(mutation_bytes) {
-            return Err(StorageError::WalFull(
-                journal
-                    .full_segment_refusal(&format!(
-                        "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
-                        journal.segment_cap()
-                    ))
-                    .to_string(),
-            ));
-        }
-        if journal.has_wal_space_for(mutation_bytes) {
-            return Ok(());
-        }
-        self.sync_all()?;
-        if journal.has_wal_space_for(mutation_bytes) {
-            Ok(())
-        } else {
-            Err(StorageError::WalFull(
-                journal
-                    .full_segment_refusal(&format!(
-                        "could not reclaim space for a {mutation_bytes}-byte write"
-                    ))
-                    .to_string(),
-            ))
+        // Cloned so that a waiting write does not hold the lock for others.
+        let waiter = self.wal_space_waiter.lock().clone();
+        match waiter {
+            Some(waiter) => waiter(bytes, budget),
+            None => journal.wait_for_wal_space(bytes, budget, || self.sync_all()),
         }
     }
 
@@ -7420,13 +7392,12 @@ impl PackfileStorage {
         bytes: usize,
         mut attempt: impl FnMut() -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let mut retries = 0usize;
+        let started = std::time::Instant::now();
         loop {
-            self.wait_for_wal_space(bytes)?;
+            let budget = WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed());
+            self.wait_for_wal_space(bytes, budget)?;
             match attempt() {
-                Err(error) if error.is_wal_full() && retries < WAL_FULL_RETRY_ATTEMPTS => {
-                    retries = retries.saturating_add(1);
-                }
+                Err(error) if error.is_wal_full() && started.elapsed() < WAL_FULL_WAIT_BUDGET => {}
                 result => return result,
             }
         }
@@ -7997,6 +7968,13 @@ impl PackfileStorage {
     /// The loaded index is dropped last, after everything that can fail.
     fn apply_delete_collection_locked(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         self.mark_deleted_collection(collection_id)?;
+        self.finish_delete_collection_locked(collection_id);
+        Ok(())
+    }
+
+    /// Drop a collection from the live in-memory view after its lifecycle
+    /// transition is already durable or dirty in the transaction group.
+    fn finish_delete_collection_locked(&self, collection_id: &[u8; 16]) {
         self.collections_write().remove(collection_id);
         self.live_roots.write().remove(collection_id);
         // A deleted collection cannot reuse an incremental repack cursor that
@@ -8012,7 +7990,6 @@ impl PackfileStorage {
         // a caller still owns its Arc permits a later put to obtain a second
         // mutex and bypass this deletion's serialization.
         self.remove_collection_shard_counts(collection_id);
-        Ok(())
     }
 
     fn record_published_mutation(&self, started: std::time::Instant) {
@@ -8042,6 +8019,10 @@ impl PackfileStorage {
         timings: &mut SyncTimings,
     ) -> Result<(), StorageError> {
         let dirty_lock_before = self.shards.dirty_lock_wait();
+        // Only a failed save leaves the table dirty here. The file may then
+        // name a delete that was reported as failed, which would hide the
+        // records this sync is about to call durable.
+        self.flush_lifecycle_dirty()?;
         if let Some(journal) = self.journal() {
             let flush_started = std::time::Instant::now();
             self.shards.flush_all()?;

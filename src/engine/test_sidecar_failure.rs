@@ -244,3 +244,66 @@ fn a_first_write_racing_a_delete_keeps_the_delete() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A direct delete on a WAL-less pool persists the lifecycle entry before it
+/// hides anything in memory. A failed ledger write must leave the collection
+/// visible and must not leave a dirty delete that a later delete flushes.
+#[test]
+fn a_failed_direct_delete_keeps_the_collection_visible_and_unmarked() {
+    let root = test_root("direct-delete-failure");
+    let dir = root.join("pool");
+    let store = crate::PackfileStorage::open(dir.clone()).unwrap();
+    let deleted = [0x68; 16];
+    let other = [0x69; 16];
+    let node = [1; 16];
+    for collection in [deleted, other] {
+        store
+            .put(
+                &collection,
+                &node,
+                &NodeData::new(bytes::Bytes::from_static(b"kept")),
+            )
+            .unwrap();
+    }
+    store.sync_all().unwrap();
+
+    crate::shard::fail_directory_sync_after(&dir, 0);
+    let error = store.delete_collection(&deleted).unwrap_err();
+    crate::shard::clear_directory_sync_failure(&dir);
+    assert!(matches!(error, StorageError::Io(_)), "{error:?}: {error}");
+    assert!(
+        store.collection_exists(&deleted),
+        "a failed delete must not hide the collection"
+    );
+    assert_eq!(
+        store.get(&deleted, &node).unwrap().unwrap().bytes,
+        "kept",
+        "a failed delete must keep its records readable"
+    );
+    let saved = crate::lifecycle::load(&dir).unwrap().unwrap_or_default();
+    assert!(
+        !crate::lifecycle::deleted_ids(&saved).contains(&deleted),
+        "a failed delete must not be persisted as deleted"
+    );
+
+    // Another successful delete must not flush the failed one from a dirty
+    // in-memory lifecycle table.
+    store.delete_collection(&other).unwrap();
+    let saved = crate::lifecycle::load(&dir).unwrap().unwrap();
+    assert!(
+        crate::lifecycle::deleted_ids(&saved).contains(&other),
+        "the successful delete must be persisted"
+    );
+    assert!(
+        !crate::lifecycle::deleted_ids(&saved).contains(&deleted),
+        "the failed delete must not resurface in a later flush"
+    );
+    assert!(
+        store.get(&deleted, &node).unwrap().is_some(),
+        "the failed delete must not hide records after another delete"
+    );
+    drop(store);
+    let reopened = crate::PackfileStorage::open(dir).unwrap();
+    assert!(reopened.get(&deleted, &node).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}

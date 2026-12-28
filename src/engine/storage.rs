@@ -326,7 +326,10 @@ pub trait StorageEngine: Send + Sync {
     /// implementations roll back the index changes of a partially-appended
     /// batch, so on error nothing is logically committed and there is no
     /// partial count to report — callers retry the whole batch, which is safe
-    /// because the writes are idempotent.
+    /// because the writes are idempotent. The exception is a batch too large for
+    /// one journal group (64 MiB, or half a smaller segment cap): it is checked
+    /// whole first, then written one group at a time, so an I/O error, a crash
+    /// or a full journal can leave its earlier groups committed.
     ///
     /// An empty batch commits nothing and is a no-op: it does not create the
     /// collection, so [`Self::collection_exists`] stays `false` and
@@ -439,6 +442,9 @@ pub trait StorageEngine: Send + Sync {
     ///     - Same node ID + same payload => idempotent success (skipped).
     ///     - Same node ID + different payload => [`StorageError::Collision`] collision failure.
     ///   - Appends any new records in `records`.
+    ///
+    /// A batch too large for one journal group is split as in
+    /// [`Self::put_many`], with the genesis record in the first group.
     ///
     /// # Errors
     /// Returns [`StorageError::Internal`] if inputs are invalid or if metadata

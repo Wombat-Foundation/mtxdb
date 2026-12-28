@@ -15,8 +15,10 @@ use super::{
     RecordExpectation, RecordVersions, Scan, SeededVersions, SegmentPosition, ShardType,
     SharedBoundary, StaleVersion, SyncCapture, SyncInFlightGuard, Weak, DURABILITY_WAIT_POLL,
     FILE_HEADER_LEN, MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN, REMEDIATING, SLOW_FSYNC_WARN,
-    WAL_GROUP_FRAMING_RESERVE,
+    WAL_GROUP_FRAMING_RESERVE, WAL_SPACE_RETRY_POLL,
 };
+use crate::storage::StorageError;
+use std::time::Duration;
 
 /// Encoded WAL bytes estimated for a group carrying `mutation_bytes`.
 fn needed_wal_bytes(mutation_bytes: u64) -> u64 {
@@ -1481,6 +1483,58 @@ impl JournalCoordinator {
             .segment_cap
             .saturating_sub(u64::try_from(FILE_HEADER_LEN).unwrap_or(u64::MAX));
         needed_wal_bytes(mutation_bytes) <= usable
+    }
+
+    /// Refuse a write that could not fit even an empty segment. Reclaiming can
+    /// never help it, so the error is not retryable.
+    pub(crate) fn check_wal_write_fits(&self, bytes: usize) -> Result<(), StorageError> {
+        if self.wal_write_can_fit(u64::try_from(bytes).unwrap_or(u64::MAX)) {
+            return Ok(());
+        }
+        Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a {bytes}-byte write cannot fit in a {}-byte WAL segment",
+                self.segment_cap()
+            ),
+        )))
+    }
+
+    /// Wait up to `budget` for room for a write charging `bytes`, calling
+    /// `reclaim` until there is. Callers must hold no collection or recovery
+    /// lock, because reclaiming checkpoints pools and takes those locks.
+    pub(crate) fn wait_for_wal_space(
+        &self,
+        bytes: usize,
+        budget: Duration,
+        mut reclaim: impl FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let charge = u64::try_from(bytes).unwrap_or(u64::MAX);
+        if self.has_wal_space_for(charge) {
+            return Ok(());
+        }
+        self.check_wal_write_fits(bytes)?;
+        let started = std::time::Instant::now();
+        loop {
+            reclaim()?;
+            if self.has_wal_space_for(charge) {
+                return Ok(());
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                let refusal = self.full_segment_refusal(&format!(
+                    "could not reclaim space for a {bytes}-byte write in time"
+                ));
+                return Err(StorageError::WalFull(refusal.to_string()));
+            }
+            // Pause so that a reclaim that cannot help yet is not repeated in
+            // a tight loop.
+            std::thread::sleep(remaining.min(WAL_SPACE_RETRY_POLL));
+            self.check_wal_write_fits(bytes)?;
+        }
     }
 
     /// The segment's live LSN and sequence numbering without scanning it.

@@ -181,7 +181,6 @@ pub(crate) fn refuse_unconfigured(pool_dir: &Path) -> Result<(), StorageError> {
 }
 
 /// An open run-backed collection.
-#[derive(Debug)]
 pub(crate) struct RunBinding {
     collection_id: [u8; 16],
     store: RwLock<RunStore>,
@@ -199,6 +198,9 @@ pub(crate) struct RunBinding {
     /// Floor the loaded run store belongs to. [`UNLOADED_FLOOR`] hides the
     /// runs until a reload adopts the current incarnation.
     loaded_floor: AtomicU32,
+    /// Runs once between loading runs and marking them with their floor.
+    #[cfg(test)]
+    pub(crate) reload_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// No loaded run state belongs to a floor yet, or it was hidden by a delete.
@@ -216,6 +218,8 @@ impl RunBinding {
             degraded_reason: parking_lot::Mutex::new(None),
             lifecycle: std::sync::OnceLock::new(),
             loaded_floor: AtomicU32::new(0),
+            #[cfg(test)]
+            reload_hook: parking_lot::Mutex::new(None),
         }
     }
 
@@ -226,14 +230,20 @@ impl RunBinding {
         self.sync_loaded_floor();
     }
 
-    /// Adopt the current lifecycle floor for the runs just loaded.
-    pub(crate) fn sync_loaded_floor(&self) {
-        let loaded = match self.lifecycle.get() {
+    /// The floor runs must belong to right now, or [`UNLOADED_FLOOR`] while the
+    /// collection is deleted.
+    fn current_floor(&self) -> u32 {
+        match self.lifecycle.get() {
             Some(lifecycle) if lifecycle.is_deleted(&self.collection_id) => UNLOADED_FLOOR,
             Some(lifecycle) => lifecycle.floor(&self.collection_id).unwrap_or(0),
             None => 0,
-        };
-        self.loaded_floor.store(loaded, Ordering::Release);
+        }
+    }
+
+    /// Adopt the current lifecycle floor for the runs just loaded.
+    pub(crate) fn sync_loaded_floor(&self) {
+        self.loaded_floor
+            .store(self.current_floor(), Ordering::Release);
     }
 
     /// Hide the runs until a later reload adopts a live incarnation.
@@ -244,14 +254,8 @@ impl RunBinding {
     /// Runs stay hidden after a delete and a recreation until they reload
     /// under the current incarnation's floor.
     fn is_visible(&self) -> bool {
-        let Some(lifecycle) = self.lifecycle.get() else {
-            return true;
-        };
-        if lifecycle.is_deleted(&self.collection_id) {
-            return false;
-        }
-        let current = lifecycle.floor(&self.collection_id).unwrap_or(0);
-        self.loaded_floor.load(Ordering::Acquire) == current && current != UNLOADED_FLOOR
+        let current = self.current_floor();
+        current != UNLOADED_FLOOR && self.loaded_floor.load(Ordering::Acquire) == current
     }
 
     /// Open a read-only worker's view of a run store another process writes.
@@ -280,10 +284,21 @@ impl RunBinding {
     /// Returns a run or I/O error; the previous view stays in place.
     pub(crate) fn reload(&self) -> Result<(), StorageError> {
         let mut store = self.store.write();
-        store.reload().map_err(store_error)?;
-        self.covered.store(store.coverage_lsn(), Ordering::Release);
-        self.sync_loaded_floor();
-        Ok(())
+        loop {
+            // Read the floor first: runs loaded before another thread adopts a
+            // recreation must not be marked with the recreation's floor.
+            let floor = self.current_floor();
+            store.reload().map_err(store_error)?;
+            self.covered.store(store.coverage_lsn(), Ordering::Release);
+            #[cfg(test)]
+            if let Some(hook) = self.reload_hook.lock().take() {
+                hook();
+            }
+            self.loaded_floor.store(floor, Ordering::Release);
+            if floor == self.current_floor() {
+                return Ok(());
+            }
+        }
     }
 
     /// Whether the writer has published a manifest this view has not adopted.
