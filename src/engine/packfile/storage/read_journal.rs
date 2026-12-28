@@ -962,14 +962,8 @@ impl PackfileStorage {
             return false;
         };
         // The caller holds the overlay lock and rebuilds the overlay from the
-        // log next, which puts it at or past these runs. A deleted collection
-        // keeps its stale run files hidden until a later recreation publishes
-        // a manifest.
+        // log next, which puts it at or past these runs.
         for binding in self.run_bindings.read().values() {
-            if deleted_collections.contains(&binding.collection_id()) {
-                binding.hide_until_reload();
-                continue;
-            }
             if binding.reload().is_err() {
                 self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
                 return false;

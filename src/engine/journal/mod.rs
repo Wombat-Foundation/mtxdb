@@ -18,6 +18,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::layout::ShardType;
 use crate::packfile::publish_signal::PublishSignal;
+use crate::storage::StorageError;
 
 use crc32fast::Hasher;
 
@@ -431,33 +432,61 @@ impl std::fmt::Display for StaleVersion {
 
 impl std::error::Error for StaleVersion {}
 
-/// A publication refused because the WAL segment is full, carried inside a
-/// [`std::io::ErrorKind::WouldBlock`] error so callers can tell it apart from
-/// any other blocked pool check.
-#[derive(Debug)]
-pub(crate) struct FullSegmentRefusal(String);
+/// A publish refused because the segment has no room, carried like
+/// [`StaleVersion`] so that no other `WouldBlock` is mistaken for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SegmentFull(String);
 
-impl FullSegmentRefusal {
-    pub(crate) fn new(message: String) -> Self {
-        Self(message)
-    }
-
-    /// Whether `error` is a typed WAL-full refusal from the coordinator.
-    pub(crate) fn is_refusal(error: &io::Error) -> bool {
-        error
-            .get_ref()
-            .and_then(|source| source.downcast_ref::<Self>())
-            .is_some()
-    }
-}
-
-impl std::fmt::Display for FullSegmentRefusal {
+impl std::fmt::Display for SegmentFull {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for FullSegmentRefusal {}
+impl std::error::Error for SegmentFull {}
+
+/// Convert a publish error into a typed storage error: a full segment becomes
+/// [`StorageError::WalFull`] and a version conflict [`StorageError::StaleRead`].
+pub(crate) fn publish_error(error: std::io::Error) -> StorageError {
+    let source = error.get_ref();
+    if let Some(stale) = source.and_then(|source| source.downcast_ref::<StaleVersion>()) {
+        return StorageError::StaleRead {
+            pool: stale.pool,
+            collection_id: stale.collection_id,
+            expected: stale.expected,
+            actual: stale.actual,
+        };
+    }
+    if source.is_some_and(<dyn std::error::Error + Send + Sync>::is::<SegmentFull>) {
+        return StorageError::WalFull(error.to_string());
+    }
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return StorageError::WouldBlock(error.to_string());
+    }
+    StorageError::Io(error)
+}
+
+/// Run one logical write, retrying while the WAL is full. `wait` runs before
+/// every attempt with the time left, and must be called with no collection or
+/// recovery lock held because it checkpoints pools.
+pub(crate) fn retry_wal_full<T>(
+    mut wait: impl FnMut(Duration) -> Result<(), StorageError>,
+    mut attempt: impl FnMut() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let started = std::time::Instant::now();
+    let remaining = || WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed());
+    loop {
+        wait(remaining())?;
+        match attempt() {
+            Err(error) if error.is_wal_full() && !remaining().is_zero() => {
+                // The space looked free but the publish was refused. Pause, so
+                // that this cannot spin until the time runs out.
+                std::thread::sleep(remaining().min(WAL_SPACE_RETRY_POLL));
+            }
+            result => return result,
+        }
+    }
+}
 
 /// Transaction-local mutation buffer used by
 /// [`crate::database::DatabaseTransaction`].

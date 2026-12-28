@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::RuntimeConfig;
 use crate::journal::{
-    CommitReceipt, Journal, JournalCoordinator, SharedWalLock, StagedLookup, TxnStage,
-    TxnStageState, WAL_FULL_WAIT_BUDGET, WAL_SPACE_RETRY_POLL,
+    publish_error, CommitReceipt, Journal, JournalCoordinator, SharedWalLock, StagedLookup,
+    TxnStage, TxnStageState, WAL_FULL_WAIT_BUDGET, WAL_SPACE_RETRY_POLL,
 };
 use crate::layout::{DatabaseLayout, ShardType};
 use crate::packfile::storage::{runs, OpenPath, PackfileStorage};
@@ -871,31 +871,17 @@ impl DatabaseTransaction<'_> {
     /// returns [`StorageError::Internal`] with recovery guidance; the published
     /// transaction cannot be rolled back and recovery will retry it.
     pub fn commit(&self) -> Result<(), StorageError> {
-        let started = Instant::now();
-        loop {
-            // Wait for WAL space before taking any transaction or storage
-            // lock: reclaiming space checkpoints pools and needs those locks.
-            if self.stage.state() == TxnStageState::Active {
-                self.database.wal_space.wait(
-                    self.stage.wal_bytes(),
-                    WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed()),
-                )?;
-            }
-            match self.commit_once() {
-                Err(error)
-                    if error.is_wal_full()
-                        && self.stage.state() == TxnStageState::Active
-                        && self.stage.published_receipt().is_none() =>
-                {
-                    let remaining = WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
-                        return Err(error);
-                    }
-                    std::thread::sleep(remaining.min(WAL_SPACE_RETRY_POLL));
+        // Wait for WAL space before taking any transaction or storage lock:
+        // reclaiming space checkpoints pools and needs those locks.
+        crate::journal::retry_wal_full(
+            |budget| {
+                if self.stage.state() != TxnStageState::Active {
+                    return Ok(());
                 }
-                result => return result,
-            }
-        }
+                self.database.wal_space.wait(self.stage.wal_bytes(), budget)
+            },
+            || self.commit_once(),
+        )
     }
 
     /// One commit attempt. Locks are held only for this call, so the caller
@@ -945,7 +931,7 @@ impl DatabaseTransaction<'_> {
             self.database.commit_phases.publish.add(started.elapsed());
             if let Err(error) = published {
                 drop(overlay.take());
-                return Err(stale_read_from_publish(error));
+                return Err(publish_error(error));
             }
             #[cfg(test)]
             if let Some(hook) = self.database.post_publish_hook.lock().clone() {
@@ -1046,7 +1032,7 @@ impl DatabaseTransaction<'_> {
             self.database
                 .coordinator
                 .check_expectations(&expectations, &record_expectations)
-                .map_err(stale_read_from_publish)?;
+                .map_err(publish_error)?;
         }
         self.stage.mark_empty_published().map_err(StorageError::Io)
     }
@@ -1802,7 +1788,7 @@ fn finish_open_pool(
         configured_run.and_then(|run_config| {
             store
                 .run_binding(&run_config.collection_id)
-                .filter(|binding| binding.is_degraded())
+                .filter(|binding| binding.is_degraded() || !binding.matches_lifecycle())
                 .and_then(|_| {
                     store
                         .detach_run_binding(&run_config.collection_id)
@@ -1892,7 +1878,9 @@ fn finish_run_rebuild(
             crate::storage::hex16(&config.collection_id),
             prior_covered.map_or_else(
                 || "no usable manifest".to_owned(),
-                |covered| format!("it covered LSN {covered}, the packs cover {pack_covered}")
+                |covered| format!(
+                    "its manifest at LSN {covered} does not match the packs at LSN {pack_covered}"
+                )
             )
         );
     }
@@ -1931,29 +1919,6 @@ pub(crate) fn shared_wal_seed_lsn(layout: &DatabaseLayout) -> u64 {
         watermark = watermark.max(PackfileStorage::read_journal_lsn(&dir));
     }
     watermark.saturating_add(1)
-}
-
-/// Convert a publish-path error into a typed storage error, surfacing a
-/// collection-version conflict as [`StorageError::StaleRead`].
-fn stale_read_from_publish(error: std::io::Error) -> StorageError {
-    if let Some(stale) = error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<crate::journal::StaleVersion>())
-    {
-        return StorageError::StaleRead {
-            pool: stale.pool,
-            collection_id: stale.collection_id,
-            expected: stale.expected,
-            actual: stale.actual,
-        };
-    }
-    if crate::journal::FullSegmentRefusal::is_refusal(&error) {
-        StorageError::WalFull(error.to_string())
-    } else if error.kind() == std::io::ErrorKind::WouldBlock {
-        StorageError::WouldBlock(error.to_string())
-    } else {
-        StorageError::Io(error)
-    }
 }
 
 fn storage_error_to_io(error: StorageError) -> io::Error {

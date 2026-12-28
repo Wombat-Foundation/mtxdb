@@ -652,10 +652,13 @@ fn a_replacement_preserves_the_dropped_delete_floor() {
         COLLECTION,
         8,
         covered + 1,
-        RunSource::pack_derived(PackDerivedProof {
-            collection_id: COLLECTION,
-            converted_through_lsn: 0,
-        }),
+        RunSource::pack_derived(
+            PackDerivedProof {
+                collection_id: COLLECTION,
+                converted_through_lsn: 0,
+            },
+            0,
+        ),
         0,
         |_| Ok(()),
     )
@@ -683,10 +686,13 @@ fn a_replacement_rejects_coverage_below_the_manifest() {
         COLLECTION,
         8,
         3,
-        RunSource::pack_derived(PackDerivedProof {
-            collection_id: COLLECTION,
-            converted_through_lsn: 0,
-        }),
+        RunSource::pack_derived(
+            PackDerivedProof {
+                collection_id: COLLECTION,
+                converted_through_lsn: 0,
+            },
+            0,
+        ),
         1,
         |_| Ok(()),
     )
@@ -711,7 +717,7 @@ fn clear_forgets_runs_and_keeps_writes_newer_than_the_boundary() {
     put(&mut store, 2, 2, 20);
     store.flush(2).expect("flush");
     put(&mut store, 3, 4, 40); // committed after the collection delete
-    store.clear(3).expect("clear");
+    store.clear(3, 0).expect("clear");
     assert_eq!((store.run_count(), store.coverage_lsn()), (0, 3));
     assert_eq!(store.delete_floor_lsn(), 3, "floor follows the clear");
     assert_eq!(store.get(&id(1)).expect("get"), None);
@@ -798,7 +804,7 @@ fn pending_clear_above_flush_boundary_does_not_drop_older_durable_writes() {
     put(&mut store, 1, 1, 10);
     store.flush(1).expect("flush");
     put(&mut store, 2, 2, 20);
-    assert_eq!(store.apply_clear(3).expect("clear"), Applied::Stored);
+    assert_eq!(store.apply_clear(3, 0).expect("clear"), Applied::Stored);
     assert_eq!(store.get(&id(1)).expect("get"), None);
     assert_eq!(store.get(&id(2)).expect("get"), None);
 
@@ -820,7 +826,7 @@ fn a_clear_can_be_reopened_and_does_not_revive_runs() {
     let mut store = create(&dir);
     put(&mut store, 1, 1, 10);
     store.flush(1).expect("flush");
-    store.clear(2).expect("clear");
+    store.clear(2, 0).expect("clear");
     drop(store);
     let mut reopened = reopen(&dir);
     assert_eq!(reopened.coverage_lsn(), 2);
@@ -838,7 +844,7 @@ fn a_recreate_in_the_same_group_as_a_clear_survives() {
     put(&mut store, 1, 1, 10);
     store.flush(1).expect("flush");
     put(&mut store, 2, 3, 20); // before the clear in group 3, so it dies
-    store.apply_clear(3).expect("clear");
+    store.apply_clear(3, 0).expect("clear");
     put(&mut store, 1, 3, 30);
     assert_eq!((read(&store, 1), read(&store, 2)), (Some(30), None));
     store.flush(3).expect("flush");
@@ -851,7 +857,7 @@ fn a_recreate_in_the_same_group_as_a_clear_survives() {
 fn a_durable_write_applied_after_a_later_clear_is_flushed() {
     let dir = TempDir::new();
     let mut store = create(&dir);
-    store.apply_clear(3).expect("clear");
+    store.apply_clear(3, 0).expect("clear");
     put(&mut store, 1, 2, 20); // an older group, materialized late
     assert_eq!(read(&store, 1), None, "hidden by the later clear");
     store.flush(2).expect("flush");
@@ -863,13 +869,13 @@ fn a_durable_write_applied_after_a_later_clear_is_flushed() {
 fn replaying_a_covered_clear_does_not_hide_the_runs() {
     let dir = TempDir::new();
     let mut store = create(&dir);
-    store.apply_clear(3).expect("clear");
+    store.apply_clear(3, 0).expect("clear");
     put(&mut store, 1, 3, 30);
     store.flush(3).expect("flush");
     drop(store);
     let mut reopened = reopen(&dir);
     assert_eq!(
-        reopened.apply_clear(3).expect("replay"),
+        reopened.apply_clear(3, 0).expect("replay"),
         Applied::AlreadyCovered
     );
     assert_eq!(read(&reopened, 1), Some(30));
@@ -881,7 +887,7 @@ fn iter_live_hides_every_cleared_memtable_entry() {
     let mut store = create(&dir);
     put(&mut store, 1, 4, 10);
     put(&mut store, 2, 1, 20); // cleared, and not the first entry
-    store.apply_clear(3).expect("clear");
+    store.apply_clear(3, 0).expect("clear");
     let live: Vec<(RunId, Vec<u8>)> = store
         .iter_live()
         .expect("iter")
@@ -896,7 +902,7 @@ fn the_run_written_by_a_clearing_flush_stays_readable() {
     let mut store = create(&dir);
     put(&mut store, 1, 1, 10);
     store.flush(1).expect("flush");
-    store.apply_clear(2).expect("clear");
+    store.apply_clear(2, 0).expect("clear");
     put(&mut store, 2, 3, 20);
     store.flush(3).expect("flush");
     assert_eq!((read(&store, 1), read(&store, 2)), (None, Some(20)));
@@ -929,7 +935,7 @@ fn apply_group(store: &mut RunStore, log: &[Group], lsn: u64) {
     for mutation in &log[usize::try_from(lsn.saturating_sub(1)).expect("small")] {
         match mutation {
             None => {
-                store.apply_clear(lsn).expect("apply clear");
+                store.apply_clear(lsn, 0).expect("apply clear");
             }
             Some((n, op)) => {
                 let record = RunRecord {
@@ -1216,7 +1222,7 @@ fn a_collection_delete_during_a_merge_discards_it() {
     ready_rx.recv().expect("merge staged");
     {
         let mut store = store.write();
-        store.apply_clear(5).expect("clear");
+        store.apply_clear(5, 0).expect("clear");
         store.flush(5).expect("flush clear");
     }
     go_tx.send(()).expect("let publish continue");
@@ -1462,7 +1468,7 @@ fn manifest_changed_compares_contents_when_a_generation_is_reused() {
         COLLECTION,
         8,
         5,
-        RunSource::pack_derived(proof),
+        RunSource::pack_derived(proof, 0),
         1,
         |run| {
             run.push(&RunEntry {
@@ -1546,10 +1552,13 @@ fn only_a_read_only_view_may_reload_and_only_a_writer_may_write() {
         view.apply(id(2), put_record(2, 20)),
         Err(RunStoreError::ReadOnly)
     ));
-    assert!(matches!(view.apply_clear(2), Err(RunStoreError::ReadOnly)));
+    assert!(matches!(
+        view.apply_clear(2, 0),
+        Err(RunStoreError::ReadOnly)
+    ));
     assert!(matches!(view.flush(2), Err(RunStoreError::ReadOnly)));
     assert!(matches!(view.compact(), Err(RunStoreError::ReadOnly)));
-    assert!(matches!(view.clear(2), Err(RunStoreError::ReadOnly)));
+    assert!(matches!(view.clear(2, 0), Err(RunStoreError::ReadOnly)));
     assert_eq!(read(&view, 1), Some(10), "the view still reads");
 
     // The shared compaction entry point a writer's sync uses must refuse too.
@@ -1609,7 +1618,7 @@ fn empty_stream_leaves_no_run_or_temp_file() {
         COLLECTION,
         8,
         9,
-        RunSource::pack_derived(proof),
+        RunSource::pack_derived(proof, 0),
         0,
         |_| Ok(()),
     )
@@ -1662,7 +1671,7 @@ fn a_pack_derived_replacement_needs_proof_when_the_manifest_is_gone() {
         RunSource {
             origin: RunOrigin::PackDerived,
             proof: None,
-            lifecycle_floor: 0,
+            incarnation_floor: 0,
         },
         1,
         |_| Ok(()),
@@ -1680,4 +1689,32 @@ fn a_pack_derived_replacement_needs_proof_when_the_manifest_is_gone() {
         after, after_manifest_removal,
         "the refused replace wrote nothing"
     );
+}
+
+/// A flush below a pending delete publishes the older incarnation's records, so
+/// its manifest must keep that incarnation's floor.
+#[test]
+fn a_flush_below_a_pending_delete_keeps_the_older_floor() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.clear(1, 4).expect("first delete");
+    store
+        .apply(
+            id(1),
+            RunRecord {
+                lsn: 2,
+                op: RunOp::Put(vec![1; 8]),
+            },
+        )
+        .expect("put");
+    store.apply_clear(3, 9).expect("second delete");
+    assert_eq!(store.incarnation_floor(), 9);
+    store.flush(2).expect("flush below the delete");
+    assert_eq!(store.incarnation_floor(), 9, "the writer sees the delete");
+    let published = RunStore::open_read_only(&dir.store(), COLLECTION, 8).expect("open");
+    assert_eq!(published.incarnation_floor(), 4);
+    assert!(published.get(&id(1)).expect("get").is_some());
+    store.flush(3).expect("flush the delete");
+    drop(store);
+    assert_eq!(reopen(&dir).incarnation_floor(), 9);
 }

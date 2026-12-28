@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -195,22 +195,12 @@ pub(crate) struct RunBinding {
     /// The pool's shared lifecycle table. Until attached (in direct binding
     /// tests), the runs are visible unconditionally.
     lifecycle: std::sync::OnceLock<std::sync::Arc<PoolLifecycle>>,
-    /// Floor the loaded run store belongs to. [`UNLOADED_FLOOR`] hides the
-    /// runs until a reload adopts the current incarnation.
-    loaded_floor: AtomicU32,
-    /// Runs once between loading runs and marking them with their floor.
-    #[cfg(test)]
-    pub(crate) reload_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
-
-/// No loaded run state belongs to a floor yet, or it was hidden by a delete.
-const UNLOADED_FLOOR: u32 = u32::MAX;
 
 impl RunBinding {
     /// Wrap an already-opened (or freshly rebuilt) store.
     pub(crate) fn from_store(collection_id: [u8; 16], store: RunStore) -> Self {
         let covered = store.coverage_lsn();
-        let floor = store.collection_floor();
         Self {
             collection_id,
             store: RwLock::new(store),
@@ -218,19 +208,15 @@ impl RunBinding {
             degraded: AtomicBool::new(false),
             degraded_reason: parking_lot::Mutex::new(None),
             lifecycle: std::sync::OnceLock::new(),
-            loaded_floor: AtomicU32::new(floor),
-            #[cfg(test)]
-            reload_hook: parking_lot::Mutex::new(None),
         }
     }
 
-    /// Share the pool lifecycle table. The loaded runs keep the floor their
-    /// manifest records until a reload adopts one written for another floor.
+    /// Share the pool lifecycle table, which decides whether the runs show.
     pub(crate) fn attach_lifecycle(&self, lifecycle: std::sync::Arc<PoolLifecycle>) {
         let _ = self.lifecycle.set(lifecycle);
     }
 
-    /// The lifecycle floor recorded for this collection, regardless of state.
+    /// The collection's current lifecycle floor; 0 if it was never deleted.
     fn lifecycle_floor(&self) -> u32 {
         self.lifecycle
             .get()
@@ -238,32 +224,19 @@ impl RunBinding {
             .unwrap_or(0)
     }
 
-    /// The floor runs must belong to right now, or [`UNLOADED_FLOOR`] while the
-    /// collection is deleted.
-    fn current_floor(&self) -> u32 {
-        match self.lifecycle.get() {
-            Some(lifecycle) if lifecycle.is_deleted(&self.collection_id) => UNLOADED_FLOOR,
-            Some(lifecycle) => lifecycle.floor(&self.collection_id).unwrap_or(0),
-            None => 0,
-        }
+    /// Whether `store` holds the current incarnation. A delete raises the floor
+    /// and leaves `store` behind it until the delete is applied or a newer
+    /// manifest is loaded. A reader can also load a manifest ahead of its
+    /// lifecycle table; those runs are the newer state, so they show.
+    fn is_visible(&self, store: &RunStore) -> bool {
+        store.incarnation_floor() >= self.lifecycle_floor()
     }
 
-    /// Adopt the current lifecycle floor for the runs just loaded.
-    pub(crate) fn sync_loaded_floor(&self) {
-        self.loaded_floor
-            .store(self.current_floor(), Ordering::Release);
-    }
-
-    /// Hide the runs until a later reload adopts a live incarnation.
-    pub(crate) fn hide_until_reload(&self) {
-        self.loaded_floor.store(UNLOADED_FLOOR, Ordering::Release);
-    }
-
-    /// Runs stay hidden after a delete and a recreation until they reload
-    /// under the current incarnation's floor.
-    fn is_visible(&self) -> bool {
-        let current = self.current_floor();
-        current != UNLOADED_FLOOR && self.loaded_floor.load(Ordering::Acquire) == current
+    /// Whether the runs record exactly the current incarnation, which a
+    /// writer's must once replay is done. A manifest older than the recorded
+    /// floor does not, so the open rebuilds it.
+    pub(crate) fn matches_lifecycle(&self) -> bool {
+        self.store.read().incarnation_floor() == self.lifecycle_floor()
     }
 
     /// Open a read-only worker's view of a run store another process writes.
@@ -292,20 +265,9 @@ impl RunBinding {
     /// Returns a run or I/O error; the previous view stays in place.
     pub(crate) fn reload(&self) -> Result<(), StorageError> {
         let mut store = self.store.write();
-        loop {
-            let floor_before = self.current_floor();
-            store.reload().map_err(store_error)?;
-            self.covered.store(store.coverage_lsn(), Ordering::Release);
-            #[cfg(test)]
-            if let Some(hook) = self.reload_hook.lock().take() {
-                hook();
-            }
-            self.loaded_floor
-                .store(store.collection_floor(), Ordering::Release);
-            if floor_before == self.current_floor() {
-                return Ok(());
-            }
-        }
+        store.reload().map_err(store_error)?;
+        self.covered.store(store.coverage_lsn(), Ordering::Release);
+        Ok(())
     }
 
     /// Whether the writer has published a manifest this view has not adopted.
@@ -351,15 +313,11 @@ impl RunBinding {
     /// is `None`.
     pub(crate) fn record_version(&self, id: &[u8; 16]) -> Result<Option<u64>, StorageError> {
         self.check_healthy()?;
-        if !self.is_visible() {
+        let store = self.store.read();
+        if !self.is_visible(&store) {
             return Ok(None);
         }
-        Ok(self
-            .store
-            .read()
-            .get(id)
-            .map_err(store_error)?
-            .map(|record| record.lsn))
+        Ok(store.get(id).map_err(store_error)?.map(|record| record.lsn))
     }
 
     /// The collection this binding stores.
@@ -376,10 +334,11 @@ impl RunBinding {
     /// One record from the runs, mapped to a storage error.
     pub(crate) fn get(&self, id: &[u8; 16]) -> Result<Option<RunRecord>, StorageError> {
         self.check_healthy()?;
-        if !self.is_visible() {
+        let store = self.store.read();
+        if !self.is_visible(&store) {
             return Ok(None);
         }
-        self.store.read().get(id).map_err(store_error)
+        store.get(id).map_err(store_error)
     }
 
     /// Many records from the runs, in request order.
@@ -388,10 +347,11 @@ impl RunBinding {
         ids: &[[u8; 16]],
     ) -> Result<Vec<Option<RunRecord>>, StorageError> {
         self.check_healthy()?;
-        if !self.is_visible() {
+        let store = self.store.read();
+        if !self.is_visible(&store) {
             return Ok(vec![None; ids.len()]);
         }
-        self.store.read().get_many(ids).map_err(store_error)
+        store.get_many(ids).map_err(store_error)
     }
 
     /// Every live record, flushed or not, from one view of the store. They are
@@ -400,7 +360,7 @@ impl RunBinding {
         self.check_healthy()?;
         let store = self.store.read();
         let covered = store.coverage_lsn();
-        if !self.is_visible() {
+        if !self.is_visible(&store) {
             return Ok((Vec::new(), covered));
         }
         let entries = store
@@ -460,7 +420,8 @@ impl RunBinding {
         match write {
             Some((id, op)) => store.apply(*id, RunRecord { lsn: group_lsn, op }),
             // Never `clear`: nothing says the log is durable through this group.
-            None => store.apply_clear(group_lsn),
+            // The pool raised the lifecycle floor before applying this here.
+            None => store.apply_clear(group_lsn, self.lifecycle_floor()),
         }
         .map_err(store_error)?;
         Ok(true)
@@ -496,11 +457,8 @@ impl RunBinding {
         self.check_healthy()?;
         let mut store = self.store.write();
         let through = through.max(store.coverage_lsn());
-        let floor = self.lifecycle_floor();
-        store.flush_at_floor(through, floor).map_err(store_error)?;
+        store.flush(through).map_err(store_error)?;
         self.covered.store(store.coverage_lsn(), Ordering::Release);
-        self.loaded_floor
-            .store(store.collection_floor(), Ordering::Release);
         Ok(())
     }
 }
@@ -713,13 +671,15 @@ impl PackfileStorage {
         // Runs are history: the pool needs its deletion ledger before them.
         crate::shard::create_pool_dir(&self.base_dir).map_err(StorageError::Io)?;
         let plan = self.plan_rebuild(collection_id, value_len, dest, chunk_budget_bytes)?;
-        let collection_floor = self.lifecycle.floor(&collection_id).unwrap_or(0);
         let result = RunStore::replace_with_stream(
             dest,
             collection_id,
             value_len,
             plan.boundary,
-            RunSource::pack_derived(plan.proof).with_lifecycle_floor(collection_floor),
+            RunSource::pack_derived(
+                plan.proof,
+                self.lifecycle.floor(&collection_id).unwrap_or(0),
+            ),
             plan.expected(),
             |run| plan.write_to(run),
         )

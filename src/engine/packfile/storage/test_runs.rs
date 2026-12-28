@@ -42,7 +42,7 @@ fn a_run_directory_without_its_configuration_is_refused() {
         CONFIG.collection_id,
         CONFIG.value_len,
         0,
-        RunSource::pack_derived(proof),
+        RunSource::pack_derived(proof, 0),
         0,
         |_| Ok(()),
     )
@@ -63,7 +63,7 @@ fn a_lagging_run_attaches_only_when_the_wal_spans_the_whole_gap() {
         CONFIG.collection_id,
         CONFIG.value_len,
         1,
-        RunSource::pack_derived(proof),
+        RunSource::pack_derived(proof, 0),
         0,
         |_| Ok(()),
     )
@@ -265,6 +265,11 @@ fn a_worker_hides_runs_loaded_under_an_old_floor_until_they_reload() {
         reader.get(&collection, &new_node).unwrap().is_none(),
         "the new incarnation is not visible before the runs reload"
     );
+    // Reloading a manifest that predates the recreation changes nothing.
+    reader.run_binding(&collection).unwrap().reload().unwrap();
+    assert!(reader.get(&collection, &old_node).unwrap().is_none());
+    assert!(reader.get(&collection, &new_node).unwrap().is_none());
+
     writer.sync_all().unwrap();
     writer.wait_for_checkpoint();
     reader.run_binding(&collection).unwrap().reload().unwrap();
@@ -355,7 +360,6 @@ fn run_pool(
     RunCollectionConfig,
     PackfileStorage,
 ) {
-    use crate::database::{Database, PoolPolicies, PoolPolicy};
     use crate::layout::ShardType;
 
     let root = crate::test_scratch::root().join(format!("mtxdb-{name}-{}", std::process::id()));
@@ -364,14 +368,7 @@ fn run_pool(
         collection_id: [0x77; 16],
         value_len: 8,
     };
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(run),
-            ..PoolPolicy::default()
-        },
-    );
-    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let db = open_run_db(&root, run);
     put_run(&db, run, 1, false);
     sync_state(&db);
     let reader = PackfileStorage::open_with(
@@ -380,6 +377,16 @@ fn run_pool(
     )
     .unwrap();
     (root, db, run, reader)
+}
+
+fn open_run_db(root: &std::path::Path, run: RunCollectionConfig) -> crate::database::Database {
+    use crate::database::{Database, PoolPolicies, PoolPolicy};
+    let policy = PoolPolicy {
+        run_collection: Some(run),
+        ..PoolPolicy::default()
+    };
+    let policies = PoolPolicies::default().with(crate::layout::ShardType::State, policy);
+    Database::open_with_policies(root.to_path_buf(), policies).unwrap()
 }
 
 fn put_run(db: &crate::database::Database, run: RunCollectionConfig, id: u8, recreate: bool) {
@@ -428,208 +435,167 @@ fn a_reader_keeps_recreated_runs_it_loaded_before_their_floor() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// The collection is recreated, and another thread adopts its floor, after this
-/// reload read the old runs. They must not be marked with the new floor.
+/// The lifecycle floor can move between any two steps of a refresh. Whichever
+/// of the two files a reader loads first, it shows no deleted record, and the
+/// next load of the other one shows the live records.
 #[test]
-fn a_reload_racing_a_recreation_loads_the_runs_again() {
-    let (root, db, run, reader) = run_pool("reload-race");
-    let db = std::sync::Arc::new(db);
-    let binding = reader.run_binding(&run.collection_id).unwrap();
-    let (writer, lifecycle) = (
-        std::sync::Arc::clone(&db),
-        std::sync::Arc::clone(&reader.lifecycle),
-    );
-    *binding.reload_hook.lock() = Some(Box::new(move || {
-        put_run(&writer, run, 2, true);
-        sync_state(&writer);
-        lifecycle.reload_reader().unwrap();
-    }));
-    binding.reload().unwrap();
-    assert!(!holds(&reader, run, 1), "the old runs took the new floor");
-    assert!(holds(&reader, run, 2), "the live runs stayed hidden");
-    drop((binding, reader, db));
-    let _ = fs::remove_dir_all(root);
+fn a_floor_that_moves_around_a_reload_neither_hides_nor_leaks_runs() {
+    for floor_first in [true, false] {
+        let (root, db, run, reader) = run_pool(&format!("floor-moves-{floor_first}"));
+        let binding = reader.run_binding(&run.collection_id).unwrap();
+        binding.reload().unwrap();
+        put_run(&db, run, 2, true);
+        if floor_first {
+            reader.lifecycle.reload_reader().unwrap();
+            assert!(!holds(&reader, run, 1), "the old runs took the new floor");
+        }
+        sync_state(&db);
+        for _ in 0..2 {
+            binding.reload().unwrap();
+            assert!(!holds(&reader, run, 1), "floor first: {floor_first}");
+            assert!(holds(&reader, run, 2), "floor first: {floor_first}");
+            reader.lifecycle.reload_reader().unwrap();
+        }
+        drop((binding, reader, db));
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
-/// A floor moved after a reload loaded new live runs must still show them on
-/// the next reload instead of hiding the collection until another flush.
+/// A manifest in the previous format has no incarnation floor. It is rejected
+/// and rebuilt from the packs in the current format so its records cannot be
+/// mistaken for the current incarnation.
 #[test]
-fn a_reload_with_a_moved_floor_shows_live_runs_on_the_next_reload() {
-    let (root, db, run, reader) = run_pool("reload-floor-moved");
+fn a_manifest_without_a_floor_is_rebuilt_from_the_packs() {
+    for recreated in [false, true] {
+        let (root, db, run, reader) = run_pool(&format!("old-manifest-{recreated}"));
+        put_run(&db, run, 2, recreated);
+        sync_state(&db);
+        let pool = db.layout().pool_path(crate::layout::ShardType::State);
+        drop((reader, db));
+
+        // A rebuild leaves the manifest it replaced until the next open.
+        let newest_manifest = || {
+            fs::read_dir(super::run_collection_dir(&pool, run.collection_id))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("manifest-"))
+                })
+                .max()
+                .unwrap()
+        };
+        let before = newest_manifest();
+        let mut bytes = fs::read(&before).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            3,
+            "the current manifest format"
+        );
+        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[68..72].fill(0);
+        let body = bytes.len() - 4;
+        let crc = crc32fast::hash(&bytes[..body]);
+        bytes[body..].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&before, bytes).unwrap();
+
+        let db = open_run_db(&root, run);
+        assert!(newest_manifest() != before, "rebuilt");
+        let state = db.pool(crate::layout::ShardType::State);
+        assert_eq!(holds(state, run, 1), !recreated);
+        assert!(holds(state, run, 2));
+        let repaired = newest_manifest();
+        let repaired = fs::read(&repaired).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(repaired[8..12].try_into().unwrap()),
+            3,
+            "the manifest must be rebuilt in the current format"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+/// A crash can leave a recreation in the log only. Replay restores the floor
+/// each delete set, so the reopened writer shows only the last incarnation.
+#[test]
+fn replayed_deletes_leave_the_last_incarnation_visible() {
+    let (root, db, run, reader) = run_pool("replayed-floors");
     put_run(&db, run, 2, true);
-    sync_state(&db);
-    let binding = reader.run_binding(&run.collection_id).unwrap();
-    let lifecycle = std::sync::Arc::clone(&reader.lifecycle);
-    *binding.reload_hook.lock() = Some(Box::new(move || {
-        lifecycle.reload_reader().unwrap();
-    }));
-    binding.reload().unwrap();
-    binding.reload().unwrap();
-    assert!(!holds(&reader, run, 1), "old runs stayed visible");
-    assert!(holds(&reader, run, 2), "live runs stayed hidden");
-    drop((binding, reader, db));
+    put_run(&db, run, 3, true);
+    drop((reader, db));
+    let db = open_run_db(&root, run);
+    let state = db.pool(crate::layout::ShardType::State);
+    for round in 0..2 {
+        assert!(!holds(state, run, 1), "round {round}");
+        assert!(!holds(state, run, 2), "round {round}");
+        assert!(holds(state, run, 3), "round {round}");
+        sync_state(&db);
+    }
+    drop(db);
     let _ = fs::remove_dir_all(root);
 }
 
-/// A manifest flushed before a delete belongs to the deleted incarnation. A
-/// refreshed or fresh reader must not show its records after a recreation
-/// until the writer publishes a manifest under the new floor.
+/// The writer publishes newer runs of the old incarnation, then deletes and
+/// recreates the collection without flushing. A manifest that is new to the
+/// reader is still the old incarnation's, for a live reader and a fresh open.
 #[test]
-fn a_reader_hides_a_manifest_from_the_deleted_incarnation() {
-    let (root, db, run, reader) = run_pool("manifest-old-floor");
+fn runs_published_before_a_delete_stay_hidden_after_the_recreation() {
+    let (root, db, run, reader) = run_pool("runs-before-delete");
     put_run(&db, run, 2, false);
     sync_state(&db);
     put_run(&db, run, 3, true);
-    // The transaction updated collection.lifecycle but did not flush runs.
     reader.refresh_collection(&run.collection_id).unwrap();
-    for id in [1, 2, 3] {
-        assert!(
-            !holds(&reader, run, id),
-            "refreshed reader showed record {id} from the deleted incarnation"
-        );
-    }
     let fresh = PackfileStorage::open_with(
         db.layout().pool_path(crate::layout::ShardType::State),
         crate::OpenOptions::read_only().run_collection(run),
     )
     .unwrap();
-    for id in [1, 2, 3] {
-        assert!(
-            !holds(&fresh, run, id),
-            "fresh reader showed record {id} from the deleted incarnation"
-        );
+    for view in [&reader, &fresh] {
+        assert!(!holds(view, run, 1), "a deleted record came back");
+        assert!(!holds(view, run, 2), "a deleted record came back");
     }
-
     sync_state(&db);
-    reader.refresh_collection(&run.collection_id).unwrap();
-    for id in [1, 2] {
-        assert!(!holds(&reader, run, id), "old record {id} returned");
-        assert!(!holds(&fresh, run, id), "old record {id} returned to fresh");
+    for view in [&reader, &fresh] {
+        view.refresh_collection(&run.collection_id).unwrap();
+        assert!(!holds(view, run, 2));
+        assert!(holds(view, run, 3), "the live runs stayed hidden");
     }
-    assert!(holds(&reader, run, 3), "new record missing after run flush");
-    drop(fresh);
+    drop((reader, fresh, db));
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A sync picks its flush boundary, then a transaction deletes and recreates
+/// the collection before the flush runs. The flushed runs hold only deleted
+/// records, so a reader must not take them for the new incarnation's.
+#[test]
+fn a_flush_overtaken_by_a_delete_does_not_expose_deleted_records() {
+    let (root, db, run, reader) = run_pool("flush-overtaken");
+    put_run(&db, run, 2, false);
+    let binding = db
+        .pool(crate::layout::ShardType::State)
+        .run_binding(&run.collection_id)
+        .unwrap();
+    let boundary = binding.record_version(&[2; 16]).unwrap().unwrap();
+    put_run(&db, run, 3, true);
+    binding.flush(boundary).unwrap();
     let fresh = PackfileStorage::open_with(
         db.layout().pool_path(crate::layout::ShardType::State),
         crate::OpenOptions::read_only().run_collection(run),
     )
     .unwrap();
-    assert!(holds(&fresh, run, 3), "new record missing on fresh open");
-    drop((fresh, reader, db));
-    let _ = fs::remove_dir_all(root);
-}
-
-/// A run manifest without lifecycle provenance is rebuilt from the packs so
-/// its records cannot be mistaken for the current incarnation.
-#[test]
-fn a_manifest_without_a_floor_is_rebuilt_from_the_packs() {
-    use crate::database::{Database, PoolPolicies, PoolPolicy};
-    use crate::layout::ShardType;
-    use crate::storage::StorageEngine;
-
-    let root =
-        crate::test_scratch::root().join(format!("mtxdb-run-old-manifest-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let collection = [0x78; 16];
-    let run = RunCollectionConfig {
-        collection_id: collection,
-        value_len: 8,
-    };
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(run),
-            ..PoolPolicy::default()
-        },
-    );
-    let db = Database::open_with_policies(root.clone(), policies).unwrap();
-    let txn = db.begin_transaction();
-    txn.put(
-        ShardType::State,
-        collection,
-        [1; 16],
-        &crate::storage::NodeData::new(bytes::Bytes::from_static(b"oldvalue")),
-    )
-    .unwrap();
-    txn.commit().unwrap();
-    let pool = db.pool(ShardType::State);
-    pool.sync_all().unwrap();
-    pool.wait_for_checkpoint();
-    drop(txn);
-    drop(db);
-
-    let run_dir = root
-        .join("mtpl-state")
-        .join("runs")
-        .join(format!("{:032x}", u128::from_be_bytes(collection)));
-    let manifest_path = fs::read_dir(&run_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("manifest-"))
-        })
-        .expect("run manifest");
-    let mut manifest = fs::read(&manifest_path).unwrap();
-    manifest[8..12].copy_from_slice(&2_u32.to_le_bytes());
-    manifest[68..72].copy_from_slice(&[0; 4]);
-    let body_len = manifest.len() - 4;
-    let crc = crc32fast::hash(&manifest[..body_len]);
-    manifest[body_len..].copy_from_slice(&crc.to_le_bytes());
-    fs::write(&manifest_path, &manifest).unwrap();
-
-    let reopened = Database::open_with_policies(root.clone(), policies).unwrap();
-    assert!(
-        reopened
-            .pool(ShardType::State)
-            .get(&collection, &[1; 16])
-            .unwrap()
-            .is_some(),
-        "the rebuilt manifest must expose the pack-backed record"
-    );
-    let repaired = fs::read_dir(&run_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("manifest-"))
-        })
-        .max()
-        .map(|path| fs::read(path).unwrap())
-        .expect("rebuilt manifest");
-    assert_eq!(
-        u32::from_le_bytes(repaired[8..12].try_into().unwrap()),
-        3,
-        "the manifest must be rebuilt in the current format"
-    );
-    drop(reopened);
-    let _ = fs::remove_dir_all(root);
-}
-
-/// A floor adopted while a reload still sees the old manifest keeps that
-/// manifest's runs hidden, and the next reload after a run flush shows the
-/// live incarnation.
-#[test]
-fn a_reload_that_races_a_floor_change_keeps_old_runs_hidden() {
-    let (root, db, run, reader) = run_pool("reload-floor-race");
-    put_run(&db, run, 2, true);
-    let binding = reader.run_binding(&run.collection_id).unwrap();
-    let lifecycle = std::sync::Arc::clone(&reader.lifecycle);
-    *binding.reload_hook.lock() = Some(Box::new(move || {
-        lifecycle.reload_reader().unwrap();
-    }));
-    binding.reload().unwrap();
-    assert!(!holds(&reader, run, 1), "old runs took the new floor");
-    assert!(!holds(&reader, run, 2), "unflushed runs became visible");
-
+    reader.refresh_collection(&run.collection_id).unwrap();
+    for view in [&reader, &fresh] {
+        assert!(!holds(view, run, 1), "a deleted record came back");
+        assert!(!holds(view, run, 2), "a deleted record came back");
+    }
     sync_state(&db);
-    binding.reload().unwrap();
-    assert!(
-        !holds(&reader, run, 1),
-        "old runs returned after the run flush"
-    );
-    assert!(holds(&reader, run, 2), "live runs stayed hidden");
-    drop((binding, reader, db));
+    for view in [&reader, &fresh] {
+        view.refresh_collection(&run.collection_id).unwrap();
+        assert!(!holds(view, run, 2));
+        assert!(holds(view, run, 3), "the live runs stayed hidden");
+    }
+    drop((binding, reader, fresh, db));
     let _ = fs::remove_dir_all(root);
 }

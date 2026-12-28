@@ -16028,7 +16028,7 @@ fn install_test_run_binding(
         collection,
         config.value_len,
         0,
-        crate::index::run_store::RunSource::pack_derived(proof),
+        crate::index::run_store::RunSource::pack_derived(proof, 0),
         0,
         |_| Ok(()),
     )
@@ -16056,7 +16056,7 @@ fn create_test_run_binding(pool_dir: &std::path::Path, collection: [u8; 16]) -> 
         collection,
         config.value_len,
         0,
-        crate::index::run_store::RunSource::pack_derived(proof),
+        crate::index::run_store::RunSource::pack_derived(proof, 0),
         0,
         |_| Ok(()),
     )

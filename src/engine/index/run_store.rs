@@ -18,7 +18,7 @@
 //! This type assumes one writer for its directory; it takes no lock of its own.
 //! The engine uses it as a rebuildable index for configured collections.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -57,9 +57,7 @@ struct RunPublication {
     run_number: u64,
     generation: u64,
     delete_floor_lsn: u64,
-    /// Lifecycle incarnation whose records the replacement run contains.
-    collection_floor: u32,
-    origin: RunOrigin,
+    source: RunSource,
 }
 
 /// What a run store's files are allowed to be replaced from.
@@ -92,23 +90,18 @@ pub(crate) struct PackDerivedProof {
 pub(crate) struct RunSource {
     origin: RunOrigin,
     proof: Option<PackDerivedProof>,
-    lifecycle_floor: u32,
+    /// The lifecycle floor of the incarnation being copied; 0 for none.
+    incarnation_floor: u32,
 }
 
 impl RunSource {
     /// A replacement backed by a durable proof outside the run files.
-    pub(crate) fn pack_derived(proof: PackDerivedProof) -> Self {
+    pub(crate) fn pack_derived(proof: PackDerivedProof, incarnation_floor: u32) -> Self {
         Self {
             origin: RunOrigin::PackDerived,
             proof: Some(proof),
-            lifecycle_floor: 0,
+            incarnation_floor,
         }
-    }
-
-    /// Record the lifecycle incarnation whose records the replacement holds.
-    pub(crate) fn with_lifecycle_floor(mut self, lifecycle_floor: u32) -> Self {
-        self.lifecycle_floor = lifecycle_floor;
-        self
     }
 }
 
@@ -264,9 +257,11 @@ struct Manifest {
     /// a [`RunStore::clear`] or a compaction that dropped `RunOp::Delete`.
     /// Conditional writes must never resurrect a version at or below it.
     delete_floor_lsn: u64,
-    /// Lifecycle incarnation whose records the published runs contain.
-    collection_floor: u32,
     next_run: u64,
+    /// The lifecycle floor of the incarnation these runs hold; 0 for a
+    /// collection that was never deleted. Older manifests have no reliable
+    /// floor and are rebuilt in this format from their packs.
+    incarnation_floor: u32,
     /// Oldest first.
     runs: Vec<RunRow>,
 }
@@ -295,7 +290,7 @@ impl Manifest {
         bytes.extend_from_slice(&self.covered_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.next_run.to_le_bytes());
         bytes.extend_from_slice(&count.to_le_bytes());
-        bytes.extend_from_slice(&self.collection_floor.to_le_bytes());
+        bytes.extend_from_slice(&self.incarnation_floor.to_le_bytes());
         for row in &self.runs {
             bytes.extend_from_slice(&row.number.to_le_bytes());
             bytes.extend_from_slice(&row.file_len.to_le_bytes());
@@ -340,8 +335,8 @@ impl Manifest {
             generation: le_u64(&body[40..48]),
             covered_lsn: le_u64(&body[48..56]),
             delete_floor_lsn: le_u64(&body[32..40]),
-            collection_floor: le_u32(&body[68..72]),
             next_run: le_u64(&body[56..64]),
+            incarnation_floor: le_u32(&body[68..72]),
             runs: Vec::with_capacity(count),
         };
         if manifest.value_len == 0 || manifest.value_len > MAX_VALUE_LEN {
@@ -627,10 +622,10 @@ pub struct RunStore {
     /// by LSN. A flush below the newest write must publish the version that
     /// was durable at its boundary, not silently drop it.
     older: HashMap<RunId, Vec<RunRecord>>,
-    /// Collection-delete LSNs applied in memory but not yet durable in a
-    /// manifest. Reads hide older data, but nothing is unlinked until the
-    /// delete's manifest is published.
-    pending_clears: BTreeSet<u64>,
+    /// Collection deletes applied in memory but not yet durable in a manifest,
+    /// by LSN, with the lifecycle floor each one set. Reads hide older data,
+    /// but nothing is unlinked until the delete's manifest is published.
+    pending_clears: BTreeMap<u64, u32>,
     poisoned: bool,
     /// Opened by [`RunStore::open_read_only`]. Its directory may be shared
     /// with a writer, so no mutating method may touch it, and only a view like
@@ -729,7 +724,6 @@ impl RunStore {
     ) -> Result<RunPublication, RunStoreError> {
         let origin = source.origin;
         let proof = source.proof;
-        let collection_floor = source.lifecycle_floor;
         let highest_run = highest_run_number(names);
         let Some(generation) = newest_manifest(names) else {
             if origin == RunOrigin::PackDerived {
@@ -739,8 +733,7 @@ impl RunStore {
                 run_number: highest_run.saturating_add(1),
                 generation: 1,
                 delete_floor_lsn: 0,
-                collection_floor,
-                origin,
+                source,
             });
         };
         match fs::read(manifest_path(dir, generation))
@@ -775,8 +768,7 @@ impl RunStore {
                     run_number: old.next_run.max(highest_run.saturating_add(1)),
                     generation: generation.saturating_add(1),
                     delete_floor_lsn: old.delete_floor_lsn,
-                    collection_floor,
-                    origin,
+                    source,
                 })
             }
             Err(RunStoreError::Corrupt(_)) if origin == RunOrigin::PackDerived => {
@@ -794,8 +786,7 @@ impl RunStore {
                     run_number: highest_run.saturating_add(1),
                     generation: generation.saturating_add(1),
                     delete_floor_lsn: 0,
-                    collection_floor,
-                    origin,
+                    source,
                 })
             }
             Err(error) => Err(error),
@@ -823,12 +814,12 @@ impl RunStore {
         let mut manifest = Manifest {
             collection_id,
             value_len,
-            origin: publication.origin,
+            origin: publication.source.origin,
             generation,
             covered_lsn,
             delete_floor_lsn,
-            collection_floor: publication.collection_floor,
             next_run: run_number,
+            incarnation_floor: publication.source.incarnation_floor,
             runs: Vec::new(),
         };
         if let Some(summary) = summary {
@@ -859,7 +850,7 @@ impl RunStore {
             runs,
             memtable: BTreeMap::new(),
             older: HashMap::new(),
-            pending_clears: BTreeSet::new(),
+            pending_clears: BTreeMap::new(),
             poisoned: false,
             read_only,
             #[cfg(test)]
@@ -1025,12 +1016,6 @@ impl RunStore {
         self.manifest.delete_floor_lsn
     }
 
-    /// Lifecycle incarnation whose records the published runs represent.
-    #[must_use]
-    pub(crate) fn collection_floor(&self) -> u32 {
-        self.manifest.collection_floor
-    }
-
     /// Number of live runs.
     #[must_use]
     pub fn run_count(&self) -> usize {
@@ -1179,10 +1164,21 @@ impl RunStore {
     /// pending, reads ignore the runs and every memtable record below it. A
     /// record at its LSN was applied after it, so it stays visible.
     fn clear_floor(&self) -> u64 {
-        self.pending_clears.last().copied().unwrap_or(0)
+        self.pending_clears
+            .last_key_value()
+            .map_or(0, |(lsn, _)| *lsn)
     }
 
-    /// Record an in-memory collection delete at `lsn`. It forgets only the
+    /// The lifecycle floor of the incarnation reads see: the newest pending
+    /// delete's, or the manifest's.
+    pub(crate) fn incarnation_floor(&self) -> u32 {
+        self.pending_clears
+            .last_key_value()
+            .map_or(self.manifest.incarnation_floor, |(_, floor)| *floor)
+    }
+
+    /// Record an in-memory collection delete at `lsn`, which set the
+    /// collection's lifecycle floor to `incarnation_floor`. It forgets only the
     /// writes already applied at `lsn`, which precede it in its commit group.
     /// Older writes are hidden but kept, and no run is unlinked, until
     /// [`Self::flush`] publishes a manifest at or above it: a flush below the
@@ -1190,7 +1186,11 @@ impl RunStore {
     ///
     /// # Errors
     /// Returns [`RunStoreError::Poisoned`].
-    pub fn apply_clear(&mut self, lsn: u64) -> Result<Applied, RunStoreError> {
+    pub fn apply_clear(
+        &mut self,
+        lsn: u64,
+        incarnation_floor: u32,
+    ) -> Result<Applied, RunStoreError> {
         self.ensure_writable()?;
         // Includes the covered LSN itself: replaying that delete would hide
         // the writes that followed it in its group and are already in a run.
@@ -1215,7 +1215,7 @@ impl RunStore {
             }
         });
         older.retain(|_, history| !history.is_empty());
-        self.pending_clears.insert(lsn);
+        self.pending_clears.insert(lsn, incarnation_floor);
         Ok(Applied::Stored)
     }
 
@@ -1325,16 +1325,6 @@ impl RunStore {
     /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
     /// Any failure while publishing poisons the store.
     pub fn flush(&mut self, through: u64) -> Result<(), RunStoreError> {
-        self.flush_at_floor(through, self.manifest.collection_floor)
-    }
-
-    /// Flush through `through` and record the lifecycle incarnation whose
-    /// records the resulting manifest holds.
-    pub(crate) fn flush_at_floor(
-        &mut self,
-        through: u64,
-        collection_floor: u32,
-    ) -> Result<(), RunStoreError> {
         self.ensure_writable()?;
         let covered = self.manifest.covered_lsn;
         if through < covered {
@@ -1342,8 +1332,12 @@ impl RunStore {
         }
         // A collection delete at or below the boundary makes every older
         // source irrelevant to this snapshot.
-        let effective_clear = self.pending_clears.range(..=through).next_back().copied();
-        let min_lsn = effective_clear.unwrap_or(0);
+        let effective_clear = self
+            .pending_clears
+            .range(..=through)
+            .next_back()
+            .map(|(lsn, floor)| (*lsn, *floor));
+        let min_lsn = effective_clear.map_or(0, |(lsn, _)| lsn);
         // Move entries out rather than cloning the whole memtable: a flush is
         // often the largest allocation in the process, and it is supposed to
         // cap memory, not double it.
@@ -1375,15 +1369,11 @@ impl RunStore {
             }
             keep.insert(id, latest);
         }
-        if effective_clear.is_none()
-            && flushable.is_empty()
-            && through == covered
-            && collection_floor == self.manifest.collection_floor
-        {
+        if effective_clear.is_none() && flushable.is_empty() && through == covered {
             self.memtable = keep;
             return Ok(());
         }
-        let result = self.publish_flush(through, collection_floor, effective_clear, &flushable);
+        let result = self.publish_flush(through, effective_clear, &flushable);
         match result {
             Ok(replaced) => {
                 if effective_clear.is_some() {
@@ -1397,7 +1387,7 @@ impl RunStore {
                     history.retain(|record| record.lsn > through);
                     !history.is_empty()
                 });
-                self.pending_clears.retain(|clear| *clear > through);
+                self.pending_clears.retain(|clear, _| *clear > through);
                 Ok(())
             }
             Err(error) => {
@@ -1425,15 +1415,14 @@ impl RunStore {
     fn publish_flush(
         &mut self,
         through: u64,
-        collection_floor: u32,
-        effective_clear: Option<u64>,
+        effective_clear: Option<(u64, u32)>,
         entries: &BTreeMap<RunId, RunRecord>,
     ) -> Result<Vec<RunRow>, RunStoreError> {
         let mut next = self.manifest.clone();
         next.covered_lsn = through;
-        next.collection_floor = collection_floor;
-        let replaced = if let Some(clear) = effective_clear {
+        let replaced = if let Some((clear, floor)) = effective_clear {
             next.delete_floor_lsn = next.delete_floor_lsn.max(clear);
+            next.incarnation_floor = floor;
             std::mem::take(&mut next.runs)
         } else {
             Vec::new()
@@ -1479,8 +1468,8 @@ impl RunStore {
     /// # Errors
     /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
     /// Any failure while publishing poisons the store.
-    pub fn clear(&mut self, through: u64) -> Result<(), RunStoreError> {
-        self.apply_clear(through)?;
+    pub fn clear(&mut self, through: u64, incarnation_floor: u32) -> Result<(), RunStoreError> {
+        self.apply_clear(through, incarnation_floor)?;
         self.flush(through)
     }
 

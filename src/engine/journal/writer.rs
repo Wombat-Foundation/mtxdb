@@ -10,8 +10,8 @@ use super::{
     read_range_into, scan_bytes, scan_groups_from, sync_parent_dir, validate_file_header,
     write_file_header, CommitReceipt, File, GroupDirectoryStats, GroupMark, HashMap, Hasher,
     Journal, MarkSlot, Mutation, OpenOptions, Path, Read, Reclaim, ReclaimedHistory, Scan, Seek,
-    SeekFrom, ShardType, SharedBoundary, Write, FILE_HEADER_LEN, MARK_SLOT_LEN, MARK_SLOT_OFFSETS,
-    MAX_GROUP_LEN, MAX_SEGMENT_LEN, POOL_SLOTS, UNPROFITABLE_REWRITE_MIN_COPY,
+    SeekFrom, SegmentFull, ShardType, SharedBoundary, Write, FILE_HEADER_LEN, MARK_SLOT_LEN,
+    MARK_SLOT_OFFSETS, MAX_GROUP_LEN, MAX_SEGMENT_LEN, POOL_SLOTS, UNPROFITABLE_REWRITE_MIN_COPY,
     UNPROFITABLE_REWRITE_RATIO,
 };
 #[cfg(test)]
@@ -504,7 +504,9 @@ impl Journal {
         if self.file_len.saturating_add(group_size) > self.segment_cap {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "journal segment is full; drain/rotate before accepting more writes",
+                SegmentFull(
+                    "journal segment is full; drain/rotate before accepting more writes".to_owned(),
+                ),
             ));
         }
         let next_sequence = sequence

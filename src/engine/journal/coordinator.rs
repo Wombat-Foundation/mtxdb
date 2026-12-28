@@ -12,10 +12,10 @@ use super::{
     DurabilityStats, DurabilityToken, DurableWaitTotals, GroupCommitConfig, GroupDirectoryStats,
     HashMap, Journal, JournalCoordinator, JournalSyncTimings, Mutation, Mutex, MutexGuard,
     Ordering, Path, PathBuf, PendingPromotion, PreSyncHook, PublishSignal, Reclaim, ReclaimStall,
-    RecordExpectation, RecordVersions, Scan, SeededVersions, SegmentPosition, ShardType,
-    SharedBoundary, StaleVersion, SyncCapture, SyncInFlightGuard, Weak, DURABILITY_WAIT_POLL,
-    FILE_HEADER_LEN, MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN, REMEDIATING, SLOW_FSYNC_WARN,
-    WAL_GROUP_FRAMING_RESERVE, WAL_SPACE_RETRY_POLL,
+    RecordExpectation, RecordVersions, Scan, SeededVersions, SegmentFull, SegmentPosition,
+    ShardType, SharedBoundary, StaleVersion, SyncCapture, SyncInFlightGuard, Weak,
+    DURABILITY_WAIT_POLL, FILE_HEADER_LEN, MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN,
+    REMEDIATING, SLOW_FSYNC_WARN, WAL_GROUP_FRAMING_RESERVE, WAL_SPACE_RETRY_POLL,
 };
 use crate::storage::StorageError;
 use std::time::Duration;
@@ -732,28 +732,30 @@ impl JournalCoordinator {
         self.explain_full_segment(
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("journal segment is full; {detail}"),
+                SegmentFull(format!("journal segment is full; {detail}")),
             ),
             &journal,
         )
     }
 
-    /// The typed error for a commit refused because the segment is full,
-    /// naming the pools reclaim is waiting on when that is known.
+    /// The error for a commit refused because the segment is full, naming the
+    /// pools reclaim is waiting on when that is known.
     fn explain_full_segment(&self, error: io::Error, journal: &Journal) -> io::Error {
-        if error.kind() != io::ErrorKind::WouldBlock {
-            return error;
+        if error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<SegmentFull>)
+        {
+            let blockers = journal.blocking_pools(&self.coverage.lock().covered);
+            if !blockers.is_empty() {
+                return io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    SegmentFull(format!(
+                        "{error}; reclaim is waiting on pools {blockers:?} to report coverage"
+                    )),
+                );
+            }
         }
-        let mut message = error.to_string();
-        let blockers = journal.blocking_pools(&self.coverage.lock().covered);
-        if !blockers.is_empty() {
-            message =
-                format!("{message}; reclaim is waiting on pools {blockers:?} to report coverage");
-        }
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            super::FullSegmentRefusal::new(message),
-        )
+        error
     }
 
     /// Build a coordinator whose groups draw their sequence from a shared,
@@ -1528,10 +1530,9 @@ impl JournalCoordinator {
             }
             let remaining = budget.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                let refusal = self.full_segment_refusal(&format!(
+                return Err(super::publish_error(self.full_segment_refusal(&format!(
                     "could not reclaim space for a {bytes}-byte write in time"
-                ));
-                return Err(StorageError::WalFull(refusal.to_string()));
+                ))));
             }
             // Pause so that a reclaim that cannot help yet is not repeated in
             // a tight loop.

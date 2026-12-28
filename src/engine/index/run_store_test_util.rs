@@ -61,8 +61,8 @@ fn create_with_origin(
         generation: 1,
         covered_lsn: 0,
         delete_floor_lsn: 0,
-        collection_floor: 0,
         next_run: 1,
+        incarnation_floor: 0,
         runs: Vec::new(),
     };
     write_manifest(dir, &manifest)?;

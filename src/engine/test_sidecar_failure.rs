@@ -357,3 +357,76 @@ fn a_failed_lifecycle_rollback_is_repaired_by_the_next_sync() {
     assert!(reopened.get(&deleted, &node).unwrap().is_some());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Both the save of a delete and the write that undoes it fail, and the file is
+/// left naming the refused delete. The next sync must repair it.
+#[test]
+fn a_sync_repairs_a_lifecycle_file_whose_rollback_failed() {
+    use crate::lifecycle::{load, write_atomic, LifecycleEntry, LifecycleState};
+
+    let root = test_root("lifecycle-rollback-failure");
+    let dir = root.join("pool");
+    let store = crate::PackfileStorage::open(dir.clone()).unwrap();
+    let collection = [0x6a; 16];
+    let node = [1; 16];
+    let data = NodeData::new(bytes::Bytes::from_static(b"kept"));
+    store.put(&collection, &node, &data).unwrap();
+    store.sync_all().unwrap();
+    let kept = load(&dir).unwrap().unwrap();
+
+    crate::shard::fail_directory_sync_after(&dir, 0);
+    store.delete_collection(&collection).unwrap_err();
+    crate::shard::clear_directory_sync_failure(&dir);
+    let mut refused = kept.clone();
+    refused.insert(
+        collection,
+        LifecycleEntry {
+            floor_seq: 9,
+            state: LifecycleState::Deleted,
+        },
+    );
+    write_atomic(&dir, &refused).unwrap();
+
+    store.sync_all().unwrap();
+    assert_eq!(load(&dir).unwrap().unwrap(), kept);
+    drop(store);
+    let reopened = crate::PackfileStorage::open(dir).unwrap();
+    let found = reopened.get(&collection, &node).unwrap().unwrap();
+    assert_eq!(found.bytes, data.bytes);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Reads of the lifecycle table must not wait for its file. A pipe in place of
+/// the temporary file holds the save open until this test reads from it.
+#[cfg(unix)]
+#[test]
+fn lifecycle_reads_do_not_wait_for_a_save() {
+    use crate::lifecycle::{LifecycleEntry, LifecycleMap, LifecycleState, PoolLifecycle};
+
+    let root = test_root("lifecycle-read-during-save");
+    std::fs::create_dir_all(&root).unwrap();
+    let pipe = root.join("collection.lifecycle.tmp");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let lifecycle = PoolLifecycle::new(root.clone(), true, LifecycleMap::new());
+    let deleted = LifecycleEntry {
+        floor_seq: 1,
+        state: LifecycleState::Deleted,
+    };
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| lifecycle.set_entry_writer(&[1; 16], deleted));
+        let (sent, received) = std::sync::mpsc::channel();
+        let lifecycle = &lifecycle;
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            sent.send(lifecycle.floor(&[1; 16])).unwrap();
+        });
+        let read = received.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(!save.is_finished(), "the save was still waiting");
+        let release = std::fs::File::open(&pipe).unwrap();
+        save.join().unwrap().unwrap_err();
+        drop(release);
+        assert_eq!(read, Ok(None), "the read waited for the save");
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

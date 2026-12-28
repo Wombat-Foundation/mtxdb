@@ -1025,3 +1025,70 @@ fn established_metadata_and_record_above_the_chunk_limit_stay_together() {
         let _ = std::fs::remove_dir_all(root);
     });
 }
+
+/// Only a full segment is reported as a full WAL. Any other `WouldBlock` met
+/// while publishing would otherwise be retried until the time ran out.
+#[test]
+fn only_a_full_segment_is_reported_as_wal_full() {
+    use crate::journal::{publish_error, Mutation};
+
+    let other = publish_error(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    assert!(other.is_would_block() && !other.is_wal_full(), "{other}");
+
+    let root = test_root("typed-wal-full");
+    let config = RuntimeConfig {
+        maintenance_interval_ms: 0,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
+    db.coordinator().set_segment_cap(1 << 20);
+    let pool = db.pool(ShardType::State);
+    let put = [Mutation::Put {
+        collection_id: [1; 16],
+        node_id: [1; 16],
+        payload: vec![0; 600 << 10],
+    }];
+    let blocker = pool.publish_mutations(&put).unwrap();
+    let full = pool.publish_mutations(&put).map(|_| ()).unwrap_err();
+    assert!(full.is_wal_full(), "{full}");
+    let refused = publish_error(db.coordinator().full_segment_refusal("a test"));
+    assert!(refused.is_wal_full(), "{refused}");
+    pool.note_published_materialized(blocker);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A publish refused although the space check passed must pause before it tries
+/// again, and any other error must not be retried.
+#[test]
+fn a_refused_publish_pauses_between_retries() {
+    use crate::journal::{retry_wal_full, WAL_SPACE_RETRY_POLL};
+    use crate::storage::StorageError;
+
+    let mut attempts = 0;
+    let started = Instant::now();
+    let result = retry_wal_full(
+        |_| Ok(()),
+        || {
+            attempts += 1;
+            if attempts < 5 {
+                return Err(StorageError::WalFull("refused".to_owned()));
+            }
+            Ok(attempts)
+        },
+    );
+    assert_eq!(result.unwrap(), 5);
+    assert!(started.elapsed() >= WAL_SPACE_RETRY_POLL * 4);
+
+    attempts = 0;
+    let error = retry_wal_full(
+        |_| Ok(()),
+        || {
+            attempts += 1;
+            Err::<(), _>(StorageError::WouldBlock("another cause".to_owned()))
+        },
+    )
+    .unwrap_err();
+    assert!(!error.is_wal_full());
+    assert_eq!(attempts, 1);
+}
