@@ -108,6 +108,7 @@ pub fn encode(table: &LifecycleMap) -> Vec<u8> {
 }
 
 /// The canonical empty lifecycle table.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn empty_bytes() -> Vec<u8> {
     encode(&HashMap::new())

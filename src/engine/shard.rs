@@ -153,19 +153,11 @@ pub(crate) fn create_pool_dir(dir: &Path) -> io::Result<()> {
             crate::lifecycle::missing_message(&lifecycle),
         ));
     }
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lifecycle)
-    {
-        Ok(mut file) => {
-            std::io::Write::write_all(&mut file, &crate::lifecycle::empty_bytes())?;
-            file.sync_all()?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    sync_directory(dir)
+    // Renamed into place, so a crash cannot leave a pool with a cut-short file.
+    Ok(crate::lifecycle::write_atomic(
+        dir,
+        &crate::lifecycle::LifecycleMap::new(),
+    )?)
 }
 
 /// Flush a directory's entries to stable storage.

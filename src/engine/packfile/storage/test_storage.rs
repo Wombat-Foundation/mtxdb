@@ -18077,3 +18077,32 @@ fn an_omitted_collection_rejects_only_an_inventory_from_before_its_recreation() 
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(image);
 }
+
+/// The writer's own lifecycle table is ahead of the file while a transaction's
+/// deletes are still deferred, so a refresh must not copy the file over it.
+#[test]
+fn a_writers_refresh_keeps_a_delete_it_has_not_saved_yet() {
+    let dir = test_dir("writer_refresh_keeps_deferred_delete");
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    let data = NodeData::new(bytes::Bytes::from_static(b"record"));
+    store.put(&OTHER_COLLECTION, &[1; 16], &data).unwrap();
+    // Deleted and recreated, so the file has a `Live` entry to copy.
+    store.put(&TEST_COLLECTION, &[1; 16], &data).unwrap();
+    store.delete_collection(&TEST_COLLECTION).unwrap();
+    store.put(&TEST_COLLECTION, &[2; 16], &data).unwrap();
+
+    let mut deferred = Vec::new();
+    store
+        .delete_collection_locked_inner(&TEST_COLLECTION, Some(&mut deferred))
+        .unwrap();
+    store.refresh_collection(&OTHER_COLLECTION).unwrap();
+    store.commit_deferred_deletions(&deferred).unwrap();
+    drop(store);
+
+    let saved = crate::lifecycle::load(&dir).unwrap().unwrap();
+    assert_eq!(
+        saved[&TEST_COLLECTION].state,
+        crate::lifecycle::LifecycleState::Deleted
+    );
+    let _ = fs::remove_dir_all(dir);
+}

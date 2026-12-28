@@ -4536,9 +4536,7 @@ impl PackfileStorage {
         self.shards.discover_shards()?;
         self.reload_lifecycle_from_disk()?;
         if self.is_deleted_collection(collection_id) {
-            // Drop what this reader loaded before the delete. Its own deleted
-            // set is left alone: the checkpoint reload filters on it, and a
-            // later recreation would stay hidden.
+            // Drop what this reader loaded before the delete.
             if !self.shards.is_writable() {
                 self.collections_write().remove(collection_id);
                 self.live_roots.write().remove(collection_id);
@@ -4563,9 +4561,15 @@ impl PackfileStorage {
         self.store_generation(collection_id, new_index, existing_cache, true)
     }
 
-    /// Merge the durable lifecycle table into this handle's copy. Floors only
+    /// Merge the durable lifecycle table into a reader's copy. Floors only
     /// rise, so the maximum wins; the durable state byte is authoritative.
+    ///
+    /// The writer keeps its own copy: nothing else writes the file, and its
+    /// table is ahead of the file while a delete or recreation is being saved.
     fn reload_lifecycle_from_disk(&self) -> Result<(), StorageError> {
+        if self.shards.is_writable() {
+            return Ok(());
+        }
         let disk = self.load_lifecycle_cached()?;
         let mut lifecycle = self.lifecycle.lock();
         for (collection_id, disk_entry) in disk {
