@@ -416,7 +416,7 @@ pub(crate) fn check_state_side_with_options(
     Ok(report)
 }
 
-/// Print what [`check_state_side`] finds.
+/// Print what [`check_state_side_with_options`] finds.
 ///
 /// # Errors
 /// Fails if the store cannot be read or a record has no verified mapping.
