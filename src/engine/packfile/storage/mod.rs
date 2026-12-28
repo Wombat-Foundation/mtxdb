@@ -1842,6 +1842,11 @@ impl Drop for Published {
 /// one-group-per-record path rather than failing.
 const PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES: usize = 64 << 20;
 
+/// Times a batch refused by a full journal is tried again, each after a
+/// checkpoint that lets the journal shrink. More than one because concurrent
+/// writers can refill it first.
+const FULL_JOURNAL_BATCH_RETRIES: usize = 3;
+
 /// Full pack scans one index-less lookup tries before giving up on a shard set
 /// that keeps changing underneath it.
 const OMITTED_SCAN_ATTEMPTS: usize = 8;
@@ -5864,23 +5869,23 @@ impl PackfileStorage {
         entries: &[(NodeId, NodeData)],
         metadatas: Option<&[Option<FrameMetadata>]>,
     ) -> Result<usize, StorageError> {
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-        let written = self.put_many_internal_locked(collection_id, entries, metadatas)?;
-        if written > 0 {
-            self.put_many_calls.fetch_add(1, Ordering::Relaxed);
-            self.put_many_records
-                .fetch_add(written as u64, Ordering::Relaxed);
-            self.put_many_bytes.fetch_add(
-                entries
-                    .iter()
-                    .map(|(_, data)| data.bytes.len() as u64)
-                    .sum::<u64>(),
-                Ordering::Relaxed,
-            );
-        }
-        Ok(written)
+        self.write_batch(collection_id, |needs_boundary| {
+            let written =
+                self.put_many_internal_locked(collection_id, entries, metadatas, needs_boundary)?;
+            if written > 0 {
+                self.put_many_calls.fetch_add(1, Ordering::Relaxed);
+                self.put_many_records
+                    .fetch_add(written as u64, Ordering::Relaxed);
+                self.put_many_bytes.fetch_add(
+                    entries
+                        .iter()
+                        .map(|(_, data)| data.bytes.len() as u64)
+                        .sum::<u64>(),
+                    Ordering::Relaxed,
+                );
+            }
+            Ok(written)
+        })
     }
 
     /// Append a batch for a collection whose packs are authoritative. Every
@@ -5948,11 +5953,15 @@ impl PackfileStorage {
         Ok(entries.len())
     }
 
+    /// Append and publish a batch with `collection_id`'s put lock held. On a
+    /// failure after the append started, the index is rolled back and
+    /// `needs_boundary` is set for [`Self::write_batch`] to act on.
     fn put_many_internal_locked(
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
         metadatas: Option<&[Option<FrameMetadata>]>,
+        needs_boundary: &mut bool,
     ) -> Result<usize, StorageError> {
         if let Some(metadatas) = metadatas {
             debug_assert_eq!(
@@ -6009,7 +6018,8 @@ impl PackfileStorage {
                     }
                 }
                 drop(create_guard);
-                return Err(self.persist_failed_batch_boundary($error));
+                *needs_boundary = true;
+                return Err($error);
             }};
         }
 
@@ -6394,55 +6404,53 @@ impl StorageEngine for PackfileStorage {
             ));
         }
 
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-
-        if let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? {
-            let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
-                StorageError::Corrupt("malformed collection metadata record".to_owned())
-            })?;
-            if found != *metadata {
-                found.validate_identity_collision(metadata, collection_id)?;
-                return Err(StorageError::Internal(
-                    "collection metadata mismatch: existing genesis record differs".to_owned(),
-                ));
-            }
-            let mut to_append = Vec::with_capacity(records.len());
-            for (id, data) in records {
-                if let Some(existing_rec) = self.get(collection_id, id)? {
-                    if existing_rec.bytes != data.bytes {
-                        return Err(StorageError::Collision(format!(
-                            "record collision on node {}",
-                            hex16(id)
-                        )));
-                    }
-                } else {
-                    to_append.push((*id, data.clone()));
+        self.write_batch(collection_id, |needs_boundary| {
+            if let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? {
+                let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
+                    StorageError::Corrupt("malformed collection metadata record".to_owned())
+                })?;
+                if found != *metadata {
+                    found.validate_identity_collision(metadata, collection_id)?;
+                    return Err(StorageError::Internal(
+                        "collection metadata mismatch: existing genesis record differs".to_owned(),
+                    ));
                 }
-            }
-            if to_append.len() == 1 {
-                let (id, data) = &to_append[0];
-                return self.put_internal_locked(collection_id, id, data, None);
-            } else if !to_append.is_empty() {
-                self.put_many_internal_locked(collection_id, &to_append, None)?;
-            }
-        } else {
-            if self.try_collection_exists(collection_id)? {
-                return Err(StorageError::Internal(
-                    "genesis metadata must be written before the collection's first record"
-                        .to_owned(),
+                let mut to_append = Vec::with_capacity(records.len());
+                for (id, data) in records {
+                    if let Some(existing_rec) = self.get(collection_id, id)? {
+                        if existing_rec.bytes != data.bytes {
+                            return Err(StorageError::Collision(format!(
+                                "record collision on node {}",
+                                hex16(id)
+                            )));
+                        }
+                    } else {
+                        to_append.push((*id, data.clone()));
+                    }
+                }
+                if to_append.len() == 1 {
+                    let (id, data) = &to_append[0];
+                    return self.put_internal_locked(collection_id, id, data, None);
+                } else if !to_append.is_empty() {
+                    self.put_many_internal_locked(collection_id, &to_append, None, needs_boundary)?;
+                }
+            } else {
+                if self.try_collection_exists(collection_id)? {
+                    return Err(StorageError::Internal(
+                        "genesis metadata must be written before the collection's first record"
+                            .to_owned(),
+                    ));
+                }
+                let mut batch = Vec::with_capacity(records.len().saturating_add(1));
+                batch.push((
+                    COLLECTION_METADATA_RECORD_ID,
+                    NodeData::new(metadata.encode().into()),
                 ));
+                batch.extend_from_slice(records);
+                self.put_many_internal_locked(collection_id, &batch, None, needs_boundary)?;
             }
-            let mut batch = Vec::with_capacity(records.len().saturating_add(1));
-            batch.push((
-                COLLECTION_METADATA_RECORD_ID,
-                NodeData::new(metadata.encode().into()),
-            ));
-            batch.extend_from_slice(records);
-            self.put_many_internal_locked(collection_id, &batch, None)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn put_many_established(
@@ -6456,40 +6464,39 @@ impl StorageEngine for PackfileStorage {
             return Ok(());
         }
 
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-
-        let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? else {
-            return Err(StorageError::NotFound(*collection_id));
-        };
-        let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
-            StorageError::Corrupt("malformed collection metadata record".to_owned())
-        })?;
-        if !found.verify_collection_id(collection_id) {
-            return Err(StorageError::Corrupt(
-                "stored collection metadata does not reproduce collection id".to_owned(),
-            ));
-        }
-
-        let to_append =
-            collect_missing_established_records(records, |id| self.get(collection_id, id))?;
-        if !to_append.is_empty() {
-            let written = self.put_many_internal_locked(collection_id, &to_append, None)?;
-            if written > 0 {
-                self.put_many_calls.fetch_add(1, Ordering::Relaxed);
-                self.put_many_records
-                    .fetch_add(written as u64, Ordering::Relaxed);
-                self.put_many_bytes.fetch_add(
-                    to_append
-                        .iter()
-                        .map(|(_, data)| data.bytes.len() as u64)
-                        .sum::<u64>(),
-                    Ordering::Relaxed,
-                );
+        self.write_batch(collection_id, |needs_boundary| {
+            let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? else {
+                return Err(StorageError::NotFound(*collection_id));
+            };
+            let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
+                StorageError::Corrupt("malformed collection metadata record".to_owned())
+            })?;
+            if !found.verify_collection_id(collection_id) {
+                return Err(StorageError::Corrupt(
+                    "stored collection metadata does not reproduce collection id".to_owned(),
+                ));
             }
-        }
-        Ok(())
+
+            let to_append =
+                collect_missing_established_records(records, |id| self.get(collection_id, id))?;
+            if !to_append.is_empty() {
+                let written =
+                    self.put_many_internal_locked(collection_id, &to_append, None, needs_boundary)?;
+                if written > 0 {
+                    self.put_many_calls.fetch_add(1, Ordering::Relaxed);
+                    self.put_many_records
+                        .fetch_add(written as u64, Ordering::Relaxed);
+                    self.put_many_bytes.fetch_add(
+                        to_append
+                            .iter()
+                            .map(|(_, data)| data.bytes.len() as u64)
+                            .sum::<u64>(),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            Ok(())
+        })
     }
 
     fn create_or_upsert_established_validated(
@@ -6503,52 +6510,53 @@ impl StorageEngine for PackfileStorage {
         self.ensure_writable()?;
         validate_established_upsert_inputs(collection_id, metadata, node_id)?;
 
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-
-        if let Some(existing_meta_rec) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? {
-            let found = CollectionMetadata::decode(&existing_meta_rec.bytes).ok_or_else(|| {
-                StorageError::Corrupt("malformed collection metadata record".to_owned())
-            })?;
-            if found != *metadata {
-                found.validate_identity_collision(metadata, collection_id)?;
-                return Err(StorageError::Internal(
-                    "collection metadata mismatch: existing genesis record differs".to_owned(),
-                ));
-            }
-
-            let existing = self.get(collection_id, node_id)?;
-            validate(existing.as_ref())?;
-
-            if let Some(existing) = existing {
-                if existing.bytes == data.bytes {
-                    return Ok(());
+        self.write_batch(collection_id, |needs_boundary| {
+            if let Some(existing_meta_rec) =
+                self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)?
+            {
+                let found =
+                    CollectionMetadata::decode(&existing_meta_rec.bytes).ok_or_else(|| {
+                        StorageError::Corrupt("malformed collection metadata record".to_owned())
+                    })?;
+                if found != *metadata {
+                    found.validate_identity_collision(metadata, collection_id)?;
+                    return Err(StorageError::Internal(
+                        "collection metadata mismatch: existing genesis record differs".to_owned(),
+                    ));
                 }
+
+                let existing = self.get(collection_id, node_id)?;
+                validate(existing.as_ref())?;
+
+                if let Some(existing) = existing {
+                    if existing.bytes == data.bytes {
+                        return Ok(());
+                    }
+                }
+
+                self.put_internal_locked(collection_id, node_id, data, None)?;
+            } else {
+                if self.try_collection_exists(collection_id)? {
+                    return Err(StorageError::Internal(
+                        "genesis metadata must be written before the collection's first record"
+                            .to_owned(),
+                    ));
+                }
+
+                validate(None)?;
+
+                let batch = [
+                    (
+                        COLLECTION_METADATA_RECORD_ID,
+                        NodeData::new(metadata.encode().into()),
+                    ),
+                    (*node_id, data.clone()),
+                ];
+                self.put_many_internal_locked(collection_id, &batch, None, needs_boundary)?;
             }
 
-            self.put_internal_locked(collection_id, node_id, data, None)?;
-        } else {
-            if self.try_collection_exists(collection_id)? {
-                return Err(StorageError::Internal(
-                    "genesis metadata must be written before the collection's first record"
-                        .to_owned(),
-                ));
-            }
-
-            validate(None)?;
-
-            let batch = [
-                (
-                    COLLECTION_METADATA_RECORD_ID,
-                    NodeData::new(metadata.encode().into()),
-                ),
-                (*node_id, data.clone()),
-            ];
-            self.put_many_internal_locked(collection_id, &batch, None)?;
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
     fn ensure_collection_metadata(
@@ -7205,21 +7213,66 @@ impl PackfileStorage {
         }
     }
 
+    /// Every shard, so a test can inject a failure into one.
+    #[cfg(test)]
+    pub(crate) fn shards_for_test(&self) -> Vec<(u16, Arc<Shard>)> {
+        self.shards.all_shards()
+    }
+
     /// Persist the pre-batch generation after a batch failed after physical
     /// appends. The append-only frames remain as unreachable bytes, but the
     /// checkpoint's matching pack fingerprint makes that exclusion durable
     /// across a crash before the caller can run a later sync.
-    fn persist_failed_batch_boundary(&self, error: StorageError) -> StorageError {
-        let _persist_guard = self.index_persist_lock.lock();
-        self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
-        match self
-            .shards
-            .sync_dirty()
-            .map_err(StorageError::Io)
-            .and_then(|()| self.persist_index_checkpoint().map(|_| ()))
-        {
-            Ok(()) => error,
-            Err(boundary_error) => boundary_error,
+    ///
+    /// The checkpoint takes every collection's put lock, so the caller must
+    /// hold none; [`Self::write_batch`] is what guarantees that.
+    fn persist_failed_batch_boundary(&self) -> Result<(), StorageError> {
+        self.force_index_checkpoint()
+    }
+
+    /// Run a batch write under `collection_id`'s put lock, and once that lock is
+    /// released, checkpoint if the batch failed.
+    ///
+    /// `write` sets its flag when the failure needs
+    /// [`Self::persist_failed_batch_boundary`]. A batch refused because the
+    /// journal is full published nothing, and the checkpoint is also what lets
+    /// the journal shrink, so that batch is tried again a bounded number of
+    /// times: `write` may run more than once, each time from the state it finds
+    /// under the lock.
+    fn write_batch<T>(
+        &self,
+        collection_id: &[u8; 16],
+        mut write: impl FnMut(&mut bool) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut retries = FULL_JOURNAL_BATCH_RETRIES;
+        loop {
+            let mut needs_boundary = false;
+            let result = {
+                let _snapshot_gate = self.read_snapshot_gate.lock();
+                let collection_arc = self.put_mutex(collection_id);
+                let _collection_guard = collection_arc.lock();
+                write(&mut needs_boundary)
+            };
+            let Err(error) = result else {
+                return result;
+            };
+            // A batch that was published but not applied fails the database
+            // until it is reopened, so trying it again could not succeed.
+            let journal_full = matches!(
+                &error,
+                StorageError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock
+            ) && self
+                .journal()
+                .is_some_and(|journal| journal.apply_failure().is_none());
+            if needs_boundary || journal_full {
+                self.persist_failed_batch_boundary()?;
+            }
+            if !journal_full || retries == 0 {
+                return Err(error);
+            }
+            retries = retries.saturating_sub(1);
+            // Another pool may be what holds the journal back.
+            self.remediate_lagging_pools();
         }
     }
 

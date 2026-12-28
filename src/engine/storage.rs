@@ -487,7 +487,8 @@ pub trait StorageEngine: Send + Sync {
     /// # Safety and Re-entrancy
     /// The `validate` callback runs synchronously while holding the internal
     /// collection mutex. It is inspection-only and **must not** call back into the
-    /// engine or block, or deadlock will result.
+    /// engine or block, or deadlock will result. It may run again, with the record
+    /// as it then is, if a full journal made the engine retry the write.
     ///
     /// # Lifecycle under `put_mutex(collection_id)`:
     /// 1. Verifies `metadata.verify_collection_id(collection_id)`.

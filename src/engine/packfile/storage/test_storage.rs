@@ -10150,7 +10150,7 @@ fn packfile_storage_create_or_upsert_established_validated_contract() {
         let put_mutex = sim_store.put_mutex(&target_col_id);
         let _guard = put_mutex.lock();
         sim_store
-            .put_many_internal_locked(&target_col_id, &seed, None)
+            .put_many_internal_locked(&target_col_id, &seed, None, &mut false)
             .unwrap();
     }
 

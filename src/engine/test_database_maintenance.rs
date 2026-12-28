@@ -1,7 +1,7 @@
 use super::Database;
 use crate::config::RuntimeConfig;
 use crate::layout::ShardType;
-use crate::storage::NodeData;
+use crate::storage::{NodeData, StorageEngine};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -93,4 +93,179 @@ fn an_idle_database_does_not_spin() {
     );
     drop(db);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Run `body` on its own thread and fail, instead of hanging the suite, if it
+/// does not finish.
+fn finishes(what: &str, body: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(Duration::from_secs(30)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what} deadlocked"),
+        // Finished, or panicked: joining reports which.
+        _ => worker.join().unwrap(),
+    }
+}
+
+/// A batch refused because the WAL is full used to checkpoint while still
+/// holding its own collection's put lock, which the checkpoint takes: the
+/// writer hung, and maintenance, the only thing that could shrink the WAL,
+/// hung behind it. The checkpoint now runs unlocked and frees the WAL, so the
+/// batch goes through. No maintenance thread runs here, so nothing else can.
+#[test]
+fn batches_that_fill_the_wal_checkpoint_and_continue() {
+    finishes("a batch write at the WAL cap", || {
+        let root = test_root("full-wal-batches");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        db.coordinator().set_segment_cap(1 << 20);
+        let pool = db.pool(ShardType::EventDag);
+        let collection = [0x74; 16];
+        let id = |round: u8, slot: u8| {
+            let mut id = [slot; 16];
+            id[0] = round;
+            id
+        };
+        for round in 0..24 {
+            let batch = [0, 1].map(|slot| {
+                (
+                    id(round, slot),
+                    NodeData::new(bytes::Bytes::from(vec![round; 64 << 10])),
+                )
+            });
+            pool.put_many(&collection, &batch).unwrap();
+        }
+        assert!(db.coordinator().segment_len() <= 1 << 20);
+        drop(db);
+        let db = Database::open(root.clone()).unwrap();
+        for round in 0..24 {
+            for slot in [0, 1] {
+                let found = db
+                    .pool(ShardType::EventDag)
+                    .get(&collection, &id(round, slot))
+                    .unwrap()
+                    .expect("an accepted record is gone after reopening");
+                assert_eq!(found.bytes, vec![round; 64 << 10]);
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// When another pool is what keeps the WAL full and cannot be made to report,
+/// the batch is refused with a retryable error, not retried forever, and the
+/// pool is still usable.
+#[test]
+fn a_batch_the_wal_cannot_take_is_refused_without_hanging() {
+    finishes("a batch write at a blocked WAL cap", || {
+        let root = test_root("full-wal-refused");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        db.coordinator().set_segment_cap(1 << 20);
+        db.coordinator().set_blocker_remediation(|_| {});
+        let record = |id: u8| {
+            [(
+                [id; 16],
+                NodeData::new(bytes::Bytes::from(vec![id; 64 << 10])),
+            )]
+        };
+        db.pool(ShardType::State)
+            .put_many(&[0x75; 16], &record(0))
+            .unwrap();
+        let pool = db.pool(ShardType::EventDag);
+        let collection = [0x76; 16];
+        let mut accepted = 0;
+        let error = loop {
+            match pool.put_many(&collection, &record(accepted)) {
+                Ok(_) => accepted += 1,
+                Err(error) => break error,
+            }
+            assert!(accepted < 64, "the WAL never filled");
+        };
+        assert!(error.to_string().contains("segment is full"), "{error}");
+        assert!(pool.get(&collection, &[accepted; 16]).unwrap().is_none());
+        db.pool(ShardType::State).force_index_checkpoint().unwrap();
+        pool.put_many(&collection, &record(accepted)).unwrap();
+        assert!(pool.get(&collection, &[accepted; 16]).unwrap().is_some());
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// The same lock mistake, reached by a write that fails after appending.
+#[test]
+fn a_batch_that_fails_after_appending_rolls_back_without_hanging() {
+    finishes("a failed batch write", || {
+        let root = test_root("failed-append");
+        let store = crate::PackfileStorage::open(root.clone()).unwrap();
+        let collection = [0x77; 16];
+        let record =
+            |id: u8, len: usize| ([id; 16], NodeData::new(bytes::Bytes::from(vec![id; len])));
+        store.put_many(&collection, &[record(1, 16)]).unwrap();
+        for (_, shard) in store.shards_for_test() {
+            shard
+                .fail_next_flush
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        // Large enough that the append flushes, and so hits the failure.
+        store
+            .put_many(&collection, &[record(2, 16), record(3, 32 << 20)])
+            .unwrap_err();
+        assert!(store.get(&collection, &[1; 16]).unwrap().is_some());
+        assert!(store.get(&collection, &[2; 16]).unwrap().is_none());
+        store.put_many(&collection, &[record(2, 16)]).unwrap();
+        drop(store);
+        let store = crate::PackfileStorage::open(root.clone()).unwrap();
+        assert!(store.get(&collection, &[2; 16]).unwrap().is_some());
+        assert!(store.get(&collection, &[3; 16]).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// A batch that is in the WAL but failed to apply is not covered by the
+/// checkpoint its failure takes, nor by a later one, so reopening replays it.
+#[test]
+fn a_logged_batch_that_fails_to_apply_is_replayed_on_reopen() {
+    finishes("a logged batch that fails to apply", || {
+        let root = test_root("failed-apply");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        let pool = db.pool(ShardType::EventDag);
+        let collection = [0x78; 16];
+        let record =
+            |id: u8, len: usize| ([id; 16], NodeData::new(bytes::Bytes::from(vec![id; len])));
+        pool.put_many(&collection, &[record(1, 16)]).unwrap();
+        for (_, shard) in pool.shards_for_test() {
+            shard
+                .fail_next_flush
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        pool.put_many(&collection, &[record(2, 16), record(3, 32 << 20)])
+            .unwrap_err();
+        assert!(db.coordinator().apply_failure().is_some());
+        pool.force_index_checkpoint().unwrap();
+        assert_eq!(pool.durable_coverage(), 1, "only the first batch applied");
+        drop(db);
+        let db = Database::open(root.clone()).unwrap();
+        for id in [1, 2, 3] {
+            let found = db.pool(ShardType::EventDag).get(&collection, &[id; 16]);
+            assert!(found.unwrap().is_some(), "record {id} was not replayed");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
 }

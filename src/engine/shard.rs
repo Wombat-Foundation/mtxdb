@@ -515,7 +515,7 @@ pub struct Shard {
     /// Fail the next flush before its positioned write, exercising the
     /// append rollback path without relying on filesystem-specific failures.
     #[cfg(test)]
-    fail_next_flush: AtomicBool,
+    pub(crate) fail_next_flush: AtomicBool,
     /// Fail the next append-rollback truncation after an injected flush
     /// failure, exercising the poisoning path.
     #[cfg(test)]
