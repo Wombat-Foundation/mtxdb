@@ -126,6 +126,17 @@ pub struct ScopeData {
     pub rows: Vec<StoredRow>,
 }
 
+/// What [`CsrStore::verify`] read, and everything wrong with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CsrVerify {
+    /// Sealed segments checked.
+    pub segments: usize,
+    /// Rows checked in the segments and the tail, purge markers included.
+    pub rows: u64,
+    /// One message per damaged file.
+    pub errors: Vec<String>,
+}
+
 /// One pool's shared CSR store.
 #[derive(Debug, Clone)]
 pub struct CsrStore {
@@ -746,6 +757,58 @@ impl CsrStore {
         }
         selected.sort_by_key(|(owner, _)| *owner);
         Ok(selected)
+    }
+
+    /// Read and check every row of every segment and the tail, writing nothing.
+    /// An absent store is empty. Run it on a stopped store: a live writer can
+    /// be part-way through a tail frame.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the store directory cannot be listed. Damage is
+    /// reported in [`CsrVerify::errors`].
+    pub fn verify(&self) -> io::Result<CsrVerify> {
+        let mut out = CsrVerify::default();
+        let mut expected = 0;
+        for (sequence, path) in self.list_segments()? {
+            // Seals number segments from 0 and nothing removes one.
+            if sequence != expected {
+                out.errors.push(format!(
+                    "{}: expected segment {expected} next; a sealed segment is missing",
+                    path.display()
+                ));
+            }
+            expected = sequence.saturating_add(1);
+            out.segments = out.segments.saturating_add(1);
+            match verify_segment(&path) {
+                Ok(rows) => out.rows = out.rows.saturating_add(rows),
+                Err(error) => out.errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        let tail = self.tail_path();
+        match self.verify_tail(&tail) {
+            Ok(rows) => out.rows = out.rows.saturating_add(rows),
+            Err(error) => out.errors.push(format!("{}: {error}", tail.display())),
+        }
+        Ok(out)
+    }
+
+    fn verify_tail(&self, tail: &Path) -> io::Result<u64> {
+        let len = match fs::metadata(tail) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let (frames, valid) = self.read_tail()?;
+        for frame in &frames {
+            decode_row(&frame.payload)?;
+        }
+        if (valid as u64) < len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("torn or damaged row at byte {valid} of {len}"),
+            ));
+        }
+        Ok(frames.len() as u64)
     }
 
     fn next_segment_number(&self) -> u64 {
@@ -1397,53 +1460,106 @@ fn read_scope_dir(
     payload_len: usize,
     scope: ScopeId,
 ) -> io::Result<Option<ScopeDir>> {
+    index_bytes
+        .as_chunks::<SCOPE_ENTRY>()
+        .0
+        .iter()
+        .find(|entry| entry[..16] == scope.0)
+        .map(|entry| read_scope_entry(path, file, entry, payload_start, payload_len))
+        .transpose()
+}
+
+/// Read and verify the directory one scope index entry points at.
+fn read_scope_entry(
+    path: &Path,
+    file: &mut File,
+    entry: &[u8; SCOPE_ENTRY],
+    payload_start: usize,
+    payload_len: usize,
+) -> io::Result<ScopeDir> {
     let corrupt = |what: &str| segment_error(path, what);
-    for entry in index_bytes.as_chunks::<SCOPE_ENTRY>().0 {
-        if entry[..16] != scope.0 {
-            continue;
-        }
-        let flags = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
-        let block_off = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]) as usize;
-        let block_len = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]) as usize;
-        let directory_len =
-            u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]) as usize;
-        let directory_crc = u32::from_le_bytes([entry[32], entry[33], entry[34], entry[35]]);
-        if block_off
-            .checked_add(block_len)
-            .is_none_or(|end| end > payload_len)
-        {
-            return Err(corrupt("scope block out of range"));
-        }
-        if directory_len < BLOCK_COUNT || directory_len > block_len {
-            return Err(corrupt("scope directory out of range"));
-        }
-        let data_len = block_len.saturating_sub(directory_len);
-        let directory_start = payload_start.saturating_add(block_off);
-        file.seek(SeekFrom::Start(directory_start as u64))?;
-        let mut directory = vec![0u8; directory_len];
-        file.read_exact(&mut directory)?;
-        if crc32fast::hash(&directory) != directory_crc {
-            return Err(corrupt("scope directory checksum mismatch"));
-        }
-        let count = u32::from_le_bytes(
-            directory
-                .get(..BLOCK_COUNT)
-                .ok_or_else(|| corrupt("scope directory is short"))?
-                .try_into()
-                .map_err(|_| corrupt("scope directory is short"))?,
-        ) as usize;
-        if BLOCK_COUNT.saturating_add(count.saturating_mul(DIR_ENTRY)) != directory_len {
-            return Err(corrupt("scope directory length does not match its count"));
-        }
-        directory.drain(..BLOCK_COUNT);
-        return Ok(Some(ScopeDir {
-            purge: flags & SCOPE_FLAG_PURGE != 0,
-            entries: directory,
-            data_start: directory_start.saturating_add(directory_len),
-            data_len,
-        }));
+    let flags = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
+    let block_off = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]) as usize;
+    let block_len = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]) as usize;
+    let directory_len = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]) as usize;
+    let directory_crc = u32::from_le_bytes([entry[32], entry[33], entry[34], entry[35]]);
+    if block_off
+        .checked_add(block_len)
+        .is_none_or(|end| end > payload_len)
+    {
+        return Err(corrupt("scope block out of range"));
     }
-    Ok(None)
+    if directory_len < BLOCK_COUNT || directory_len > block_len {
+        return Err(corrupt("scope directory out of range"));
+    }
+    let data_len = block_len.saturating_sub(directory_len);
+    let directory_start = payload_start.saturating_add(block_off);
+    file.seek(SeekFrom::Start(directory_start as u64))?;
+    let mut directory = vec![0u8; directory_len];
+    file.read_exact(&mut directory)?;
+    if crc32fast::hash(&directory) != directory_crc {
+        return Err(corrupt("scope directory checksum mismatch"));
+    }
+    let count = u32::from_le_bytes(
+        directory
+            .get(..BLOCK_COUNT)
+            .ok_or_else(|| corrupt("scope directory is short"))?
+            .try_into()
+            .map_err(|_| corrupt("scope directory is short"))?,
+    ) as usize;
+    if BLOCK_COUNT.saturating_add(count.saturating_mul(DIR_ENTRY)) != directory_len {
+        return Err(corrupt("scope directory length does not match its count"));
+    }
+    directory.drain(..BLOCK_COUNT);
+    Ok(ScopeDir {
+        purge: flags & SCOPE_FLAG_PURGE != 0,
+        entries: directory,
+        data_start: directory_start.saturating_add(directory_len),
+        data_len,
+    })
+}
+
+/// Check every row of one sealed segment and return how many there are. Beyond
+/// the checksums, each row must be the one its directory entry names, and the
+/// entries must be sorted, because point reads binary-search them.
+fn verify_segment(path: &Path) -> io::Result<u64> {
+    let corrupt = |what: &str| segment_error(path, what);
+    let (mut file, index_bytes, payload_start, payload_len) = open_segment(path)?;
+    let mut scopes = HashSet::new();
+    let mut count = 0_u64;
+    for entry in index_bytes.as_chunks::<SCOPE_ENTRY>().0 {
+        let dir = read_scope_entry(path, &mut file, entry, payload_start, payload_len)?;
+        let mut scope = [0_u8; 16];
+        scope.copy_from_slice(&entry[..16]);
+        if !scopes.insert(scope) {
+            return Err(corrupt("a scope is listed twice"));
+        }
+        let mut previous = None;
+        for item in dir.entries.as_chunks::<DIR_ENTRY>().0 {
+            let family = u16::from_le_bytes([item[0], item[1]]);
+            let field = |at| le_u32(item, at).ok_or_else(|| corrupt("short directory entry"));
+            let (owner, offset, len, crc) = (field(2)?, field(6)?, field(10)?, field(14)?);
+            if previous.is_some_and(|previous| previous >= (family, owner)) {
+                return Err(corrupt("scope directory is not sorted"));
+            }
+            previous = Some((family, owner));
+            let mut row = HashMap::with_capacity(1);
+            read_row_at(
+                &mut file,
+                dir.data_start,
+                dir.data_len,
+                offset as usize,
+                len as usize,
+                crc,
+                &mut row,
+            )?;
+            if !row.contains_key(&(scope, family, owner)) {
+                return Err(corrupt("a row differs from its directory entry"));
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
 }
 
 /// Apply one scope's directory: honor its purge flag, then read the wanted
@@ -2903,6 +3019,56 @@ mod tests {
             );
             let _ = fs::remove_dir_all(layout.root());
         }
+    }
+
+    #[test]
+    fn verify_checks_every_row_and_changes_nothing() {
+        let files = |dir: &Path| {
+            let mut files: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), fs::read(path).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let layout = layout("verify");
+        let store = CsrStore::open(&layout, ShardType::State);
+        assert_eq!(store.verify().unwrap(), CsrVerify::default());
+        for scope in [[12; 16], [13; 16]] {
+            store
+                .append_rows(ScopeId(scope), &mixed_family_rows())
+                .unwrap();
+        }
+        store.seal().unwrap();
+        store.purge_scope(ScopeId([13; 16])).unwrap();
+        store.seal().unwrap();
+        store.append_rows(ScopeId([12; 16]), &[row(2, 1)]).unwrap();
+
+        let healthy = files(store.dir());
+        let report = store.verify().unwrap();
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(report.segments, 2);
+        assert_eq!(report.rows, 2 * mixed_family_rows().len() as u64 + 1);
+        assert_eq!(files(store.dir()), healthy, "verify changed the store");
+
+        // The last row byte of a segment sits before its trailing checksum.
+        let segment = &store.list_segments().unwrap()[0].1;
+        let tail = &store.tail_path();
+        for (path, from_end) in [(segment, 4), (tail, 0)] {
+            let bytes = fs::read(path).unwrap();
+            let mut damaged = bytes.clone();
+            *damaged.iter_mut().nth_back(from_end).unwrap() ^= 1;
+            fs::write(path, damaged).unwrap();
+            let errors = store.verify().unwrap().errors;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains(path.to_str().unwrap()), "{errors:?}");
+            fs::write(path, bytes).unwrap();
+        }
+        fs::remove_file(segment).unwrap();
+        let errors = store.verify().unwrap().errors;
+        assert!(errors[0].contains("segment is missing"), "{errors:?}");
+        let _ = fs::remove_dir_all(layout.root());
     }
 
     #[test]

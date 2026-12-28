@@ -4,9 +4,9 @@
 //! without silently losing or resurrecting data: the root descriptor, the
 //! shared WAL, each pool's required `collection.lifecycle` table, pack headers
 //! and every frame (including payload checksums and decompression), index
-//! checkpoints, version baselines, delta epochs, run stores, and a read-only
-//! open that scans every live collection. Nothing here writes, repairs, locks,
-//! or truncates a file.
+//! checkpoints, version baselines, delta epochs, run stores, a read-only open
+//! that scans every live collection, and the graph stores (`mtgr-*`). Nothing
+//! here writes, repairs, locks, or truncates a file.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -15,6 +15,7 @@ use std::io::{self, BufReader, Seek};
 use std::path::Path;
 
 use anyhow::Context as _;
+use mtxdb::csr::store::{CsrStore, CsrVerify};
 use mtxdb::index::checkpoint::{
     read_checkpoint_with_policy, CheckpointChecksumPolicy, INDEX_CHECKPOINT_FILE,
 };
@@ -68,6 +69,10 @@ struct PoolVerify {
     delta_epochs: usize,
     opened_collections: usize,
     live_records: u64,
+    /// The pool's graph store, if it has one.
+    graph: Option<CsrVerify>,
+    /// Worth knowing, but the store reopens without losing anything.
+    warnings: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -103,17 +108,33 @@ impl PoolVerify {
             out,
             "  {}: {}",
             self.name,
-            if !self.present {
-                "absent (empty)".to_owned()
-            } else if self.ok() {
+            if !self.ok() {
+                format!("FAILED ({} error(s))", self.errors.len())
+            } else if self.present {
                 "ok".to_owned()
             } else {
-                format!("FAILED ({} error(s))", self.errors.len())
+                "absent (empty)".to_owned()
             }
         );
-        if !self.present {
-            return;
+        if self.present {
+            self.render_pool(out);
         }
+        if let Some(graph) = &self.graph {
+            let _ = writeln!(
+                out,
+                "    graph: {} segment(s), {} row(s)",
+                graph.segments, graph.rows
+            );
+        }
+        for warning in &self.warnings {
+            let _ = writeln!(out, "    warning: {warning}");
+        }
+        for error in &self.errors {
+            let _ = writeln!(out, "    error: {error}");
+        }
+    }
+
+    fn render_pool(&self, out: &mut String) {
         if let Some(lifecycle) = &self.lifecycle {
             let _ = writeln!(
                 out,
@@ -159,9 +180,6 @@ impl PoolVerify {
             "    read-only scan: {} collection(s), {} live record(s)",
             self.opened_collections, self.live_records
         );
-        for error in &self.errors {
-            let _ = writeln!(out, "    error: {error}");
-        }
     }
 }
 
@@ -263,7 +281,9 @@ pub(crate) fn verify_database(root: &Path) -> anyhow::Result<VerifyReport> {
     let wal = verify_wal(&wal_path);
     let mut pools = Vec::with_capacity(ShardType::ALL.len());
     for pool in ShardType::ALL {
-        pools.push(verify_pool(pool, &layout.pool_path(pool)));
+        let mut result = verify_pool(pool, &layout.pool_path(pool));
+        verify_graph(&layout, pool, &mut result);
+        pools.push(result);
     }
     let mut report = VerifyReport {
         root: layout.root().to_path_buf(),
@@ -361,6 +381,8 @@ fn verify_pool(pool: ShardType, dir: &Path) -> PoolVerify {
         delta_epochs: 0,
         opened_collections: 0,
         live_records: 0,
+        graph: None,
+        warnings: Vec::new(),
         errors: Vec::new(),
     };
     match fs::metadata(dir) {
@@ -432,6 +454,30 @@ fn verify_pool(pool: ShardType, dir: &Path) -> PoolVerify {
         verify_read_only_open(dir, &mut result);
     }
     result
+}
+
+/// Edges live only in the graph store, and no command rebuilds it.
+fn verify_graph(layout: &DatabaseLayout, pool: ShardType, out: &mut PoolVerify) {
+    let dir = layout.graph_path(pool);
+    match fs::metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            out.error(format!("{} is not a directory", dir.display()));
+            return;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            out.error(format!("{}: {error}", dir.display()));
+            return;
+        }
+    }
+    match CsrStore::open(layout, pool).verify() {
+        Ok(mut graph) => {
+            out.errors.append(&mut graph.errors);
+            out.graph = Some(graph);
+        }
+        Err(error) => out.error(format!("{}: {error}", dir.display())),
+    }
 }
 
 fn pack_name_prefix(path: &Path) -> Result<Option<String>, String> {
@@ -736,6 +782,19 @@ fn verify_read_only_open(dir: &Path, out: &mut PoolVerify) {
             return;
         }
     };
+    // A damaged checkpoint file is already an error. This one is readable, but
+    // the open could not use it. A crash can leave that, and a rescan is safe.
+    if out.checkpoint.is_some() {
+        if let Some(reject) = store
+            .open_timings()
+            .and_then(|timings| timings.checkpoint_reject)
+        {
+            out.warnings.push(format!(
+                "index.checkpoint was not used ({}); the next open rescans every pack",
+                reject.description()
+            ));
+        }
+    }
     let mut ids = store.collection_ids();
     if let Some(runs) = runs {
         ids.push(runs.collection_id);
@@ -928,6 +987,131 @@ mod tests {
             .find(|pool| pool.name == "mtpl-state")
             .unwrap();
         assert_eq!(state.live_records, 1, "{}", report.render());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_reports_a_damaged_graph_store() {
+        let root = temp_root("graph");
+        let db = mtxdb::Database::open(root.clone()).unwrap();
+        let store = CsrStore::open(db.layout(), ShardType::State);
+        let row = |target| mtxdb::csr::store::RowRecord {
+            family: mtxdb::csr::EdgeFamily::plain(1),
+            owner: 1,
+            edges: vec![mtxdb::csr::Edge { target, kind: 0 }],
+        };
+        let scope = mtxdb::csr::store::ScopeId([0x71; 16]);
+        let writer = store.writer(&db).unwrap();
+        writer.append_rows(scope, &[row(2)]).unwrap();
+        writer.seal().unwrap();
+        writer.append_rows(scope, &[row(3)]).unwrap();
+        drop(db);
+        let report = verify_database(&root).unwrap();
+        assert!(report.ok(), "{}", report.render());
+        assert!(
+            report.render().contains("graph: 1 segment(s), 2 row(s)"),
+            "{}",
+            report.render()
+        );
+
+        // The last row byte of a segment sits before its trailing checksum.
+        for (file, from_end) in [("seg-000000000000.csr", 4), ("tail.log", 0)] {
+            let path = store.dir().join(file);
+            let bytes = fs::read(&path).unwrap();
+            let mut damaged = bytes.clone();
+            *damaged.iter_mut().nth_back(from_end).unwrap() ^= 1;
+            fs::write(&path, damaged).unwrap();
+            let report = verify_database(&root).unwrap();
+            assert_eq!(report.error_count(), 1, "{}", report.render());
+            assert!(report.render().contains(file), "{}", report.render());
+            fs::write(&path, bytes).unwrap();
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// The open falls back to a full scan and loses nothing, so this is a
+    /// warning and not a failure.
+    #[test]
+    fn verify_warns_about_a_checkpoint_the_open_rejected() {
+        let root = temp_root("rejected-checkpoint");
+        let dir = write_pool(&root, ShardType::EventDag);
+        let checkpoint = dir.join(INDEX_CHECKPOINT_FILE);
+        let old = fs::read(&checkpoint).unwrap();
+        let store = mtxdb::PackfileStorage::open(dir.clone()).unwrap();
+        store
+            .put(&[0x11; 16], &[0x23; 16], &NodeData::from_slice(b"later"))
+            .unwrap();
+        store.sync_all().unwrap();
+        drop(store);
+        let report = verify_database(&root).unwrap();
+        assert!(!report.render().contains("warning"), "{}", report.render());
+
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name.starts_with("index.delta") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        fs::write(&checkpoint, old).unwrap();
+        let report = verify_database(&root).unwrap();
+        assert!(report.ok(), "{}", report.render());
+        assert!(
+            report.render().contains("index.checkpoint was not used"),
+            "{}",
+            report.render()
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Every entry of every run is read, not only the headers: the newest run
+    /// hides the older one's record, and damage to either is found.
+    #[test]
+    fn verify_reads_every_run_entry() {
+        let root = temp_root("run-entries");
+        let db = mtxdb::Database::open_with_policies(
+            root.clone(),
+            mtxdb::interop::homeserver_pool_policies(),
+        )
+        .unwrap();
+        let runs = mtxdb::interop::event_state_group_runs();
+        for value in [7_i64, 8] {
+            let txn = db.begin_transaction();
+            txn.put(
+                ShardType::State,
+                runs.collection_id,
+                [0x55; 16],
+                &NodeData::from_slice(&value.to_be_bytes()),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            db.pool(ShardType::State).sync_all().unwrap();
+        }
+        drop(db);
+        let runs_dir = fs::read_dir(root.join("mtpl-state/runs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let files: Vec<PathBuf> = fs::read_dir(runs_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "run"))
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(verify_database(&root).unwrap().ok());
+        for path in files {
+            let bytes = fs::read(&path).unwrap();
+            // The 64-byte header is followed by the entries, whose checksum
+            // is separate from the one the open checks.
+            let mut damaged = bytes.clone();
+            damaged[64 + 14] ^= 1;
+            fs::write(&path, damaged).unwrap();
+            let report = verify_database(&root).unwrap();
+            assert!(!report.ok(), "{}: {}", path.display(), report.render());
+            fs::write(&path, bytes).unwrap();
+        }
         fs::remove_dir_all(&root).ok();
     }
 

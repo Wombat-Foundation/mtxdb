@@ -783,13 +783,16 @@ fn sub_init() -> Command {
 
 fn sub_verify() -> Command {
     Command::new("verify")
-        .about("Verify a database read-only: lifecycle tables, packs, indexes, runs, and WAL")
+        .about(
+            "Verify a database read-only: lifecycle tables, packs, indexes, runs, graphs, and WAL",
+        )
         .long_about(
             "Verify every pool and the shared WAL of a database without writing, repairing, \
              locking, or truncating anything. Checks the root descriptor, lifecycle tables, \
              pack headers and every frame (CRC and decompression), checkpoints, version \
-             baselines, delta epochs, run stores, WAL length/structure, and scans every live \
-             collection through a read-only open.\n\n\
+             baselines, delta epochs, run stores, graph stores (every segment and tail row), WAL \
+             length/structure, and scans every live collection through a read-only open. A \
+             readable checkpoint that the open could not use is a warning, not a failure.\n\n\
              Run on a stopped store for a clean torn-tail check; a live writer may expose an \
              in-progress frame or journal tail.",
         )

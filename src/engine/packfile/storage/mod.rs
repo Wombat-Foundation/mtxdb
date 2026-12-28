@@ -147,7 +147,9 @@ pub enum CheckpointReject {
 }
 
 impl CheckpointReject {
-    pub(crate) fn description(self) -> &'static str {
+    /// The reason in words.
+    #[must_use]
+    pub fn description(self) -> &'static str {
         match self {
             Self::MissingOrMalformed => "checkpoint missing or malformed",
             Self::DeltaLogMissing => "delta log missing or unreadable",
