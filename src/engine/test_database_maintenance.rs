@@ -891,3 +891,137 @@ fn a_waiting_direct_write_does_not_hold_the_waiter_registration_lock() {
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Metadata plus its first established record exceed what an empty WAL can
+/// hold. The write must be refused whole instead of creating the collection
+/// and storing the record in a separate chunk.
+#[test]
+fn established_metadata_and_record_that_cannot_fit_are_refused_whole() {
+    use crate::storage::StorageEngine;
+    use crate::template::{
+        derive_collection_id, CollectionMetadata, FrameIdPolicy, PayloadPolicy, RecordIdentityRule,
+        MEMBER_NAMESPACE_INTL,
+    };
+
+    finishes("established metadata plus record too large", || {
+        let root = test_root("established-too-large-together");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        let cap = 1 << 20;
+        db.coordinator().set_segment_cap(cap);
+        let pool = db.pool(ShardType::State);
+        let canonical = vec![b'c'; 600 << 10];
+        let collection = derive_collection_id(Some(MEMBER_NAMESPACE_INTL), &canonical);
+        let metadata = CollectionMetadata {
+            member_namespace: Some(MEMBER_NAMESPACE_INTL),
+            collection_canonical_id: canonical,
+            record_id_rule: RecordIdentityRule {
+                policy: FrameIdPolicy::Key,
+                digest_algorithm: crate::storage::DigestAlgorithm::Blake3,
+            },
+            payload: PayloadPolicy::Source,
+            extension: None,
+            role: None,
+            schema: None,
+        };
+        let node = [0x01; 16];
+        let data = NodeData::new(bytes::Bytes::from(vec![0x55; 600 << 10]));
+        let error = pool
+            .create_or_put_established(&collection, &metadata, &[(node, data.clone())])
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::storage::StorageError::Io(ref io)
+                    if io.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "{error:?}: {error}"
+        );
+        assert!(
+            !pool.collection_exists(&collection),
+            "the refused create left a collection behind"
+        );
+
+        let error = pool
+            .create_or_upsert_established_validated(
+                &collection,
+                &metadata,
+                &node,
+                &data,
+                &mut |existing| {
+                    assert!(existing.is_none());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::storage::StorageError::Io(ref io)
+                    if io.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "{error:?}: {error}"
+        );
+        assert!(
+            !pool.collection_exists(&collection),
+            "the refused upsert left a collection behind"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// Metadata plus one established record may exceed the batch chunk limit while
+/// still fitting the WAL segment. It must stay together in one group.
+#[test]
+fn established_metadata_and_record_above_the_chunk_limit_stay_together() {
+    use crate::storage::StorageEngine;
+    use crate::template::{
+        derive_collection_id, CollectionMetadata, FrameIdPolicy, PayloadPolicy, RecordIdentityRule,
+        MEMBER_NAMESPACE_INTL,
+    };
+
+    finishes("established chunk below segment cap", || {
+        let root = test_root("established-first-chunk-together");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        let cap = 1 << 20;
+        db.coordinator().set_segment_cap(cap);
+        let pool = db.pool(ShardType::State);
+        let canonical = vec![b't'; 300 << 10];
+        let collection = derive_collection_id(Some(MEMBER_NAMESPACE_INTL), &canonical);
+        let metadata = CollectionMetadata {
+            member_namespace: Some(MEMBER_NAMESPACE_INTL),
+            collection_canonical_id: canonical,
+            record_id_rule: RecordIdentityRule {
+                policy: FrameIdPolicy::Key,
+                digest_algorithm: crate::storage::DigestAlgorithm::Blake3,
+            },
+            payload: PayloadPolicy::Source,
+            extension: None,
+            role: None,
+            schema: None,
+        };
+        let node = [0x02; 16];
+        let data = NodeData::new(bytes::Bytes::from(vec![0x66; 400 << 10]));
+        pool.create_or_put_established(&collection, &metadata, &[(node, data.clone())])
+            .unwrap();
+        assert_eq!(
+            pool.get(&collection, &node)
+                .unwrap()
+                .expect("created record")
+                .bytes
+                .len(),
+            400 << 10
+        );
+        assert!(db.coordinator().segment_len() <= cap);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}

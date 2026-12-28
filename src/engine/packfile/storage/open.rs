@@ -894,7 +894,7 @@ impl PackfileStorage {
             #[cfg(test)]
             delta_snapshot_lock_hook: parking_lot::Mutex::new(None),
             journal: parking_lot::Mutex::new(None),
-            wal_space_waiter: parking_lot::Mutex::new(None),
+            wal_space_waiter: std::sync::OnceLock::new(),
             requires_journal,
             journal_marker_durable: AtomicBool::new(false),
             has_saved_versions,

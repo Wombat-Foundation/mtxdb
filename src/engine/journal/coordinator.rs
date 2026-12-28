@@ -738,19 +738,22 @@ impl JournalCoordinator {
         )
     }
 
-    /// The error for a commit refused because the segment is full, naming the
-    /// pools reclaim is waiting on when that is known.
+    /// The typed error for a commit refused because the segment is full,
+    /// naming the pools reclaim is waiting on when that is known.
     fn explain_full_segment(&self, error: io::Error, journal: &Journal) -> io::Error {
-        if error.kind() == io::ErrorKind::WouldBlock {
-            let blockers = journal.blocking_pools(&self.coverage.lock().covered);
-            if !blockers.is_empty() {
-                return io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("{error}; reclaim is waiting on pools {blockers:?} to report coverage"),
-                );
-            }
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return error;
         }
-        error
+        let mut message = error.to_string();
+        let blockers = journal.blocking_pools(&self.coverage.lock().covered);
+        if !blockers.is_empty() {
+            message =
+                format!("{message}; reclaim is waiting on pools {blockers:?} to report coverage");
+        }
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            super::FullSegmentRefusal::new(message),
+        )
     }
 
     /// Build a coordinator whose groups draw their sequence from a shared,

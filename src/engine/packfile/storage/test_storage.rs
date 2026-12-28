@@ -18206,3 +18206,30 @@ fn a_writers_refresh_keeps_a_delete_it_has_not_saved_yet() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+/// A publish refusal while the WAL still looks free must pause before the
+/// next attempt instead of spinning until the retry deadline.
+#[test]
+fn retry_wal_full_pauses_between_refusals_when_space_looks_free() {
+    let dir = test_dir("retry_wal_full_pause");
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    let result: Result<(), StorageError> = store.retry_wal_full(0, || {
+        let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        if attempt < 3 {
+            Err(StorageError::WalFull("injected refusal".to_owned()))
+        } else {
+            Ok(())
+        }
+    });
+    result.unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert!(
+        started.elapsed() >= crate::journal::WAL_SPACE_RETRY_POLL * 2,
+        "retries spun without pausing: {:?}",
+        started.elapsed()
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(dir);
+}

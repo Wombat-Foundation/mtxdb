@@ -431,6 +431,34 @@ impl std::fmt::Display for StaleVersion {
 
 impl std::error::Error for StaleVersion {}
 
+/// A publication refused because the WAL segment is full, carried inside a
+/// [`std::io::ErrorKind::WouldBlock`] error so callers can tell it apart from
+/// any other blocked pool check.
+#[derive(Debug)]
+pub(crate) struct FullSegmentRefusal(String);
+
+impl FullSegmentRefusal {
+    pub(crate) fn new(message: String) -> Self {
+        Self(message)
+    }
+
+    /// Whether `error` is a typed WAL-full refusal from the coordinator.
+    pub(crate) fn is_refusal(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<Self>())
+            .is_some()
+    }
+}
+
+impl std::fmt::Display for FullSegmentRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FullSegmentRefusal {}
+
 /// Transaction-local mutation buffer used by
 /// [`crate::database::DatabaseTransaction`].
 ///

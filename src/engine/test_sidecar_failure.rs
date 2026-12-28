@@ -307,3 +307,53 @@ fn a_failed_direct_delete_keeps_the_collection_visible_and_unmarked() {
     assert!(reopened.get(&deleted, &node).unwrap().is_some());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// If the delete's lifecycle write leaves its new bytes on disk and the
+/// rollback write also fails, the table stays dirty and the next sync writes
+/// the last committed state back over the file.
+#[test]
+fn a_failed_lifecycle_rollback_is_repaired_by_the_next_sync() {
+    use crate::lifecycle::LifecycleWriteFailure;
+
+    let root = test_root("lifecycle-double-failure");
+    let dir = root.join("pool");
+    let store = crate::PackfileStorage::open(dir.clone()).unwrap();
+    let deleted = [0x6A; 16];
+    let node = [1; 16];
+    store
+        .put(
+            &deleted,
+            &node,
+            &NodeData::new(bytes::Bytes::from_static(b"kept")),
+        )
+        .unwrap();
+    store.sync_all().unwrap();
+
+    crate::lifecycle::fail_lifecycle_writes_for_test(&[
+        LifecycleWriteFailure::AfterRename,
+        LifecycleWriteFailure::BeforeRename,
+    ]);
+    let error = store.delete_collection(&deleted).unwrap_err();
+    crate::lifecycle::clear_lifecycle_write_failures_for_test();
+    assert!(matches!(error, StorageError::Io(_)), "{error:?}: {error}");
+    let on_disk = crate::lifecycle::load(&dir).unwrap().unwrap_or_default();
+    assert!(
+        crate::lifecycle::deleted_ids(&on_disk).contains(&deleted),
+        "the failed write left the uncommitted delete on disk"
+    );
+    assert!(
+        store.get(&deleted, &node).unwrap().is_some(),
+        "the failed delete must still be visible in memory"
+    );
+
+    store.sync_all().unwrap();
+    let repaired = crate::lifecycle::load(&dir).unwrap().unwrap_or_default();
+    assert!(
+        !crate::lifecycle::deleted_ids(&repaired).contains(&deleted),
+        "the next sync must reconcile the file with the committed table"
+    );
+    drop(store);
+    let reopened = crate::PackfileStorage::open(dir).unwrap();
+    assert!(reopened.get(&deleted, &node).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}

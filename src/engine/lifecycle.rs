@@ -17,6 +17,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
@@ -206,6 +208,37 @@ pub fn load(base_dir: &Path) -> Result<Option<LifecycleMap>, StorageError> {
     decode(&path, &bytes).map(Some)
 }
 
+/// Test-only failure points for lifecycle writes, ordered by call.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LifecycleWriteFailure {
+    BeforeRename,
+    AfterRename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIFECYCLE_WRITE_FAILURES: std::cell::RefCell<std::collections::VecDeque<LifecycleWriteFailure>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_lifecycle_writes_for_test(failures: &[LifecycleWriteFailure]) {
+    LIFECYCLE_WRITE_FAILURES.with(|slot| {
+        *slot.borrow_mut() = failures.iter().copied().collect();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_lifecycle_write_failures_for_test() {
+    LIFECYCLE_WRITE_FAILURES.with(|slot| slot.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn next_lifecycle_write_failure() -> Option<LifecycleWriteFailure> {
+    LIFECYCLE_WRITE_FAILURES.with(|slot| slot.borrow_mut().pop_front())
+}
+
 /// Atomically replace a pool's lifecycle table.
 ///
 /// # Errors
@@ -215,11 +248,25 @@ pub fn write_atomic(base_dir: &Path, table: &LifecycleMap) -> Result<(), Storage
     crate::shard::create_dir_all_durable(base_dir).map_err(StorageError::Io)?;
     let path = path(base_dir);
     let temp_path = path.with_extension("lifecycle.tmp");
+    #[cfg(test)]
+    let failure = next_lifecycle_write_failure();
     let result = (|| -> std::io::Result<()> {
         let mut temp = fs::File::create(&temp_path)?;
         temp.write_all(&bytes)?;
         temp.sync_data()?;
+        #[cfg(test)]
+        if matches!(failure, Some(LifecycleWriteFailure::BeforeRename)) {
+            return Err(std::io::Error::other(
+                "injected lifecycle failure before rename",
+            ));
+        }
         fs::rename(&temp_path, &path)?;
+        #[cfg(test)]
+        if matches!(failure, Some(LifecycleWriteFailure::AfterRename)) {
+            return Err(std::io::Error::other(
+                "injected lifecycle failure after rename",
+            ));
+        }
         crate::shard::sync_directory(base_dir)
     })();
     result.map_err(StorageError::Io)
@@ -229,6 +276,19 @@ pub fn write_atomic(base_dir: &Path, table: &LifecycleMap) -> Result<(), Storage
 /// on Unix, inode. Each rewrite renames a new file into place, and two tables
 /// of the same length can be written within one second.
 type LedgerStamp = (u64, Option<std::time::SystemTime>, u64);
+
+/// Test-only pause invoked while a persist lock is held and before the file
+/// write runs, so a test can prove readers do not wait on persistence.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct LifecyclePersistHook(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for LifecyclePersistHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LifecyclePersistHook(..)")
+    }
+}
 
 /// The shared lifecycle state for one pool. The writer's table is
 /// authoritative in memory; readers reload it from disk. Shards read floors
@@ -247,6 +307,8 @@ pub(crate) struct PoolLifecycle {
     /// The file version a reader last merged into `table`. Held across the
     /// load and the merge, so an older version is never merged last.
     merged: Mutex<Option<LedgerStamp>>,
+    #[cfg(test)]
+    persist_hook: Mutex<Option<LifecyclePersistHook>>,
 }
 
 impl PoolLifecycle {
@@ -258,6 +320,21 @@ impl PoolLifecycle {
             persist_lock: Mutex::new(()),
             dirty: AtomicBool::new(false),
             merged: Mutex::new(None),
+            #[cfg(test)]
+            persist_hook: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_persist_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.persist_hook.lock() = hook.map(LifecyclePersistHook);
+    }
+
+    #[cfg(test)]
+    fn run_persist_hook(&self) {
+        let hook = self.persist_hook.lock().clone();
+        if let Some(hook) = hook {
+            (hook.0)();
         }
     }
 
@@ -310,6 +387,8 @@ impl PoolLifecycle {
     ) -> Result<(), StorageError> {
         self.ensure_writable()?;
         let _persist = self.persist_lock.lock();
+        #[cfg(test)]
+        self.run_persist_hook();
         let mut next = self.table.read().clone();
         next.insert(*collection_id, entry);
         if let Err(error) = write_atomic(&self.base_dir, &next) {
@@ -348,6 +427,8 @@ impl PoolLifecycle {
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
+        #[cfg(test)]
+        self.run_persist_hook();
         let table = self.table.read().clone();
         write_atomic(&self.base_dir, &table)?;
         self.dirty.store(false, Ordering::Release);
@@ -440,8 +521,11 @@ pub(crate) fn live_floors(table: &LifecycleMap) -> HashMap<[u8; 16], u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, empty_bytes, encode, LifecycleEntry, LifecycleMap, LifecycleState};
+    use super::{
+        decode, empty_bytes, encode, LifecycleEntry, LifecycleMap, LifecycleState, PoolLifecycle,
+    };
     use std::path::Path;
+    use std::sync::Arc;
 
     #[test]
     fn truncated_empty_file_is_not_an_empty_lifecycle_table() {
@@ -481,5 +565,67 @@ mod tests {
             corrupt[index] ^= 1;
             assert!(decode(path, &corrupt).is_err(), "corruption at {index}");
         }
+    }
+
+    #[test]
+    fn lifecycle_reads_do_not_block_on_a_persist_fsync() {
+        let dir = crate::test_scratch::root().join(format!(
+            "mtxdb-lifecycle-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lifecycle = Arc::new(PoolLifecycle::new(dir.clone(), true, LifecycleMap::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        lifecycle.set_persist_hook_for_test(Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the test must release the paused persist");
+        })));
+
+        let writer_lifecycle = Arc::clone(&lifecycle);
+        let writer = std::thread::spawn(move || {
+            writer_lifecycle
+                .set_entry_writer(
+                    &[1; 16],
+                    LifecycleEntry {
+                        floor_seq: 1,
+                        state: LifecycleState::Deleted,
+                    },
+                )
+                .unwrap();
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the lifecycle persist started");
+
+        let reader_lifecycle = Arc::clone(&lifecycle);
+        let (floor_tx, floor_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            floor_tx
+                .send((
+                    reader_lifecycle.floor(&[1; 16]),
+                    reader_lifecycle.is_deleted(&[1; 16]),
+                ))
+                .unwrap();
+        });
+        let read = floor_rx.recv_timeout(std::time::Duration::from_millis(500));
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        reader.join().unwrap();
+        lifecycle.set_persist_hook_for_test(None);
+        assert_eq!(
+            read.expect("a lifecycle read must not wait for the persistence fsync"),
+            (None, false),
+            "readers see the committed snapshot, not a half-applied transition"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -885,8 +885,14 @@ impl DatabaseTransaction<'_> {
                 Err(error)
                     if error.is_wal_full()
                         && self.stage.state() == TxnStageState::Active
-                        && self.stage.published_receipt().is_none()
-                        && started.elapsed() < WAL_FULL_WAIT_BUDGET => {}
+                        && self.stage.published_receipt().is_none() =>
+                {
+                    let remaining = WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    std::thread::sleep(remaining.min(WAL_SPACE_RETRY_POLL));
+                }
                 result => return result,
             }
         }
@@ -1941,8 +1947,10 @@ fn stale_read_from_publish(error: std::io::Error) -> StorageError {
             actual: stale.actual,
         };
     }
-    if error.kind() == std::io::ErrorKind::WouldBlock {
+    if crate::journal::FullSegmentRefusal::is_refusal(&error) {
         StorageError::WalFull(error.to_string())
+    } else if error.kind() == std::io::ErrorKind::WouldBlock {
+        StorageError::WouldBlock(error.to_string())
     } else {
         StorageError::Io(error)
     }

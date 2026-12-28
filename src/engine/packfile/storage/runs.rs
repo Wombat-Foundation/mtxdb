@@ -210,6 +210,7 @@ impl RunBinding {
     /// Wrap an already-opened (or freshly rebuilt) store.
     pub(crate) fn from_store(collection_id: [u8; 16], store: RunStore) -> Self {
         let covered = store.coverage_lsn();
+        let floor = store.collection_floor();
         Self {
             collection_id,
             store: RwLock::new(store),
@@ -217,17 +218,24 @@ impl RunBinding {
             degraded: AtomicBool::new(false),
             degraded_reason: parking_lot::Mutex::new(None),
             lifecycle: std::sync::OnceLock::new(),
-            loaded_floor: AtomicU32::new(0),
+            loaded_floor: AtomicU32::new(floor),
             #[cfg(test)]
             reload_hook: parking_lot::Mutex::new(None),
         }
     }
 
-    /// Share the pool lifecycle table and mark the loaded runs against the
-    /// current floor (or hide them while the collection is deleted).
+    /// Share the pool lifecycle table. The loaded runs keep the floor their
+    /// manifest records until a reload adopts one written for another floor.
     pub(crate) fn attach_lifecycle(&self, lifecycle: std::sync::Arc<PoolLifecycle>) {
         let _ = self.lifecycle.set(lifecycle);
-        self.sync_loaded_floor();
+    }
+
+    /// The lifecycle floor recorded for this collection, regardless of state.
+    fn lifecycle_floor(&self) -> u32 {
+        self.lifecycle
+            .get()
+            .and_then(|lifecycle| lifecycle.floor(&self.collection_id))
+            .unwrap_or(0)
     }
 
     /// The floor runs must belong to right now, or [`UNLOADED_FLOOR`] while the
@@ -285,17 +293,16 @@ impl RunBinding {
     pub(crate) fn reload(&self) -> Result<(), StorageError> {
         let mut store = self.store.write();
         loop {
-            // Read the floor first: runs loaded before another thread adopts a
-            // recreation must not be marked with the recreation's floor.
-            let floor = self.current_floor();
+            let floor_before = self.current_floor();
             store.reload().map_err(store_error)?;
             self.covered.store(store.coverage_lsn(), Ordering::Release);
             #[cfg(test)]
             if let Some(hook) = self.reload_hook.lock().take() {
                 hook();
             }
-            self.loaded_floor.store(floor, Ordering::Release);
-            if floor == self.current_floor() {
+            self.loaded_floor
+                .store(store.collection_floor(), Ordering::Release);
+            if floor_before == self.current_floor() {
                 return Ok(());
             }
         }
@@ -489,8 +496,11 @@ impl RunBinding {
         self.check_healthy()?;
         let mut store = self.store.write();
         let through = through.max(store.coverage_lsn());
-        store.flush(through).map_err(store_error)?;
+        let floor = self.lifecycle_floor();
+        store.flush_at_floor(through, floor).map_err(store_error)?;
         self.covered.store(store.coverage_lsn(), Ordering::Release);
+        self.loaded_floor
+            .store(store.collection_floor(), Ordering::Release);
         Ok(())
     }
 }
@@ -703,12 +713,13 @@ impl PackfileStorage {
         // Runs are history: the pool needs its deletion ledger before them.
         crate::shard::create_pool_dir(&self.base_dir).map_err(StorageError::Io)?;
         let plan = self.plan_rebuild(collection_id, value_len, dest, chunk_budget_bytes)?;
+        let collection_floor = self.lifecycle.floor(&collection_id).unwrap_or(0);
         let result = RunStore::replace_with_stream(
             dest,
             collection_id,
             value_len,
             plan.boundary,
-            RunSource::pack_derived(plan.proof),
+            RunSource::pack_derived(plan.proof).with_lifecycle_floor(collection_floor),
             plan.expected(),
             |run| plan.write_to(run),
         )

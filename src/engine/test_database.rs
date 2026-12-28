@@ -8432,3 +8432,30 @@ fn a_crash_after_recreating_a_run_backed_collection_hides_deleted_records() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+/// A plain `WouldBlock` from a pool check during commit is not a full-WAL
+/// refusal: commit must return it instead of retrying for the WAL deadline.
+#[test]
+fn a_pool_would_block_during_commit_is_not_a_full_wal() {
+    let root = test_root("pool_would_block_commit");
+    let db = Database::open(root.clone()).unwrap();
+    let txn = db.begin_transaction();
+    txn.put(ShardType::State, [0x91; 16], node(1), &data(b"payload"))
+        .unwrap();
+    crate::packfile::storage::fail_shared_journal_check_for_test(Some(
+        std::io::ErrorKind::WouldBlock,
+    ));
+    let started = std::time::Instant::now();
+    let error = txn.commit().unwrap_err();
+    crate::packfile::storage::fail_shared_journal_check_for_test(None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "commit retried a pool check refusal: {:?}",
+        started.elapsed()
+    );
+    assert!(!error.is_wal_full(), "{error:?}: {error}");
+    assert!(error.is_would_block(), "{error:?}: {error}");
+    drop(txn);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}

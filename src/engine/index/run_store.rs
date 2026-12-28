@@ -35,7 +35,7 @@ use super::sorted_run::{
 };
 
 const MANIFEST_MAGIC: [u8; 8] = *b"MTXRMAN1";
-const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
 const MANIFEST_HEADER_LEN: usize = 72;
 const MANIFEST_ROW_LEN: usize = 40;
 const CRC_LEN: usize = 4;
@@ -57,6 +57,8 @@ struct RunPublication {
     run_number: u64,
     generation: u64,
     delete_floor_lsn: u64,
+    /// Lifecycle incarnation whose records the replacement run contains.
+    collection_floor: u32,
     origin: RunOrigin,
 }
 
@@ -90,6 +92,7 @@ pub(crate) struct PackDerivedProof {
 pub(crate) struct RunSource {
     origin: RunOrigin,
     proof: Option<PackDerivedProof>,
+    lifecycle_floor: u32,
 }
 
 impl RunSource {
@@ -98,7 +101,14 @@ impl RunSource {
         Self {
             origin: RunOrigin::PackDerived,
             proof: Some(proof),
+            lifecycle_floor: 0,
         }
+    }
+
+    /// Record the lifecycle incarnation whose records the replacement holds.
+    pub(crate) fn with_lifecycle_floor(mut self, lifecycle_floor: u32) -> Self {
+        self.lifecycle_floor = lifecycle_floor;
+        self
     }
 }
 
@@ -254,6 +264,8 @@ struct Manifest {
     /// a [`RunStore::clear`] or a compaction that dropped `RunOp::Delete`.
     /// Conditional writes must never resurrect a version at or below it.
     delete_floor_lsn: u64,
+    /// Lifecycle incarnation whose records the published runs contain.
+    collection_floor: u32,
     next_run: u64,
     /// Oldest first.
     runs: Vec<RunRow>,
@@ -283,7 +295,7 @@ impl Manifest {
         bytes.extend_from_slice(&self.covered_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.next_run.to_le_bytes());
         bytes.extend_from_slice(&count.to_le_bytes());
-        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&self.collection_floor.to_le_bytes());
         for row in &self.runs {
             bytes.extend_from_slice(&row.number.to_le_bytes());
             bytes.extend_from_slice(&row.file_len.to_le_bytes());
@@ -312,7 +324,7 @@ impl Manifest {
         if body[0..8] != MANIFEST_MAGIC || le_u32(&body[8..12]) != MANIFEST_VERSION {
             return Err(Corrupt("manifest magic or version"));
         }
-        if body[15] != 0 || body[68..72] != [0; 4] {
+        if body[15] != 0 {
             return Err(Corrupt("manifest reserved field"));
         }
         let origin = RunOrigin::from_tag(body[14])?;
@@ -328,6 +340,7 @@ impl Manifest {
             generation: le_u64(&body[40..48]),
             covered_lsn: le_u64(&body[48..56]),
             delete_floor_lsn: le_u64(&body[32..40]),
+            collection_floor: le_u32(&body[68..72]),
             next_run: le_u64(&body[56..64]),
             runs: Vec::with_capacity(count),
         };
@@ -716,6 +729,7 @@ impl RunStore {
     ) -> Result<RunPublication, RunStoreError> {
         let origin = source.origin;
         let proof = source.proof;
+        let collection_floor = source.lifecycle_floor;
         let highest_run = highest_run_number(names);
         let Some(generation) = newest_manifest(names) else {
             if origin == RunOrigin::PackDerived {
@@ -725,6 +739,7 @@ impl RunStore {
                 run_number: highest_run.saturating_add(1),
                 generation: 1,
                 delete_floor_lsn: 0,
+                collection_floor,
                 origin,
             });
         };
@@ -760,6 +775,7 @@ impl RunStore {
                     run_number: old.next_run.max(highest_run.saturating_add(1)),
                     generation: generation.saturating_add(1),
                     delete_floor_lsn: old.delete_floor_lsn,
+                    collection_floor,
                     origin,
                 })
             }
@@ -778,6 +794,7 @@ impl RunStore {
                     run_number: highest_run.saturating_add(1),
                     generation: generation.saturating_add(1),
                     delete_floor_lsn: 0,
+                    collection_floor,
                     origin,
                 })
             }
@@ -810,6 +827,7 @@ impl RunStore {
             generation,
             covered_lsn,
             delete_floor_lsn,
+            collection_floor: publication.collection_floor,
             next_run: run_number,
             runs: Vec::new(),
         };
@@ -1005,6 +1023,12 @@ impl RunStore {
     #[must_use]
     pub fn delete_floor_lsn(&self) -> u64 {
         self.manifest.delete_floor_lsn
+    }
+
+    /// Lifecycle incarnation whose records the published runs represent.
+    #[must_use]
+    pub(crate) fn collection_floor(&self) -> u32 {
+        self.manifest.collection_floor
     }
 
     /// Number of live runs.
@@ -1301,6 +1325,16 @@ impl RunStore {
     /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
     /// Any failure while publishing poisons the store.
     pub fn flush(&mut self, through: u64) -> Result<(), RunStoreError> {
+        self.flush_at_floor(through, self.manifest.collection_floor)
+    }
+
+    /// Flush through `through` and record the lifecycle incarnation whose
+    /// records the resulting manifest holds.
+    pub(crate) fn flush_at_floor(
+        &mut self,
+        through: u64,
+        collection_floor: u32,
+    ) -> Result<(), RunStoreError> {
         self.ensure_writable()?;
         let covered = self.manifest.covered_lsn;
         if through < covered {
@@ -1341,11 +1375,15 @@ impl RunStore {
             }
             keep.insert(id, latest);
         }
-        if effective_clear.is_none() && flushable.is_empty() && through == covered {
+        if effective_clear.is_none()
+            && flushable.is_empty()
+            && through == covered
+            && collection_floor == self.manifest.collection_floor
+        {
             self.memtable = keep;
             return Ok(());
         }
-        let result = self.publish_flush(through, effective_clear, &flushable);
+        let result = self.publish_flush(through, collection_floor, effective_clear, &flushable);
         match result {
             Ok(replaced) => {
                 if effective_clear.is_some() {
@@ -1387,11 +1425,13 @@ impl RunStore {
     fn publish_flush(
         &mut self,
         through: u64,
+        collection_floor: u32,
         effective_clear: Option<u64>,
         entries: &BTreeMap<RunId, RunRecord>,
     ) -> Result<Vec<RunRow>, RunStoreError> {
         let mut next = self.manifest.clone();
         next.covered_lsn = through;
+        next.collection_floor = collection_floor;
         let replaced = if let Some(clear) = effective_clear {
             next.delete_floor_lsn = next.delete_floor_lsn.max(clear);
             std::mem::take(&mut next.runs)

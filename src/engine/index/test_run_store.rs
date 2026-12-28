@@ -1662,6 +1662,7 @@ fn a_pack_derived_replacement_needs_proof_when_the_manifest_is_gone() {
         RunSource {
             origin: RunOrigin::PackDerived,
             proof: None,
+            lifecycle_floor: 0,
         },
         1,
         |_| Ok(()),
