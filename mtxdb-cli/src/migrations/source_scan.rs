@@ -165,9 +165,8 @@ fn read_legacy_lifecycle(
                 bail!(
                     "{} is missing. This pool holds data, so its deletion ledger must exist: \
                      restore it from a matched backup. Only if you have verified that this pool \
-                     never deleted a collection may you create an empty file at that path, or \
-                     pass --allow-missing-source-ledger after that review; an empty ledger would \
-                     make deleted collections visible again",
+                     never deleted a collection, pass --allow-missing-source-ledger; do not create \
+                     the file. Without the ledger, deleted collections would become visible again",
                     deleted_path.display()
                 );
             }
@@ -187,9 +186,9 @@ fn read_legacy_lifecycle(
                 bail!(
                     "{} is missing. This pool holds data, so its collection-generation ledger must \
                      exist: restore it from a matched backup. Only if you have verified that this \
-                     pool never deleted and recreated a collection may you create an empty file at \
-                     that path, or pass --allow-missing-source-ledger after that review; an empty \
-                     fence table would let old records come back after a recreation",
+                     pool never deleted and recreated a collection, pass \
+                     --allow-missing-source-ledger; do not create the file. Without the ledger, \
+                     old records would come back after a recreation",
                     fences_path.display()
                 );
             }
