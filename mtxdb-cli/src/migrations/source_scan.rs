@@ -273,7 +273,7 @@ fn parse_generation_fences(path: &Path, bytes: &[u8]) -> anyhow::Result<HashMap<
         return Err(damaged("invalid collection-generation checksum"));
     }
     let mut fences = HashMap::with_capacity(count);
-    for entry in bytes[HEADER_LEN..crc_offset].chunks_exact(ENTRY_LEN) {
+    for entry in bytes[HEADER_LEN..crc_offset].as_chunks::<ENTRY_LEN>().0 {
         let collection_id: [u8; 16] = entry[..16]
             .try_into()
             .map_err(|_| damaged("invalid collection-generation id"))?;

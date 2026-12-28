@@ -148,7 +148,10 @@ fn decode_counter(bytes: &[u8]) -> Result<u32, StorageError> {
         ));
     }
     if !body[4..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
         .eq(COUNTER_RESERVED.map(u32::to_be_bytes))
     {
         return Err(StorageError::Corrupt(
