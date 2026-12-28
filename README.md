@@ -72,6 +72,7 @@ mtxdb room gaps <ROOM_ID> {ingest|waive|anchor}
 mtxdb get [--collection <COLLECTION>] <ID>
 mtxdb remove <COLLECTION> <ID>...
 mtxdb drop <COLLECTION>...
+mtxdb verify
 ```
 
 `<SELECTOR>` for `info` is a collection ID, a canonical room ID, or a pack ID.

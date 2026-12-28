@@ -760,6 +760,7 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
                 )
             }
         }
+        Commands::Verify => crate::verify::cmd_verify(cli),
         Commands::Init => {
             cli.require_single_dir("init")?;
             cmd_init(cli)

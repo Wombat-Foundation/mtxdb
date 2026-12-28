@@ -10,6 +10,7 @@ mod migrations;
 mod state_hamt;
 mod state_policy;
 mod state_resolve;
+mod verify;
 
 #[cfg(test)]
 #[path = "../../src/test_scratch.rs"]
@@ -314,6 +315,7 @@ pub(crate) enum Commands {
         check: bool,
         allow_missing_source_ledger: bool,
     },
+    Verify,
     Init,
 }
 
@@ -414,6 +416,7 @@ fn build_cli() -> Command {
         .subcommand(sub_remove())
         .subcommand(sub_put())
         .subcommand(sub_get())
+        .subcommand(sub_verify())
         .subcommand(sub_init())
         .subcommand(sub_flags())
         .subcommand(sub_room());
@@ -776,6 +779,20 @@ fn sort_arg(help: &'static str) -> Arg {
 fn sub_init() -> Command {
     Command::new("init")
         .about("Create a new mtxdb database root (db.meta); pools are created on first write.")
+}
+
+fn sub_verify() -> Command {
+    Command::new("verify")
+        .about("Verify a database read-only: lifecycle tables, packs, indexes, runs, and WAL")
+        .long_about(
+            "Verify every pool and the shared WAL of a database without writing, repairing, \
+             locking, or truncating anything. Checks the root descriptor, lifecycle tables, \
+             pack headers and every frame (CRC and decompression), checkpoints, version \
+             baselines, delta epochs, run stores, WAL length/structure, and scans every live \
+             collection through a read-only open.\n\n\
+             Run on a stopped store for a clean torn-tail check; a live writer may expose an \
+             in-progress frame or journal tail.",
+        )
 }
 
 fn sub_sync() -> Command {
@@ -1925,6 +1942,7 @@ fn parse_cli() -> Cli {
             check: m.get_flag("check"),
             allow_missing_source_ledger: m.get_flag("allow-missing-source-ledger"),
         },
+        Some(("verify", _)) => Commands::Verify,
         Some(("init", _)) => Commands::Init,
         _ => {
             build_cli().print_help().unwrap();
