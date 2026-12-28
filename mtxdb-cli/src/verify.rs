@@ -863,6 +863,37 @@ mod tests {
     }
 
     #[test]
+    fn verify_accepts_a_homeserver_database_with_runs() {
+        let root = temp_root("homeserver");
+        let db = mtxdb::Database::open_with_policies(
+            root.clone(),
+            mtxdb::interop::homeserver_pool_policies(),
+        )
+        .unwrap();
+        let runs = mtxdb::interop::event_state_group_runs();
+        let txn = db.begin_transaction();
+        txn.put(
+            ShardType::State,
+            runs.collection_id,
+            [0x55; 16],
+            &NodeData::from_slice(&7_i64.to_be_bytes()),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        drop(db);
+        let report = verify_database(&root).unwrap();
+        assert!(report.ok(), "{}", report.render());
+        let state = report
+            .pools
+            .iter()
+            .find(|pool| pool.name == "mtpl-state")
+            .unwrap();
+        assert_eq!(state.live_records, 1, "{}", report.render());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn verify_refuses_a_missing_lifecycle_on_an_initialized_pool() {
         let root = temp_root("missing-lifecycle");
         let dir = write_pool(&root, ShardType::EventDag);
