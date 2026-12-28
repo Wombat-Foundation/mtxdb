@@ -1441,6 +1441,11 @@ fn small_segment_database(name: &str) -> (Database, PathBuf) {
     };
     let db = Database::open_with_config(root.clone(), config).unwrap();
     db.coordinator().set_segment_cap(1 << 20);
+    // These tests exercise the raw full-WAL refusal path and drive coverage by
+    // hand; the production write-time wait would checkpoint the silent pools
+    // for them. Keep the wait out of the way so the lower-level behavior is
+    // still covered.
+    db.disable_wal_space_wait_for_test();
     (db, root)
 }
 

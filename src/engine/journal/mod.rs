@@ -119,6 +119,11 @@ const MIN_FRAME_LEN: usize = FRAME_FIXED_LEN + FRAME_TRAILER_LEN;
 const MAX_GROUP_LEN: u64 = 256 << 20;
 const MAX_SEGMENT_LEN: u64 = (256 << 20) + FILE_HEADER_LEN as u64;
 
+/// Conservative slack added to a mutation-byte estimate for group framing.
+/// Callers pass payload bytes plus per-mutation overhead; this covers the
+/// group header, trailer, and any rounding between the two.
+pub(crate) const WAL_GROUP_FRAMING_RESERVE: u64 = 256;
+
 /// Segment size above which a sync forces a full index checkpoint, because only
 /// a full checkpoint records journal coverage and lets the segment be
 /// reclaimed. A quarter of [`MAX_SEGMENT_LEN`] leaves headroom for writes that

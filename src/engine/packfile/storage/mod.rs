@@ -1842,14 +1842,12 @@ impl Drop for Published {
 /// one-group-per-record path rather than failing.
 const PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES: usize = 64 << 20;
 
-/// Times a batch refused by a full journal is tried again, each after a
-/// checkpoint that lets the journal shrink. More than one because concurrent
-/// writers can refill it first.
-const FULL_JOURNAL_BATCH_RETRIES: usize = 3;
-
 /// Full pack scans one index-less lookup tries before giving up on a shard set
 /// that keeps changing underneath it.
 const OMITTED_SCAN_ATTEMPTS: usize = 8;
+
+/// Shared full-WAL policy installed by [`crate::Database`] on its pools.
+pub(crate) type WalSpaceWaiter = Arc<dyn Fn(usize) -> Result<(), StorageError> + Send + Sync>;
 
 struct PutManyProgress {
     generation: u64,
@@ -2389,6 +2387,9 @@ pub struct PackfileStorage {
     /// checkpoint can be deferred without risking acknowledged data (see
     /// [`Self::enable_shared_journal`]).
     journal: parking_lot::Mutex<Option<PoolJournal>>,
+    /// Shared full-WAL policy installed by [`crate::Database`]. Standalone
+    /// journaled stores checkpoint themselves when no waiter is installed.
+    wal_space_waiter: parking_lot::Mutex<Option<WalSpaceWaiter>>,
     /// Whether the store already had collection-version history when opened.
     /// Kept separate from `requires_journal`: an empty pool may be attached to
     /// a journal before it has any version table.
@@ -5637,6 +5638,11 @@ impl PackfileStorage {
         data: &NodeData,
         metadata: Option<FrameMetadata>,
     ) -> Result<(), StorageError> {
+        self.wait_for_wal_space(
+            data.bytes
+                .len()
+                .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES),
+        )?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
@@ -5869,23 +5875,67 @@ impl PackfileStorage {
         entries: &[(NodeId, NodeData)],
         metadatas: Option<&[Option<FrameMetadata>]>,
     ) -> Result<usize, StorageError> {
-        self.write_batch(collection_id, |needs_boundary| {
-            let written =
-                self.put_many_internal_locked(collection_id, entries, metadatas, needs_boundary)?;
-            if written > 0 {
-                self.put_many_calls.fetch_add(1, Ordering::Relaxed);
-                self.put_many_records
-                    .fetch_add(written as u64, Ordering::Relaxed);
-                self.put_many_bytes.fetch_add(
-                    entries
-                        .iter()
-                        .map(|(_, data)| data.bytes.len() as u64)
-                        .sum::<u64>(),
-                    Ordering::Relaxed,
-                );
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        // A batch larger than one journal group is published and applied in
+        // bounded chunks. The chunk cap also respects a small segment cap so
+        // each chunk can fit after a checkpoint.
+        let chunk_limit = if self.journaling_active() {
+            let half_cap = self.journal().map_or(usize::MAX, |journal| {
+                usize::try_from(journal.segment_cap() / 2).unwrap_or(usize::MAX)
+            });
+            PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES.min(half_cap).max(1)
+        } else {
+            usize::MAX
+        };
+        let mut total_written = 0usize;
+        let mut start = 0usize;
+        while start < entries.len() {
+            let mut end = start;
+            let mut chunk_bytes = 0usize;
+            while end < entries.len() {
+                let entry_bytes = entries[end]
+                    .1
+                    .bytes
+                    .len()
+                    .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES);
+                if end > start && chunk_bytes.saturating_add(entry_bytes) > chunk_limit {
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
+                end += 1;
+                if end > start && chunk_bytes >= chunk_limit {
+                    break;
+                }
             }
-            Ok(written)
-        })
+            let chunk_entries = &entries[start..end];
+            let chunk_metadatas = metadatas.map(|values| &values[start..end]);
+            self.wait_for_wal_space(chunk_bytes)?;
+            let written = self.write_batch(collection_id, |needs_boundary| {
+                self.put_many_internal_locked(
+                    collection_id,
+                    chunk_entries,
+                    chunk_metadatas,
+                    needs_boundary,
+                )
+            })?;
+            total_written = total_written.saturating_add(written);
+            start = end;
+        }
+        if total_written > 0 {
+            self.put_many_calls.fetch_add(1, Ordering::Relaxed);
+            self.put_many_records
+                .fetch_add(total_written as u64, Ordering::Relaxed);
+            self.put_many_bytes.fetch_add(
+                entries
+                    .iter()
+                    .map(|(_, data)| data.bytes.len() as u64)
+                    .sum::<u64>(),
+                Ordering::Relaxed,
+            );
+        }
+        Ok(total_written)
     }
 
     /// Append a batch for a collection whose packs are authoritative. Every
@@ -6404,6 +6454,16 @@ impl StorageEngine for PackfileStorage {
             ));
         }
 
+        self.wait_for_wal_space(
+            records
+                .iter()
+                .map(|(_, data)| {
+                    data.bytes
+                        .len()
+                        .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+                })
+                .fold(256usize, usize::saturating_add),
+        )?;
         self.write_batch(collection_id, |needs_boundary| {
             if let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? {
                 let found = CollectionMetadata::decode(&existing.bytes).ok_or_else(|| {
@@ -6464,6 +6524,16 @@ impl StorageEngine for PackfileStorage {
             return Ok(());
         }
 
+        self.wait_for_wal_space(
+            records
+                .iter()
+                .map(|(_, data)| {
+                    data.bytes
+                        .len()
+                        .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+                })
+                .fold(256usize, usize::saturating_add),
+        )?;
         self.write_batch(collection_id, |needs_boundary| {
             let Some(existing) = self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)? else {
                 return Err(StorageError::NotFound(*collection_id));
@@ -6510,6 +6580,12 @@ impl StorageEngine for PackfileStorage {
         self.ensure_writable()?;
         validate_established_upsert_inputs(collection_id, metadata, node_id)?;
 
+        self.wait_for_wal_space(
+            data.bytes
+                .len()
+                .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+                .saturating_add(256),
+        )?;
         self.write_batch(collection_id, |needs_boundary| {
             if let Some(existing_meta_rec) =
                 self.get(collection_id, &COLLECTION_METADATA_RECORD_ID)?
@@ -6784,6 +6860,7 @@ impl StorageEngine for PackfileStorage {
 
     fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         self.reject_direct_write(collection_id)?;
+        self.wait_for_wal_space(TXN_STAGE_PUT_OVERHEAD_BYTES)?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         // Acquire the collection's put mutex to serialize with any in-flight put,
         // preventing a concurrent put from resurrecting the collection after we
@@ -7231,49 +7308,31 @@ impl PackfileStorage {
     }
 
     /// Run a batch write under `collection_id`'s put lock, and once that lock is
-    /// released, checkpoint if the batch failed.
+    /// released, checkpoint if a journal-free store failed after appending.
     ///
-    /// `write` sets its flag when the failure needs
-    /// [`Self::persist_failed_batch_boundary`]. A batch refused because the
-    /// journal is full published nothing, and the checkpoint is also what lets
-    /// the journal shrink, so that batch is tried again a bounded number of
-    /// times: `write` may run more than once, each time from the state it finds
-    /// under the lock.
+    /// `write` sets its flag when the failure left unreachable pack bytes.
+    /// With a journal, a refused group has published and appended nothing;
+    /// a failure after publication already fails the database through
+    /// `Published::drop`, so no boundary checkpoint is needed here.
     fn write_batch<T>(
         &self,
         collection_id: &[u8; 16],
         mut write: impl FnMut(&mut bool) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let mut retries = FULL_JOURNAL_BATCH_RETRIES;
-        loop {
-            let mut needs_boundary = false;
-            let result = {
-                let _snapshot_gate = self.read_snapshot_gate.lock();
-                let collection_arc = self.put_mutex(collection_id);
-                let _collection_guard = collection_arc.lock();
-                write(&mut needs_boundary)
-            };
-            let Err(error) = result else {
-                return result;
-            };
-            // A batch that was published but not applied fails the database
-            // until it is reopened, so trying it again could not succeed.
-            let journal_full = matches!(
-                &error,
-                StorageError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock
-            ) && self
-                .journal()
-                .is_some_and(|journal| journal.apply_failure().is_none());
-            if needs_boundary || journal_full {
+        let mut needs_boundary = false;
+        let result = {
+            let _snapshot_gate = self.read_snapshot_gate.lock();
+            let collection_arc = self.put_mutex(collection_id);
+            let _collection_guard = collection_arc.lock();
+            write(&mut needs_boundary)
+        };
+        if let Err(error) = result {
+            if needs_boundary && self.journal().is_none() {
                 self.persist_failed_batch_boundary()?;
             }
-            if !journal_full || retries == 0 {
-                return Err(error);
-            }
-            retries = retries.saturating_sub(1);
-            // Another pool may be what holds the journal back.
-            self.remediate_lagging_pools();
+            return Err(error);
         }
+        result
     }
 
     /// Merge poorly tiered run suffixes in this pool.
@@ -7518,6 +7577,45 @@ impl PackfileStorage {
     pub fn set_delta_fsync_budget(&self, bytes: u64) {
         self.delta_fsync_budget_bytes
             .store(bytes, Ordering::Relaxed);
+    }
+
+    /// Install the shared full-WAL policy used by direct writes. Called by
+    /// [`crate::Database`] after opening its pools.
+    pub(crate) fn set_wal_space_waiter(&self, waiter: WalSpaceWaiter) {
+        *self.wal_space_waiter.lock() = Some(waiter);
+    }
+
+    /// Ensure the journal has room for a direct write carrying `bytes` of
+    /// charged mutation data. This must run before any collection lock is
+    /// taken, because reclaiming space checkpoints pools and takes those locks.
+    fn wait_for_wal_space(&self, bytes: usize) -> Result<(), StorageError> {
+        if bytes == 0 || !self.journaling_active() {
+            return Ok(());
+        }
+        if let Some(waiter) = self.wal_space_waiter.lock().clone() {
+            return waiter(bytes);
+        }
+        let Some(journal) = self.journal() else {
+            return Ok(());
+        };
+        let mutation_bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        if !journal.wal_write_can_fit(mutation_bytes) {
+            return Err(StorageError::Io(journal.full_segment_refusal(&format!(
+                "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
+                journal.segment_cap()
+            ))));
+        }
+        if journal.has_wal_space_for(mutation_bytes) {
+            return Ok(());
+        }
+        self.sync_all()?;
+        if journal.has_wal_space_for(mutation_bytes) {
+            Ok(())
+        } else {
+            Err(StorageError::Io(journal.full_segment_refusal(&format!(
+                "could not reclaim space for a {mutation_bytes}-byte write"
+            ))))
+        }
     }
 
     /// Attach this store to a shared, multi-pool journal coordinator.

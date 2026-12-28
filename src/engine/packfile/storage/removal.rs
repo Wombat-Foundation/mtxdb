@@ -20,6 +20,7 @@
 use super::{
     packfile, HashMap, JournalMutation, NodeId, PackfileStorage, StorageEngine, StorageError,
 };
+use crate::journal::TXN_STAGE_PUT_OVERHEAD_BYTES;
 
 /// What a collection's packs hold, split into live data and removals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -123,6 +124,7 @@ impl PackfileStorage {
         node_id: &NodeId,
     ) -> Result<bool, StorageError> {
         self.reject_direct_write(collection_id)?;
+        self.wait_for_wal_space(TXN_STAGE_PUT_OVERHEAD_BYTES)?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();

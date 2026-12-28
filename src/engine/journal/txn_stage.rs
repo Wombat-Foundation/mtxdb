@@ -181,6 +181,12 @@ impl TxnStage {
         self.data.lock().pools.iter().all(Vec::is_empty)
     }
 
+    /// Bytes charged to the staged mutations, used to size a full-WAL space
+    /// request before taking the commit lock.
+    pub(crate) fn wal_bytes(&self) -> usize {
+        self.data.lock().bytes
+    }
+
     /// Return whether one staged mutation has already been applied to storage.
     pub(crate) fn mutation_applied(&self, pool: ShardType, index: usize) -> bool {
         self.data.lock().applied[pool_index(pool)]

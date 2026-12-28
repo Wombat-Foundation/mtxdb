@@ -14,8 +14,14 @@ use super::{
     Ordering, Path, PathBuf, PendingPromotion, PreSyncHook, PublishSignal, Reclaim, ReclaimStall,
     RecordExpectation, RecordVersions, Scan, SeededVersions, SegmentPosition, ShardType,
     SharedBoundary, StaleVersion, SyncCapture, SyncInFlightGuard, Weak, DURABILITY_WAIT_POLL,
-    MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN, REMEDIATING, SLOW_FSYNC_WARN,
+    FILE_HEADER_LEN, MAX_RECLAIM_TRIGGER_LEN, RECLAIM_TRIGGER_LEN, REMEDIATING, SLOW_FSYNC_WARN,
+    WAL_GROUP_FRAMING_RESERVE,
 };
+
+/// Encoded WAL bytes estimated for a group carrying `mutation_bytes`.
+fn needed_wal_bytes(mutation_bytes: u64) -> u64 {
+    mutation_bytes.saturating_add(WAL_GROUP_FRAMING_RESERVE)
+}
 
 impl JournalCoordinator {
     /// Seed logical collection versions and per-record write LSNs from the
@@ -715,6 +721,19 @@ impl JournalCoordinator {
             }
         }
         REMEDIATING.with(|flag| flag.set(false));
+    }
+
+    /// Build the refusal for a write that found the segment full, naming the
+    /// pools reclaim is waiting on when that is known.
+    pub(crate) fn full_segment_refusal(&self, detail: &str) -> io::Error {
+        let journal = self.journal.lock();
+        self.explain_full_segment(
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("journal segment is full; {detail}"),
+            ),
+            &journal,
+        )
     }
 
     /// The error for a commit refused because the segment is full, naming the
@@ -1440,6 +1459,28 @@ impl JournalCoordinator {
     #[must_use]
     pub fn segment_len(&self) -> u64 {
         self.journal.lock().file_len
+    }
+
+    /// Whether the segment currently has room for a group carrying at least
+    /// `mutation_bytes` of encoded mutations, including group framing slack.
+    #[must_use]
+    pub(crate) fn has_wal_space_for(&self, mutation_bytes: u64) -> bool {
+        let journal = self.journal.lock();
+        needed_wal_bytes(mutation_bytes)
+            .checked_add(journal.file_len)
+            .is_some_and(|end| end <= journal.segment_cap)
+    }
+
+    /// Whether a group carrying `mutation_bytes` could fit in an empty
+    /// segment at the current cap. A request larger than this can never be
+    /// satisfied by reclaiming space, so writers refuse it without waiting.
+    #[must_use]
+    pub(crate) fn wal_write_can_fit(&self, mutation_bytes: u64) -> bool {
+        let journal = self.journal.lock();
+        let usable = journal
+            .segment_cap
+            .saturating_sub(u64::try_from(FILE_HEADER_LEN).unwrap_or(u64::MAX));
+        needed_wal_bytes(mutation_bytes) <= usable
     }
 
     /// The segment's live LSN and sequence numbering without scanning it.

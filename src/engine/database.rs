@@ -16,6 +16,8 @@
 
 use std::io;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -139,6 +141,10 @@ pub struct Database {
     layout: DatabaseLayout,
     coordinator: Arc<JournalCoordinator>,
     pools: [Arc<PackfileStorage>; POOL_COUNT],
+    /// Shared full-WAL policy for the pools and transactions. Holds the
+    /// coordinator, pools, and maintenance wake signal; pools reach it through
+    /// a weak callback so there is no reference cycle.
+    wal_space: Arc<WalSpaceWait>,
     txn_stage_limit_bytes: usize,
     /// Published transactions whose materialization still needs to be
     /// completed. The queue owns the transaction stage, so dropping a caller's
@@ -172,12 +178,173 @@ pub struct Database {
     _lock: SharedWalLock,
 }
 
+/// Shared wake/stop state for the maintenance thread and full-WAL waiters.
+struct MaintenanceSignal {
+    state: parking_lot::Mutex<MaintenanceState>,
+    cv: parking_lot::Condvar,
+}
+
+struct MaintenanceState {
+    stop: bool,
+    requested: bool,
+    completed: u64,
+}
+
+impl MaintenanceSignal {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(MaintenanceState {
+                stop: false,
+                requested: false,
+                completed: 0,
+            }),
+            cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn request(&self) {
+        let mut state = self.state.lock();
+        state.requested = true;
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock();
+        state.stop = true;
+        self.cv.notify_all();
+    }
+
+    fn completed(&self) -> u64 {
+        self.state.lock().completed
+    }
+
+    fn finish_pass(&self) {
+        let mut state = self.state.lock();
+        state.completed = state.completed.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
+/// Upper bound on how long a writer waits for WAL space to be reclaimed.
+const WAL_SPACE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll slice while waiting, also the pause between repeated maintenance
+/// requests when one checkpoint did not free enough space.
+const WAL_SPACE_RETRY_POLL: Duration = Duration::from_millis(25);
+
+/// Bounded full-WAL backpressure shared by direct pool writes and transaction
+/// commits. Callers invoke this before taking any collection or recovery lock.
+struct WalSpaceWait {
+    coordinator: Arc<JournalCoordinator>,
+    pools: [Arc<PackfileStorage>; POOL_COUNT],
+    maintenance: Option<Arc<MaintenanceSignal>>,
+    #[cfg(test)]
+    disabled: AtomicBool,
+}
+
+impl WalSpaceWait {
+    fn new(
+        coordinator: Arc<JournalCoordinator>,
+        pools: [Arc<PackfileStorage>; POOL_COUNT],
+        maintenance: Option<Arc<MaintenanceSignal>>,
+    ) -> Self {
+        Self {
+            coordinator,
+            pools,
+            maintenance,
+            #[cfg(test)]
+            disabled: AtomicBool::new(false),
+        }
+    }
+
+    fn refusal(&self, detail: &str) -> StorageError {
+        StorageError::Io(self.coordinator.full_segment_refusal(detail))
+    }
+
+    fn wait(&self, bytes: usize) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if self.disabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mutation_bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let coordinator = &self.coordinator;
+        if !coordinator.wal_write_can_fit(mutation_bytes) {
+            return Err(self.refusal(&format!(
+                "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
+                coordinator.segment_cap()
+            )));
+        }
+        if coordinator.has_wal_space_for(mutation_bytes) {
+            return Ok(());
+        }
+        if let Some(signal) = &self.maintenance {
+            let deadline = Instant::now() + WAL_SPACE_WAIT_TIMEOUT;
+            let mut completed = signal.completed();
+            signal.request();
+            loop {
+                if coordinator.has_wal_space_for(mutation_bytes) {
+                    return Ok(());
+                }
+                if !coordinator.wal_write_can_fit(mutation_bytes) {
+                    return Err(self.refusal(&format!(
+                        "a {mutation_bytes}-byte write cannot fit in a {}-byte segment",
+                        coordinator.segment_cap()
+                    )));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(self.refusal(&format!(
+                        "could not reclaim space for a {mutation_bytes}-byte write within {}ms",
+                        WAL_SPACE_WAIT_TIMEOUT.as_millis()
+                    )));
+                }
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(WAL_SPACE_RETRY_POLL);
+                let observed = {
+                    let mut state = signal.state.lock();
+                    if state.completed == completed {
+                        signal.cv.wait_for(&mut state, wait);
+                    }
+                    state.completed
+                };
+                if observed != completed {
+                    completed = observed;
+                    // A pass finished without enough space; pause before
+                    // asking maintenance for another checkpoint.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(self.refusal(&format!(
+                            "could not reclaim space for a {mutation_bytes}-byte write within {}ms",
+                            WAL_SPACE_WAIT_TIMEOUT.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(remaining.min(WAL_SPACE_RETRY_POLL));
+                }
+                if coordinator.has_wal_space_for(mutation_bytes) {
+                    return Ok(());
+                }
+                signal.request();
+            }
+        }
+        DatabaseMaintenance::sync_pools(&self.pools)?;
+        if coordinator.has_wal_space_for(mutation_bytes) {
+            Ok(())
+        } else {
+            Err(self.refusal(&format!(
+                "could not reclaim space for a {mutation_bytes}-byte write"
+            )))
+        }
+    }
+}
+
 /// The background thread that keeps the pools checkpointed and the WAL small.
 ///
 /// Dropping it stops the thread and waits for a sync that is still running.
 struct DatabaseMaintenance {
-    /// Set to stop the thread; the condition variable wakes it.
-    stop: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+    signal: Arc<MaintenanceSignal>,
     handle: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     checks: Arc<AtomicU64>,
@@ -185,8 +352,7 @@ struct DatabaseMaintenance {
 
 impl Drop for DatabaseMaintenance {
     fn drop(&mut self) {
-        *self.stop.0.lock() = true;
-        self.stop.1.notify_all();
+        self.signal.stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -768,6 +934,14 @@ impl DatabaseTransaction<'_> {
     /// returns [`StorageError::Internal`] with recovery guidance; the published
     /// transaction cannot be rolled back and recovery will retry it.
     pub fn commit(&self) -> Result<(), StorageError> {
+        // Wait for WAL space before taking any transaction or storage lock:
+        // reclaiming space checkpoints pools and needs those locks.
+        if self.stage.state() == TxnStageState::Active {
+            let bytes = self.stage.wal_bytes();
+            if bytes != 0 {
+                self.database.wait_for_wal_space(bytes)?;
+            }
+        }
         let _lifecycle = self.lifecycle.lock();
         if self.stage.state() == TxnStageState::Active && self.stage.is_empty() {
             return self.publish_empty_stage();
@@ -971,18 +1145,18 @@ impl DatabaseMaintenance {
         pools: &[Arc<PackfileStorage>; POOL_COUNT],
         coordinator: &Arc<JournalCoordinator>,
         config: &RuntimeConfig,
+        signal: Option<Arc<MaintenanceSignal>>,
     ) -> Result<Option<Self>, StorageError> {
-        if config.maintenance_interval_ms == 0 {
+        let Some(signal) = signal else {
             return Ok(None);
-        }
+        };
         let interval = Duration::from_millis(config.maintenance_interval_ms);
         let pools = pools.clone();
         let coordinator = Arc::clone(coordinator);
         // Read before the thread exists: a write that lands before it first runs
         // must count as unsynced.
         let mut synced_lsn = coordinator.published_lsn();
-        let stop = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
-        let thread_stop = Arc::clone(&stop);
+        let thread_signal = Arc::clone(&signal);
         #[cfg(test)]
         let checks = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
@@ -994,15 +1168,16 @@ impl DatabaseMaintenance {
                 let mut last_sync = Instant::now();
                 let mut last_failed = false;
                 loop {
-                    {
-                        let mut stopped = thread_stop.0.lock();
-                        if !*stopped {
-                            thread_stop.1.wait_for(&mut stopped, poll);
+                    let requested = {
+                        let mut state = thread_signal.state.lock();
+                        if !state.stop && !state.requested {
+                            thread_signal.cv.wait_for(&mut state, poll);
                         }
-                        if *stopped {
+                        if state.stop {
                             break;
                         }
-                    }
+                        std::mem::take(&mut state.requested)
+                    };
                     #[cfg(test)]
                     thread_checks.fetch_add(1, Ordering::Relaxed);
                     let due = last_sync.elapsed() >= interval;
@@ -1011,7 +1186,8 @@ impl DatabaseMaintenance {
                     let over_trigger = !last_failed
                         && coordinator.segment_len() > coordinator.reclaim_trigger_len();
                     let target = coordinator.published_lsn();
-                    if !over_trigger && (!due || target <= synced_lsn) {
+                    if !requested && !over_trigger && (!due || target <= synced_lsn) {
+                        thread_signal.finish_pass();
                         continue;
                     }
                     last_failed = !Self::sync(&pools);
@@ -1019,11 +1195,12 @@ impl DatabaseMaintenance {
                         synced_lsn = target;
                     }
                     last_sync = Instant::now();
+                    thread_signal.finish_pass();
                 }
             })
             .map_err(StorageError::Io)?;
         Ok(Some(Self {
-            stop,
+            signal,
             handle: Some(handle),
             #[cfg(test)]
             checks,
@@ -1032,18 +1209,24 @@ impl DatabaseMaintenance {
 
     /// Checkpoint every pool; `false` if one failed.
     fn sync(pools: &[Arc<PackfileStorage>; POOL_COUNT]) -> bool {
-        let mut succeeded = true;
+        Self::sync_pools(pools).is_ok()
+    }
+
+    fn sync_pools(pools: &[Arc<PackfileStorage>; POOL_COUNT]) -> Result<(), StorageError> {
+        let mut first_error = None;
         for (pool, shard) in pools.iter().zip(ShardType::ALL) {
             if let Err(error) = pool.sync_all() {
-                succeeded = false;
                 crate::diagnostics::warn!("background sync of {shard:?} failed: {error}");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
         // The WAL is reclaimed when a checkpoint's tail reports its coverage.
         for pool in pools {
             pool.wait_for_checkpoint();
         }
-        succeeded
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1226,12 +1409,30 @@ impl Database {
             }
         });
 
-        let maintenance = DatabaseMaintenance::start(&pools, &coordinator, &config)?;
+        let maintenance_signal =
+            (config.maintenance_interval_ms != 0).then(|| Arc::new(MaintenanceSignal::new()));
+        let maintenance =
+            DatabaseMaintenance::start(&pools, &coordinator, &config, maintenance_signal.clone())?;
+        let wal_space = Arc::new(WalSpaceWait::new(
+            Arc::clone(&coordinator),
+            pools.clone(),
+            maintenance_signal,
+        ));
+        for pool in &pools {
+            let weak = Arc::downgrade(&wal_space);
+            pool.set_wal_space_waiter(Arc::new(move |bytes| {
+                let Some(wal_space) = weak.upgrade() else {
+                    return Ok(());
+                };
+                wal_space.wait(bytes)
+            }));
+        }
 
         Ok(Self {
             layout,
             coordinator,
             pools,
+            wal_space,
             txn_stage_limit_bytes: config.txn_stage_limit_bytes,
             recovery_queue: parking_lot::Mutex::new(Vec::new()),
             recovery_lifecycle: parking_lot::Mutex::new(()),
@@ -1263,6 +1464,26 @@ impl Database {
     #[must_use]
     pub fn coordinator(&self) -> &Arc<JournalCoordinator> {
         &self.coordinator
+    }
+
+    /// Ensure the WAL has room for a write carrying roughly `bytes` of
+    /// mutation data. Wakes maintenance and waits a bounded time for a
+    /// reclaiming checkpoint; when maintenance is disabled, checkpoints the
+    /// pools directly.
+    ///
+    /// Callers must invoke this before taking collection or recovery locks,
+    /// because reclaiming space needs those same locks.
+    ///
+    /// # Errors
+    /// Returns `WouldBlock` when the write cannot fit or space cannot be
+    /// reclaimed in time, and propagates checkpoint I/O errors.
+    pub fn wait_for_wal_space(&self, bytes: usize) -> Result<(), StorageError> {
+        self.wal_space.wait(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_wal_space_wait_for_test(&self) {
+        self.wal_space.disabled.store(true, Ordering::Release);
     }
 
     /// The open store for `shard`.

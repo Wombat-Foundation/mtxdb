@@ -173,6 +173,7 @@ fn a_batch_the_wal_cannot_take_is_refused_without_hanging() {
         let db = Database::open_with_config(root.clone(), config).unwrap();
         db.coordinator().set_segment_cap(1 << 20);
         db.coordinator().set_blocker_remediation(|_| {});
+        db.disable_wal_space_wait_for_test();
         let record = |id: u8| {
             [(
                 [id; 16],
@@ -265,6 +266,194 @@ fn a_logged_batch_that_fails_to_apply_is_replayed_on_reopen() {
             let found = db.pool(ShardType::EventDag).get(&collection, &[id; 16]);
             assert!(found.unwrap().is_some(), "record {id} was not replayed");
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// A full-WAL writer must wait for maintenance (or checkpoint directly when
+/// maintenance is off) instead of handing a raw `WouldBlock` to the caller.
+fn writes_across_a_small_wal_cap(maintenance_interval_ms: u64) {
+    let root = test_root(&format!("full-wal-writes-{maintenance_interval_ms}"));
+    let config = RuntimeConfig {
+        maintenance_interval_ms,
+        ..RuntimeConfig::default()
+    };
+    let db = Database::open_with_config(root.clone(), config).unwrap();
+    db.coordinator().set_segment_cap(1 << 20);
+    let pool = db.pool(ShardType::State);
+    let collection = [0x79; 16];
+
+    for index in 0..6_u8 {
+        pool.put(
+            &collection,
+            &[index; 16],
+            &NodeData::new(bytes::Bytes::from(vec![index; 256 << 10])),
+        )
+        .unwrap();
+    }
+    for round in 0..8_u8 {
+        let batch = [0_u8, 1].map(|slot| {
+            let mut id = [round; 16];
+            id[0] = slot;
+            (
+                id,
+                NodeData::new(bytes::Bytes::from(vec![round; 128 << 10])),
+            )
+        });
+        assert_eq!(pool.put_many(&collection, &batch).unwrap(), 2);
+    }
+    for round in 0..5_u8 {
+        let txn = db.begin_transaction();
+        for slot in 0..3_u8 {
+            let mut id = [round; 16];
+            id[0] = 0x80_u8.wrapping_add(slot);
+            txn.put(
+                ShardType::State,
+                collection,
+                id,
+                &NodeData::new(bytes::Bytes::from(vec![round; 128 << 10])),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    assert!(
+        db.coordinator().segment_len() <= 1 << 20,
+        "the WAL grew past its cap: {} bytes",
+        db.coordinator().segment_len()
+    );
+    for index in 0..6_u8 {
+        assert!(pool.get(&collection, &[index; 16]).unwrap().is_some());
+    }
+    drop(db);
+    let db = Database::open(root.clone()).unwrap();
+    assert!(db
+        .pool(ShardType::State)
+        .get(&collection, &[5; 16])
+        .unwrap()
+        .is_some());
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn put_waits_for_wal_space_with_and_without_maintenance() {
+    finishes("put at a small WAL cap", || {
+        writes_across_a_small_wal_cap(3_600_000);
+        writes_across_a_small_wal_cap(0);
+    });
+}
+
+/// A batch larger than the 64 MiB single-group limit must be published and
+/// applied in bounded chunks, reclaiming the WAL between them. It must never
+/// leave a published-but-unapplied group that poisons the database.
+#[test]
+fn a_batch_larger_than_the_group_limit_reclaims_between_chunks() {
+    finishes("a >64 MiB batch at the WAL cap", || {
+        let root = test_root("full-wal-oversized-batch");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        let cap = (64 << 20) + (256 << 10);
+        db.coordinator().set_segment_cap(cap);
+        let collection = [0x7a; 16];
+        let entries: Vec<_> = (0..66_u8)
+            .map(|index| {
+                let mut id = [index; 16];
+                id[0] = index;
+                (id, NodeData::new(bytes::Bytes::from(vec![index; 1 << 20])))
+            })
+            .collect();
+        let pool = db.pool(ShardType::EventDag);
+        assert_eq!(pool.put_many(&collection, &entries).unwrap(), entries.len());
+        assert!(
+            db.coordinator().segment_len() <= cap,
+            "the WAL grew past its cap after the batch"
+        );
+        for (id, _) in &entries {
+            assert!(pool.get(&collection, id).unwrap().is_some());
+        }
+        drop(db);
+        let db = Database::open(root.clone()).unwrap();
+        assert!(db
+            .pool(ShardType::EventDag)
+            .get(&collection, &entries[65].0)
+            .unwrap()
+            .is_some());
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// A write too large for the WAL is refused before publication, and the
+/// database remains usable without reopening.
+#[test]
+fn a_wal_refusal_leaves_the_database_usable() {
+    finishes("a refused full-WAL write", || {
+        let root = test_root("full-wal-refusal-usable");
+        let config = RuntimeConfig {
+            maintenance_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let db = Database::open_with_config(root.clone(), config).unwrap();
+        db.coordinator().set_segment_cap(1 << 20);
+        let collection = [0x7b; 16];
+        let pool = db.pool(ShardType::State);
+
+        let error = pool
+            .put(
+                &collection,
+                &[0x01; 16],
+                &NodeData::new(bytes::Bytes::from(vec![0x01; 1 << 20])),
+            )
+            .unwrap_err();
+        assert!(error.is_would_block(), "expected WouldBlock, got {error}");
+        assert!(error.to_string().contains("segment is full"), "{error}");
+
+        let txn = db.begin_transaction();
+        for index in 0..2_u8 {
+            txn.put(
+                ShardType::State,
+                collection,
+                [0x10 + index; 16],
+                &NodeData::new(bytes::Bytes::from(vec![index; 512 << 10])),
+            )
+            .unwrap();
+        }
+        let error = txn.commit().unwrap_err();
+        assert!(error.is_would_block(), "expected WouldBlock, got {error}");
+        assert!(error.to_string().contains("segment is full"), "{error}");
+        drop(txn);
+
+        // The refusals wrote nothing, and later small writes still work.
+        pool.put(
+            &collection,
+            &[0x20; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"still usable")),
+        )
+        .unwrap();
+        let txn = db.begin_transaction();
+        txn.put(
+            ShardType::State,
+            collection,
+            [0x21; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"also usable")),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert!(pool.get(&collection, &[0x20; 16]).unwrap().is_some());
+        assert!(pool.get(&collection, &[0x21; 16]).unwrap().is_some());
+        drop(db);
+        let db = Database::open(root.clone()).unwrap();
+        assert!(db
+            .pool(ShardType::State)
+            .get(&collection, &[0x21; 16])
+            .unwrap()
+            .is_some());
         drop(db);
         let _ = std::fs::remove_dir_all(root);
     });
