@@ -52,10 +52,6 @@ mod scan;
 pub use removal::{RemovalCounts, RemovalStats};
 
 thread_local! {
-    /// Suppresses journal publication while a committed transaction applies
-    /// its already-staged mutations to the live pack/index state. The outer
-    /// transaction publishes the complete batch exactly once afterward.
-    static JOURNAL_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
     /// Set while a read-committed lookup falls back to the live index. That
     /// fallback reads through `get_many`, which redirects to the overlay path
     /// while a transaction is active, so without this flag the two would call
@@ -2099,6 +2095,9 @@ pub struct PackfileStorage {
     /// time until the writer deleted or re-created a collection (changing the
     /// file). Cached by file metadata to handle concurrent changes.
     lifecycle_cache: parking_lot::Mutex<LifecycleCache>,
+    /// Set when a delete changes the in-memory lifecycle table before its
+    /// atomic rewrite. Flushed once after a logged group finishes applying.
+    lifecycle_dirty: AtomicBool,
     live_roots: RwLock<HashMap<[u8; 16], Vec<NodeId>>>,
     cache_capacity: usize,
     /// Shared process/database byte budget for decoded node payloads.
@@ -2405,9 +2404,6 @@ pub struct PackfileStorage {
     /// Collections this pool keeps in sorted runs rather than packs, by id.
     /// Empty unless [`PoolPolicy::run_collection`] is set on the pool.
     run_bindings: Arc<parking_lot::RwLock<HashMap<[u8; 16], Arc<RunBinding>>>>,
-    /// Set while [`Self::replay_journal`] re-applies recovered mutations, so
-    /// those writes are not re-published to the journal.
-    replaying: AtomicBool,
     /// Optional read-only journal overlay backing [`Self::get_read_committed`].
     /// Enabled on a read-only store so a worker can observe committed-but-
     /// unflushed journal groups that the durable fingerprint gate deliberately
@@ -3525,6 +3521,7 @@ impl PackfileStorage {
         self.ensure_writable()?;
         crate::lifecycle::write_atomic(&self.base_dir, &next)?;
         *guard = next;
+        self.lifecycle_dirty.store(false, Ordering::Release);
         *self.lifecycle_cache.lock() = None;
         Ok(())
     }
@@ -3641,63 +3638,45 @@ impl PackfileStorage {
         )))
     }
 
-    fn persist_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+    /// Mark a collection deleted in memory and dirty the lifecycle table. The
+    /// table write is flushed once after the logged group or direct mutation
+    /// finishes applying.
+    fn mark_deleted_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
         self.ensure_writable()?;
         let floor_seq = self
             .shards
             .reserve_collection_floor(collection_id)
             .map_err(StorageError::Io)?;
-        self.set_lifecycle_entry(
-            collection_id,
-            crate::lifecycle::LifecycleEntry {
-                floor_seq,
-                state: crate::lifecycle::LifecycleState::Deleted,
-            },
-        )
-    }
-
-    /// Mark a collection deleted in a transaction whose lifecycle write is
-    /// deferred until every staged delete for the pool is known. The in-memory
-    /// table must already hide the collection so a later recreate in the same
-    /// transaction requires a fresh floor.
-    fn mark_deleted_collection_deferred(
-        &self,
-        collection_id: &[u8; 16],
-        deferred: &mut Vec<[u8; 16]>,
-    ) -> Result<(), StorageError> {
-        self.ensure_writable()?;
-        let floor_seq = self
-            .shards
-            .reserve_collection_floor(collection_id)
-            .map_err(StorageError::Io)?;
-        self.lifecycle.lock().insert(
+        let mut lifecycle = self.lifecycle.lock();
+        lifecycle.insert(
             *collection_id,
             crate::lifecycle::LifecycleEntry {
                 floor_seq,
                 state: crate::lifecycle::LifecycleState::Deleted,
             },
         );
+        self.lifecycle_dirty.store(true, Ordering::Release);
         *self.lifecycle_cache.lock() = None;
-        if !deferred.contains(collection_id) {
-            deferred.push(*collection_id);
-        }
+        drop(lifecycle);
         if let Some(binding) = self.run_binding(collection_id) {
             binding.set_deleted(true);
         }
         Ok(())
     }
 
-    /// Write the lifecycle table once for every deferred delete in one pool.
-    pub(crate) fn commit_deferred_deletions(
-        &self,
-        deferred: &[[u8; 16]],
-    ) -> Result<(), StorageError> {
-        if deferred.is_empty() {
+    /// Write the lifecycle table once if any delete in the completed group (or
+    /// an earlier failed attempt) left it dirty.
+    pub(crate) fn flush_lifecycle_dirty(&self) -> Result<(), StorageError> {
+        if !self.lifecycle_dirty.load(Ordering::Acquire) {
             return Ok(());
         }
         self.ensure_writable()?;
         let lifecycle = self.lifecycle.lock();
+        if !self.lifecycle_dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
         crate::lifecycle::write_atomic(&self.base_dir, &lifecycle)?;
+        self.lifecycle_dirty.store(false, Ordering::Release);
         *self.lifecycle_cache.lock() = None;
         Ok(())
     }
@@ -5300,6 +5279,22 @@ impl PackfileStorage {
         Ok(())
     }
 
+    fn validate_put_record(
+        collection_id: &[u8; 16],
+        id: &NodeId,
+        data: &NodeData,
+        metadata: Option<&FrameMetadata>,
+        journaled: bool,
+    ) -> Result<(), StorageError> {
+        ShardPool::validate_record(&Record {
+            collection_id: *collection_id,
+            hash: *id,
+            data: data.bytes.clone(),
+            metadata: Self::stamp_last_write_lsn(metadata.cloned(), journaled.then_some(0)),
+        })
+        .map_err(StorageError::Io)
+    }
+
     fn append_put_record(
         &self,
         collection_id: &[u8; 16],
@@ -5316,13 +5311,13 @@ impl PackfileStorage {
             data: data.bytes.clone(),
             metadata,
         };
-        let mut validation_record = record.clone();
-        // A journaled append adds this field after publishing. Reserve its
-        // encoded size during preflight so an input cannot pass validation
-        // and then fail only after its WAL mutation is durable.
-        validation_record.metadata =
-            Self::stamp_last_write_lsn(validation_record.metadata, self.journal().map(|_| 0));
-        ShardPool::validate_record(&validation_record).map_err(StorageError::Io)?;
+        Self::validate_put_record(
+            collection_id,
+            id,
+            data,
+            record.metadata.as_ref(),
+            self.journal().is_some(),
+        )?;
         // Publish the group before writing its frame so the frame can carry the
         // group's LSN as its record version. This mirrors the transaction path:
         // the group is durable and visible from the WAL (and replayed on
@@ -5695,6 +5690,35 @@ impl PackfileStorage {
         data: &NodeData,
         metadata: Option<FrameMetadata>,
     ) -> Result<(), StorageError> {
+        // Validate before publication: a bad input is the caller's error, and
+        // after publication it would fail the whole database instead.
+        if self.journaling_active() {
+            Self::validate_put_record(collection_id, id, data, metadata.as_ref(), true)?;
+        }
+        self.prepare_recreated_collection(collection_id)?;
+        let published = self.publish_mutation(|| JournalMutation::Put {
+            collection_id: *collection_id,
+            node_id: *id,
+            payload: data.bytes.to_vec(),
+        })?;
+        let write_lsn = published.as_ref().map(|published| published.last_lsn);
+        let result = self.apply_put_locked(collection_id, id, data, metadata, write_lsn);
+        if result.is_ok() {
+            self.note_published_materialized(published);
+        }
+        result
+    }
+
+    /// Append one already-authorized record frame and publish its index state.
+    /// No journal publication happens here; the caller owns durability.
+    fn apply_put_locked(
+        &self,
+        collection_id: &[u8; 16],
+        id: &NodeId,
+        data: &NodeData,
+        metadata: Option<FrameMetadata>,
+        write_lsn: Option<u64>,
+    ) -> Result<(), StorageError> {
         let removed = metadata.as_ref().is_some_and(|metadata| metadata.removed);
         self.put_calls.fetch_add(1, Ordering::Relaxed);
         self.put_bytes
@@ -5708,8 +5732,15 @@ impl PackfileStorage {
             None
         };
         self.prepare_recreated_collection(collection_id)?;
-        let (slot, offset, disk_bytes, published) =
-            self.append_put_record(collection_id, id, data, metadata)?;
+        let metadata = Self::stamp_last_write_lsn(metadata, write_lsn);
+        Self::validate_put_record(collection_id, id, data, metadata.as_ref(), false)?;
+        let record = Record {
+            collection_id: *collection_id,
+            hash: *id,
+            data: data.bytes.clone(),
+            metadata,
+        };
+        let (slot, offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
         if omitted {
             #[cfg(test)]
             if let Some(hook) = self.omitted_append_hook.lock().clone() {
@@ -5724,7 +5755,6 @@ impl PackfileStorage {
             // No index entry changed, but the checkpoint carries the version
             // baseline and pack coverage this frame advances.
             self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
-            self.note_published_materialized(published);
             return Ok(());
         }
         if let Some(gen) = self.generation(collection_id) {
@@ -5757,7 +5787,6 @@ impl PackfileStorage {
                     self.update_record_cache_for(&gen.cache, id, data, removed);
                 }
                 self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
-                self.note_published_materialized(published);
                 return Ok(());
             }
         }
@@ -5771,7 +5800,6 @@ impl PackfileStorage {
         } else {
             self.update_record_cache_for(&cache_to_fill, id, data, removed);
         }
-        self.note_published_materialized(published);
 
         Ok(())
     }
@@ -6867,7 +6895,26 @@ impl StorageEngine for PackfileStorage {
         // remove it from the generation map.
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
-        self.delete_collection_locked(collection_id)
+        let mutation = JournalMutation::DeleteCollection {
+            collection_id: *collection_id,
+        };
+        let published = self.publish_mutation(|| mutation.clone())?;
+        if let Some(Published {
+            last_lsn,
+            journal: Some(journal),
+            ..
+        }) = &published
+        {
+            journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
+        }
+        let write_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
+        let result = self
+            .apply_logged_mutation_locked(&mutation, write_lsn)
+            .and_then(|()| self.flush_lifecycle_dirty());
+        if result.is_ok() {
+            self.note_published_materialized(published);
+        }
+        result
     }
 
     fn sync(&self) -> Result<(), StorageError> {
@@ -7765,7 +7812,6 @@ impl PackfileStorage {
         let covered = self.pack_durable_coverage();
         self.note_materialized_lsn(covered);
         let groups = self.journal_recovery.lock().clone();
-        self.replaying.store(true, Ordering::SeqCst);
         // `replayed` also counts entries the packs already hold.
         let mut applied = 0u64;
         let result = (|| -> Result<u64, StorageError> {
@@ -7781,12 +7827,10 @@ impl PackfileStorage {
                         continue;
                     }
                     let run_collection = *entry.mutation.collection_id();
-                    let binding = self.run_binding(&run_collection);
                     if entry.lsn > covered {
-                        self.apply_pack_mutation(&entry.mutation, group.last_lsn)?;
+                        self.apply_logged(std::slice::from_ref(&entry.mutation), group.last_lsn)?;
                         applied = applied.saturating_add(1);
-                    }
-                    if let Some(binding) = binding {
+                    } else if let Some(binding) = self.run_binding(&run_collection) {
                         if !binding.is_degraded() {
                             if let Err(error) = binding.apply(group.last_lsn, &entry.mutation) {
                                 binding.mark_degraded(&error);
@@ -7810,7 +7854,6 @@ impl PackfileStorage {
             }
             Ok(replayed)
         })();
-        self.replaying.store(false, Ordering::SeqCst);
         let replayed = result?;
         if replayed > 0 {
             self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
@@ -8046,10 +8089,7 @@ impl PackfileStorage {
         mutations: &[JournalMutation],
     ) -> Result<Option<Published>, StorageError> {
         let started = std::time::Instant::now();
-        if mutations.is_empty()
-            || JOURNAL_SUPPRESSED.with(Cell::get)
-            || self.replaying.load(Ordering::Relaxed)
-        {
+        if mutations.is_empty() {
             return Ok(None);
         }
         let Some(PoolJournal { journal, pool }) = self.pool_journal() else {
@@ -8070,9 +8110,7 @@ impl PackfileStorage {
 
     /// Whether a new put would publish to the journal right now.
     fn journaling_active(&self) -> bool {
-        !JOURNAL_SUPPRESSED.with(Cell::get)
-            && !self.replaying.load(Ordering::Relaxed)
-            && self.journal().is_some()
+        self.journal().is_some()
     }
 
     /// Retire a published autocommit mutation whose apply has completed, so
@@ -8084,39 +8122,91 @@ impl PackfileStorage {
         }
     }
 
-    pub(crate) fn apply_transaction_mutation(
+    /// Apply already-published journal mutations to this pool in order.
+    /// Nothing is published or fsynced here; the caller owns WAL durability.
+    pub(crate) fn apply_logged(
         &self,
-        mutation: &JournalMutation,
+        group: &[JournalMutation],
         write_lsn: u64,
     ) -> Result<(), StorageError> {
-        self.apply_transaction_mutation_inner(mutation, write_lsn, None)
+        let refs: Vec<&JournalMutation> = group.iter().collect();
+        self.apply_logged_with_progress(&refs, write_lsn, |_| Ok(()))
     }
 
-    /// Apply one transaction mutation while deferring the deletion ledger
-    /// write into `deferred`, so a multi-delete transaction writes it once.
-    pub(crate) fn apply_transaction_mutation_deferred(
+    /// Apply one group with a callback after each mutation, so a transaction
+    /// can record per-mutation progress without cloning the payloads again.
+    pub(crate) fn apply_logged_with_progress(
         &self,
-        mutation: &JournalMutation,
+        group: &[&JournalMutation],
         write_lsn: u64,
-        deferred: &mut Vec<[u8; 16]>,
+        mut on_applied: impl FnMut(usize) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        self.apply_transaction_mutation_inner(mutation, write_lsn, Some(deferred))
+        let mut failure = None;
+        for (index, mutation) in group.iter().enumerate() {
+            // Packs are authoritative. Hold the collection lock across the
+            // pack write and run update so two commits cannot apply in
+            // opposite order in the two stores.
+            let applied = {
+                let _snapshot_gate = self.read_snapshot_gate.lock();
+                let collection_arc = self.put_mutex(mutation.collection_id());
+                let _collection_guard = collection_arc.lock();
+                self.apply_logged_mutation_locked(mutation, write_lsn)
+            };
+            if let Err(error) = applied {
+                failure = Some(error);
+                break;
+            }
+            if let Err(error) = on_applied(index) {
+                failure = Some(error);
+                break;
+            }
+        }
+        let flushed = self.flush_lifecycle_dirty();
+        match failure {
+            Some(error) => Err(error),
+            None => flushed,
+        }
     }
 
-    fn apply_transaction_mutation_inner(
+    /// Apply one already-published mutation with the snapshot gate and its
+    /// collection's put mutex already held.
+    fn apply_logged_mutation_locked(
         &self,
         mutation: &JournalMutation,
         write_lsn: u64,
-        deferred: Option<&mut Vec<[u8; 16]>>,
     ) -> Result<(), StorageError> {
-        // Packs are authoritative. Hold the collection lock across the pack
-        // write and the run update so two commits cannot apply in opposite
-        // order in the two stores.
-        let _snapshot_gate = self.read_snapshot_gate.lock();
+        let metadata = FrameMetadata {
+            last_write_lsn: Some(write_lsn),
+            removed: matches!(mutation, JournalMutation::RemoveRecord { .. }),
+            ..FrameMetadata::default()
+        };
+        match mutation {
+            JournalMutation::Put {
+                collection_id,
+                node_id,
+                payload,
+            } => self.apply_put_locked(
+                collection_id,
+                node_id,
+                &NodeData::new(bytes::Bytes::from(payload.clone())),
+                Some(metadata),
+                None,
+            )?,
+            JournalMutation::RemoveRecord {
+                collection_id,
+                node_id,
+            } => self.apply_put_locked(
+                collection_id,
+                node_id,
+                &NodeData::new(bytes::Bytes::new()),
+                Some(metadata),
+                None,
+            )?,
+            JournalMutation::DeleteCollection { collection_id } => {
+                self.apply_delete_collection_locked(collection_id)?;
+            }
+        }
         let collection_id = mutation.collection_id();
-        let collection_arc = self.put_mutex(collection_id);
-        let _collection_guard = collection_arc.lock();
-        self.apply_pack_mutation_locked_inner(mutation, write_lsn, deferred)?;
         if let Some(binding) = self.run_binding(collection_id) {
             if !binding.is_degraded() {
                 if let Err(error) = binding.apply(write_lsn, mutation) {
@@ -8128,40 +8218,12 @@ impl PackfileStorage {
     }
 
     /// Delete a collection with the snapshot gate and its put mutex already
-    /// held.
-    ///
-    /// The WAL must hold the delete durably before the deletion ledger does.
-    /// Otherwise a power cut can keep the ledger entry and lose the delete, and
-    /// replaying an older put then counts as recreating the collection. A caller
-    /// that suppresses publication must have synced the WAL itself; replay
-    /// needs no sync, since opening the journal syncs what it keeps.
+    /// held. The caller has already published (and, for deletes, synced) the
+    /// journal group and flushes the dirty lifecycle table after the group.
     ///
     /// The loaded index is dropped last, after everything that can fail.
-    fn delete_collection_locked(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        self.delete_collection_locked_inner(collection_id, None)
-    }
-
-    fn delete_collection_locked_inner(
-        &self,
-        collection_id: &[u8; 16],
-        deferred: Option<&mut Vec<[u8; 16]>>,
-    ) -> Result<(), StorageError> {
-        let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
-            collection_id: *collection_id,
-        })?;
-        if let Some(Published {
-            last_lsn,
-            journal: Some(journal),
-            ..
-        }) = &published
-        {
-            journal.sync_through(*last_lsn).map_err(StorageError::Io)?;
-        }
-        if let Some(deferred) = deferred {
-            self.mark_deleted_collection_deferred(collection_id, deferred)?;
-        } else {
-            self.persist_deleted_collection(collection_id)?;
-        }
+    fn apply_delete_collection_locked(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.mark_deleted_collection(collection_id)?;
         self.collections_write().remove(collection_id);
         self.live_roots.write().remove(collection_id);
         // A deleted collection cannot reuse an incremental repack cursor that
@@ -8177,77 +8239,7 @@ impl PackfileStorage {
         // a caller still owns its Arc permits a later put to obtain a second
         // mutex and bypass this deletion's serialization.
         self.remove_collection_shard_counts(collection_id);
-        self.note_published_materialized(published);
         Ok(())
-    }
-
-    /// Apply a replayed mutation to packs alone, taking the same gates a live
-    /// apply takes.
-    fn apply_pack_mutation(
-        &self,
-        mutation: &JournalMutation,
-        write_lsn: u64,
-    ) -> Result<(), StorageError> {
-        let _snapshot_gate = self.read_snapshot_gate.lock();
-        let collection_arc = self.put_mutex(mutation.collection_id());
-        let _collection_guard = collection_arc.lock();
-        self.apply_pack_mutation_locked(mutation, write_lsn)
-    }
-
-    /// Apply an already-published mutation to the authoritative packs, with the
-    /// snapshot gate and the collection's put mutex already held. Nothing is
-    /// published again.
-    pub(super) fn apply_pack_mutation_locked(
-        &self,
-        mutation: &JournalMutation,
-        write_lsn: u64,
-    ) -> Result<(), StorageError> {
-        self.apply_pack_mutation_locked_inner(mutation, write_lsn, None)
-    }
-
-    fn apply_pack_mutation_locked_inner(
-        &self,
-        mutation: &JournalMutation,
-        write_lsn: u64,
-        deferred: Option<&mut Vec<[u8; 16]>>,
-    ) -> Result<(), StorageError> {
-        let put = |collection_id, node_id, payload, removed| {
-            let metadata = FrameMetadata {
-                last_write_lsn: Some(write_lsn),
-                removed,
-                ..FrameMetadata::default()
-            };
-            self.put_internal_locked(
-                collection_id,
-                node_id,
-                &NodeData::new(payload),
-                Some(metadata),
-            )
-        };
-        JOURNAL_SUPPRESSED.with(|suppressed| {
-            let previous = suppressed.replace(true);
-            let result = match mutation {
-                JournalMutation::Put {
-                    collection_id,
-                    node_id,
-                    payload,
-                } => put(
-                    collection_id,
-                    node_id,
-                    bytes::Bytes::from(payload.clone()),
-                    false,
-                ),
-                JournalMutation::RemoveRecord {
-                    collection_id,
-                    node_id,
-                } => put(collection_id, node_id, bytes::Bytes::new(), true),
-                JournalMutation::DeleteCollection { collection_id } => {
-                    self.delete_collection_locked_inner(collection_id, deferred)
-                }
-            };
-            suppressed.set(previous);
-            result
-        })
     }
 
     fn record_published_mutation(&self, started: std::time::Instant) {

@@ -5023,7 +5023,7 @@ fn seed_rebuild_fixture(
             )
             .unwrap();
         store
-            .apply_transaction_mutation(&mutation, receipt.last_lsn)
+            .apply_logged(std::slice::from_ref(&mutation), receipt.last_lsn)
             .unwrap();
         coordinator.transaction_materialized(receipt.first_lsn);
         receipt.last_lsn
@@ -5102,7 +5102,7 @@ fn an_offline_checkpoint_preserves_the_persisted_version_floor() {
             )
             .unwrap();
         store
-            .apply_transaction_mutation(&mutation, receipt.last_lsn)
+            .apply_logged(std::slice::from_ref(&mutation), receipt.last_lsn)
             .unwrap();
         coordinator.transaction_materialized(receipt.first_lsn);
         store.sync_all().unwrap();
@@ -5245,7 +5245,7 @@ fn a_missing_versions_file_with_a_versioned_checkpoint_refuses_direct_writes() {
             )
             .unwrap();
         store
-            .apply_transaction_mutation(&mutation, receipt.last_lsn)
+            .apply_logged(std::slice::from_ref(&mutation), receipt.last_lsn)
             .unwrap();
         coordinator.transaction_materialized(receipt.first_lsn);
         store.sync_all().unwrap();
@@ -12738,11 +12738,11 @@ fn marker_in_lower_slot(
         .unwrap();
     fill_incompressible(&store, &collection, 0, 120);
     store
-        .apply_transaction_mutation(
-            &JournalMutation::RemoveRecord {
+        .apply_logged(
+            std::slice::from_ref(&JournalMutation::RemoveRecord {
                 collection_id: collection,
                 node_id: victim,
-            },
+            }),
             1,
         )
         .unwrap();
@@ -12868,20 +12868,20 @@ fn repack_scan_removal_flag_matches_a_direct_frame_read() {
         )
         .unwrap();
     store
-        .apply_transaction_mutation(
-            &JournalMutation::RemoveRecord {
+        .apply_logged(
+            std::slice::from_ref(&JournalMutation::RemoveRecord {
                 collection_id: collection,
                 node_id: plain,
-            },
+            }),
             1,
         )
         .unwrap();
     store
-        .apply_transaction_mutation(
-            &JournalMutation::RemoveRecord {
+        .apply_logged(
+            std::slice::from_ref(&JournalMutation::RemoveRecord {
                 collection_id: collection,
                 node_id: marker_only,
-            },
+            }),
             2,
         )
         .unwrap();
@@ -18154,12 +18154,9 @@ fn a_writers_refresh_keeps_a_delete_it_has_not_saved_yet() {
     store.delete_collection(&TEST_COLLECTION).unwrap();
     store.put(&TEST_COLLECTION, &[2; 16], &data).unwrap();
 
-    let mut deferred = Vec::new();
-    store
-        .delete_collection_locked_inner(&TEST_COLLECTION, Some(&mut deferred))
-        .unwrap();
+    store.mark_deleted_collection(&TEST_COLLECTION).unwrap();
     store.refresh_collection(&OTHER_COLLECTION).unwrap();
-    store.commit_deferred_deletions(&deferred).unwrap();
+    store.flush_lifecycle_dirty().unwrap();
     drop(store);
 
     let saved = crate::lifecycle::load(&dir).unwrap().unwrap();

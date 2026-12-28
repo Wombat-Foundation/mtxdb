@@ -1696,26 +1696,23 @@ impl Database {
                 .map_err(StorageError::Io)?;
         }
         for pool in ShardType::ALL {
-            let mut deferred = Vec::new();
-            for (index, mutation) in batches[pool.index()].iter().enumerate() {
-                if stage.mutation_applied(pool, index) {
-                    continue;
-                }
-                if matches!(mutation, crate::journal::Mutation::DeleteCollection { .. }) {
-                    self.pool(pool).apply_transaction_mutation_deferred(
-                        mutation,
-                        write_lsn,
-                        &mut deferred,
-                    )?;
-                } else {
-                    self.pool(pool)
-                        .apply_transaction_mutation(mutation, write_lsn)?;
-                }
-                stage
-                    .mark_mutation_applied(pool, index)
-                    .map_err(StorageError::Io)?;
+            let pending: Vec<(usize, &crate::journal::Mutation)> = batches[pool.index()]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !stage.mutation_applied(pool, *index))
+                .collect();
+            if pending.is_empty() {
+                continue;
             }
-            self.pool(pool).commit_deferred_deletions(&deferred)?;
+            let mutations: Vec<&crate::journal::Mutation> =
+                pending.iter().map(|(_, mutation)| *mutation).collect();
+            let indices: Vec<usize> = pending.iter().map(|(index, _)| *index).collect();
+            self.pool(pool)
+                .apply_logged_with_progress(&mutations, write_lsn, |applied| {
+                    stage
+                        .mark_mutation_applied(pool, indices[applied])
+                        .map_err(StorageError::Io)
+                })?;
         }
         Ok(())
     }

@@ -575,11 +575,11 @@ fn fill(store: &PackfileStorage, collection: &[u8; 16], start: u32, count: u32) 
 
 fn remove_directly(store: &PackfileStorage, collection: [u8; 16], id: NodeId, lsn: u64) {
     store
-        .apply_transaction_mutation(
-            &Mutation::RemoveRecord {
+        .apply_logged(
+            std::slice::from_ref(&Mutation::RemoveRecord {
                 collection_id: collection,
                 node_id: id,
-            },
+            }),
             lsn,
         )
         .unwrap();

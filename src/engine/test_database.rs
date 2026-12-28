@@ -127,7 +127,7 @@ fn prepare_partial_materialization(
     let mutation = transaction.stage.snapshot_mutations()[ShardType::State.index()][0].clone();
     database
         .pool(ShardType::State)
-        .apply_transaction_mutation(&mutation, 0)
+        .apply_logged(std::slice::from_ref(&mutation), 0)
         .unwrap();
     transaction
         .stage
@@ -242,6 +242,58 @@ fn transaction_reads_prefer_the_newest_write_then_the_live_pool() {
         "live data is untouched until commit"
     );
     drop(transaction);
+    drop(database);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A transaction's put, delete, put on one collection must apply in mutation
+/// order both live and when replayed from the WAL.
+#[test]
+fn transaction_put_delete_put_preserves_order_live_and_after_replay() {
+    let root = test_root("transaction_put_delete_put_order");
+    let collection = [0x6cu8; 16];
+    {
+        let database = Database::open(root.clone()).unwrap();
+        let transaction = database.begin_transaction();
+        transaction
+            .put(
+                ShardType::State,
+                collection,
+                node(1),
+                &data(b"before-delete"),
+            )
+            .unwrap();
+        transaction
+            .delete_collection(ShardType::State, collection)
+            .unwrap();
+        transaction
+            .put(
+                ShardType::State,
+                collection,
+                node(2),
+                &data(b"after-delete"),
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+
+        let pool = database.pool(ShardType::State);
+        assert!(
+            pool.get(&collection, &node(1)).unwrap().is_none(),
+            "a put before the delete must stay hidden"
+        );
+        let after = pool.get(&collection, &node(2)).unwrap().unwrap();
+        assert_eq!(after.bytes.as_ref(), b"after-delete");
+        assert_eq!(pool.collection_len(&collection).unwrap(), Some(1));
+    }
+    let database = Database::open(root.clone()).unwrap();
+    let pool = database.pool(ShardType::State);
+    assert!(
+        pool.get(&collection, &node(1)).unwrap().is_none(),
+        "replay must keep the pre-delete put hidden"
+    );
+    let after = pool.get(&collection, &node(2)).unwrap().unwrap();
+    assert_eq!(after.bytes.as_ref(), b"after-delete");
+    assert_eq!(pool.collection_len(&collection).unwrap(), Some(1));
     drop(database);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -2610,7 +2662,7 @@ fn published_root_never_precedes_its_nodes() {
         transaction.stage.snapshot_mutations()[ShardType::EventDag.index()][0].clone();
     database
         .pool(ShardType::EventDag)
-        .apply_transaction_mutation(&root_mutation, receipt.last_lsn)
+        .apply_logged(std::slice::from_ref(&root_mutation), receipt.last_lsn)
         .unwrap();
     transaction
         .stage
@@ -2951,7 +3003,9 @@ fn concurrent_writers_see_a_failed_apply_promptly_and_reopen_keeps_published() {
                                 .as_ref()
                                 .map(|published| published.last_lsn)
                                 .unwrap();
-                            store.apply_transaction_mutation(&mutation, lsn).unwrap();
+                            store
+                                .apply_logged(std::slice::from_ref(&mutation), lsn)
+                                .unwrap();
                             store.note_published_materialized(published);
                         }
                         let _ = store.get_with_collection_version(&collection, &[node(id)]);
@@ -3103,7 +3157,7 @@ fn partial_materialization_retries_through_overlay_and_drains_it() {
         transaction.stage.snapshot_mutations()[ShardType::State.index()][0].clone();
     database
         .pool(ShardType::State)
-        .apply_transaction_mutation(&state_mutation, 0)
+        .apply_logged(std::slice::from_ref(&state_mutation), 0)
         .unwrap();
     transaction
         .stage
@@ -3174,7 +3228,7 @@ fn dropped_partial_transaction_recovers_from_wal_and_drains_overlay() {
         transaction.stage.snapshot_mutations()[ShardType::State.index()][0].clone();
     database
         .pool(ShardType::State)
-        .apply_transaction_mutation(&state_mutation, 0)
+        .apply_logged(std::slice::from_ref(&state_mutation), 0)
         .unwrap();
     transaction
         .stage
@@ -3825,7 +3879,7 @@ fn zero_token_frame_reads_version_zero() {
         payload: b"journal-less".to_vec(),
     };
     db.pool(pool)
-        .apply_transaction_mutation(&mutation, 0)
+        .apply_logged(std::slice::from_ref(&mutation), 0)
         .unwrap();
 
     let reader = db.begin_transaction();

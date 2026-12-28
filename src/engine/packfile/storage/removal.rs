@@ -137,7 +137,7 @@ impl PackfileStorage {
         };
         let published = self.publish_mutation(|| mutation.clone())?;
         let published_lsn = published.as_ref().map_or(0, |published| published.last_lsn);
-        self.apply_pack_mutation_locked(&mutation, published_lsn)?;
+        self.apply_logged_mutation_locked(&mutation, published_lsn)?;
         self.note_published_materialized(published);
         Ok(true)
     }
