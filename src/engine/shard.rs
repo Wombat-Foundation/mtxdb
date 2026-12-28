@@ -130,6 +130,11 @@ pub fn pool_has_history(dir: &Path) -> io::Result<bool> {
 ///
 /// The lifecycle file is never replaced, and a pool that has history but no
 /// lifecycle file is refused: that file was lost.
+///
+/// This must return before anything else writes the pool's lifecycle file. Then
+/// the file exists, no other caller writes it here, and the empty table cannot
+/// replace a delete. Journaled writes call it before they publish, and a
+/// standalone writer calls it when it opens the pool.
 pub(crate) fn create_pool_dir(dir: &Path) -> io::Result<()> {
     // Another thread may be making this pool's first write. Without the lock it
     // could create the lifecycle file and a pack between the two checks below,

@@ -417,7 +417,7 @@ impl PackfileStorage {
     /// Open the pool with the collections in `omitted_index_collections` kept
     /// out of the in-memory index. Their packs stay authoritative, and the set
     /// is fixed for the handle's lifetime.
-    fn open_locked(
+    pub(super) fn open_locked(
         base_dir: PathBuf,
         cache_capacity: usize,
         cache_budget: Option<Arc<crate::cache::CacheBudget>>,

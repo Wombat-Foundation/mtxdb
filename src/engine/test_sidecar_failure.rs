@@ -207,3 +207,40 @@ fn a_later_pool_ledger_failure_recovers_all_transaction_deletes() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A shared pool is created by its first write. Threads that write to it and
+/// delete from it at that moment must not lose the delete: the empty lifecycle
+/// file a creator writes must never land over the deleter's.
+#[test]
+fn a_first_write_racing_a_delete_keeps_the_delete() {
+    let root = test_root("lazy-pool-race");
+    let pool = ShardType::State;
+    let deleted = [0x65; 16];
+    for round in 0..50 {
+        let root = root.join(round.to_string());
+        let db = Database::open(root.clone()).unwrap();
+        assert!(!root.join("mtpl-state").exists(), "the pool is lazy");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for writer in 1..4_u8 {
+                let (db, start) = (&db, &start);
+                scope.spawn(move || {
+                    let data = NodeData::new(bytes::Bytes::from_static(b"record"));
+                    start.wait();
+                    db.pool(pool).put(&[writer; 16], &[1; 16], &data).unwrap();
+                });
+            }
+            start.wait();
+            db.pool(pool).delete_collection(&deleted).unwrap();
+        });
+        let saved = crate::lifecycle::load(&root.join("mtpl-state"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.get(&deleted).map(|entry| entry.state),
+            Some(crate::lifecycle::LifecycleState::Deleted),
+            "round {round}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

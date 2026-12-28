@@ -930,10 +930,14 @@ impl PackfileStorage {
                 }
             }
         }
-        let Ok(deleted_collections) = self.load_deleted_collections_cached() else {
+        // After the packs, so the floors and the pack set they apply to describe
+        // the same durable moment. Collections without an index are read from
+        // the packs under this table, so it must move with the checkpoint.
+        if self.reload_lifecycle_from_disk().is_err() {
             self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
             return false;
-        };
+        }
+        let deleted_collections = crate::lifecycle::deleted_ids(&self.lifecycle.lock());
         let mut timings = OpenTimings::default();
         let Some((scan_out, collection_order, _delta_state, checkpoint_covered)) =
             Self::checkpoint_scan_out(

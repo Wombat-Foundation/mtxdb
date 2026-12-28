@@ -18078,6 +18078,69 @@ fn an_omitted_collection_rejects_only_an_inventory_from_before_its_recreation() 
     let _ = fs::remove_dir_all(image);
 }
 
+/// A worker's checkpoint reload must also take the new lifecycle table. A
+/// collection without an index is read straight from the packs under that
+/// table: a stale `Deleted` entry hides the new records, and a stale floor
+/// returns the deleted ones.
+#[test]
+fn a_worker_reload_takes_the_lifecycle_of_an_omitted_collection() {
+    let dir = test_dir("worker_reload_omitted_lifecycle");
+    let collection = [0x73_u8; 16];
+    let omitted = HashSet::from([collection]);
+    let open_worker = || {
+        PackfileStorage::open_locked(
+            dir.clone(),
+            super::DEFAULT_CACHE_CAPACITY,
+            None,
+            false,
+            None,
+            true,
+            packfile::ChecksumPolicy::Full,
+            true,
+            omitted.clone(),
+            None,
+        )
+        .unwrap()
+    };
+    let record = |byte: u8| NodeData::new(bytes::Bytes::from(vec![byte; 8]));
+    let ids = |store: &PackfileStorage| -> Vec<u8> {
+        let scans = store.scan_collections(&[collection]).unwrap();
+        let mut ids: Vec<u8> = scans
+            .into_iter()
+            .flat_map(|(_, records)| records)
+            .map(|record| record.unwrap().0[0])
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let writer = open_omitted(&dir, &omitted, None);
+    let checkpoint = || {
+        writer.sync_all().unwrap();
+        writer.force_index_checkpoint().unwrap();
+        writer.wait_for_checkpoint();
+    };
+    writer.put(&collection, &[1; 16], &record(1)).unwrap();
+    checkpoint();
+    let saw_live = open_worker();
+    assert_eq!(ids(&saw_live), [1]);
+
+    writer.delete_collection(&collection).unwrap();
+    checkpoint();
+    let saw_deleted = open_worker();
+    assert_eq!(ids(&saw_deleted), [0_u8; 0]);
+
+    writer.put(&collection, &[3; 16], &record(3)).unwrap();
+    checkpoint();
+    for (worker, stale) in [(&saw_live, "floor"), (&saw_deleted, "deleted entry")] {
+        assert!(worker.reload_index_from_checkpoint());
+        assert_eq!(ids(worker), [3], "stale {stale}");
+        assert!(worker.get(&collection, &[1; 16]).unwrap().is_none());
+        assert!(worker.get(&collection, &[3; 16]).unwrap().is_some());
+    }
+    drop((saw_live, saw_deleted, writer));
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// The writer's own lifecycle table is ahead of the file while a transaction's
 /// deletes are still deferred, so a refresh must not copy the file over it.
 #[test]
