@@ -5415,7 +5415,8 @@ impl PackfileStorage {
     }
 
     /// Append one already-authorized record frame and publish its index state.
-    /// No journal publication happens here; the caller owns durability.
+    /// No journal publication happens here; the caller owns durability, and must
+    /// already have validated the record and prepared a recreated collection.
     fn apply_put_locked(
         &self,
         collection_id: &[u8; 16],
@@ -5436,9 +5437,7 @@ impl PackfileStorage {
         } else {
             None
         };
-        self.prepare_recreated_collection(collection_id)?;
         let metadata = Self::stamp_last_write_lsn(metadata, write_lsn);
-        Self::validate_put_record(collection_id, id, data, metadata.as_ref(), false)?;
         let record = Record {
             collection_id: *collection_id,
             hash: *id,
@@ -7848,23 +7847,21 @@ impl PackfileStorage {
                 collection_id,
                 node_id,
                 payload,
-            } => self.apply_put_locked(
-                collection_id,
-                node_id,
-                &NodeData::new(bytes::Bytes::from(payload.clone())),
-                Some(metadata),
-                None,
-            )?,
+            } => {
+                let data = NodeData::new(bytes::Bytes::from(payload.clone()));
+                Self::validate_put_record(collection_id, node_id, &data, Some(&metadata), false)?;
+                self.prepare_recreated_collection(collection_id)?;
+                self.apply_put_locked(collection_id, node_id, &data, Some(metadata), None)?;
+            }
             JournalMutation::RemoveRecord {
                 collection_id,
                 node_id,
-            } => self.apply_put_locked(
-                collection_id,
-                node_id,
-                &NodeData::new(bytes::Bytes::new()),
-                Some(metadata),
-                None,
-            )?,
+            } => {
+                let data = NodeData::new(bytes::Bytes::new());
+                Self::validate_put_record(collection_id, node_id, &data, Some(&metadata), false)?;
+                self.prepare_recreated_collection(collection_id)?;
+                self.apply_put_locked(collection_id, node_id, &data, Some(metadata), None)?;
+            }
             JournalMutation::DeleteCollection { collection_id } => {
                 self.apply_delete_collection_locked(collection_id)?;
             }
