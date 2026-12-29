@@ -10150,7 +10150,7 @@ fn packfile_storage_create_or_upsert_established_validated_contract() {
         let put_mutex = sim_store.put_mutex(&target_col_id);
         let _guard = put_mutex.lock();
         sim_store
-            .put_many_internal_locked(&target_col_id, &seed, None, &mut false)
+            .put_many_internal_locked(&target_col_id, &seed, &mut false)
             .unwrap();
     }
 
@@ -18232,4 +18232,33 @@ fn retry_wal_full_pauses_between_refusals_when_space_looks_free() {
     );
     drop(store);
     let _ = fs::remove_dir_all(dir);
+}
+
+/// A put without a journal must refuse a record that cannot be written before
+/// it changes anything: a deleted collection stays deleted.
+// The oversized payload is zeroed memory that is never touched, which only
+// costs nothing where the OS commits pages lazily.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn a_refused_put_without_a_journal_leaves_a_deleted_collection_deleted() {
+    let dir = test_dir("refused_put_deleted_collection");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let store = PackfileStorage::open(dir).unwrap();
+    let small = NodeData::new(bytes::Bytes::from_static(b"x"));
+    store
+        .put(&TEST_COLLECTION, &distinct_id(1), &small)
+        .unwrap();
+    store.delete_collection(&TEST_COLLECTION).unwrap();
+    assert!(store.is_deleted_collection(&TEST_COLLECTION));
+
+    let oversized = NodeData::new(bytes::Bytes::from(vec![0; u32::MAX as usize]));
+    store
+        .put(&TEST_COLLECTION, &distinct_id(2), &oversized)
+        .unwrap_err();
+    assert!(store.is_deleted_collection(&TEST_COLLECTION));
+
+    store
+        .put(&TEST_COLLECTION, &distinct_id(3), &small)
+        .unwrap();
+    assert!(!store.is_deleted_collection(&TEST_COLLECTION));
 }

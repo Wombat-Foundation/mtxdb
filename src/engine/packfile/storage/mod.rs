@@ -4967,27 +4967,20 @@ impl PackfileStorage {
 }
 
 impl PackfileStorage {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the batch LSN is kept separate from the shared progress so the \
-                  one-group publication path stays explicit"
-    )]
     fn append_put_many_entry(
         &self,
         collection_id: &[u8; 16],
         id: &NodeId,
         data: &NodeData,
-        metadata: Option<FrameMetadata>,
         old_gen: Option<&CollectionGeneration>,
         batch_lsn: Option<u64>,
         progress: &mut PutManyProgress,
     ) -> Result<(), StorageError> {
-        let metadata = Self::stamp_last_write_lsn(metadata, batch_lsn);
         let record = Record {
             collection_id: *collection_id,
             hash: *id,
             data: data.bytes.clone(),
-            metadata,
+            metadata: Self::stamp_last_write_lsn(None, batch_lsn),
         };
         let (slot, offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
         if let Some(shard) = self.shards.get_shard(slot) {
@@ -5206,22 +5199,17 @@ impl PackfileStorage {
     fn validate_put_many_inputs(
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
         journaled: bool,
     ) -> Result<bool, StorageError> {
         if entries.is_empty() {
             return Ok(false);
         }
-        for (index, (id, data)) in entries.iter().enumerate() {
-            let metadata = metadatas
-                .and_then(|values| values.get(index))
-                .cloned()
-                .flatten();
+        for (id, data) in entries {
             ShardPool::validate_record(&Record {
                 collection_id: *collection_id,
                 hash: *id,
                 data: data.bytes.clone(),
-                metadata: Self::stamp_last_write_lsn(metadata, journaled.then_some(0)),
+                metadata: Self::stamp_last_write_lsn(None, journaled.then_some(0)),
             })?;
         }
         Ok(true)
@@ -5231,7 +5219,6 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
         old_gen: Option<&CollectionGeneration>,
         progress: &mut PutManyProgress,
     ) -> Result<(), StorageError> {
@@ -5260,17 +5247,8 @@ impl PackfileStorage {
             None
         };
 
-        for (index, (id, data)) in entries.iter().enumerate() {
-            let metadata = metadatas.and_then(|m| m.get(index)).cloned().flatten();
-            self.append_put_many_entry(
-                collection_id,
-                id,
-                data,
-                metadata,
-                old_gen,
-                batch_lsn,
-                progress,
-            )?;
+        for (id, data) in entries {
+            self.append_put_many_entry(collection_id, id, data, old_gen, batch_lsn, progress)?;
         }
 
         if progress.index_needs_rebuild {
@@ -5293,7 +5271,6 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
         cache: &Arc<NodeCache>,
         progress: &mut PutManyProgress,
     ) {
@@ -5316,12 +5293,8 @@ impl PackfileStorage {
 
         // Populate the decoded cache; the shared byte budget bounds what a
         // bulk import can retain.
-        for (index, (id, data)) in entries.iter().enumerate() {
-            let removed = metadatas
-                .and_then(|items| items.get(index))
-                .and_then(Option::as_ref)
-                .is_some_and(|metadata| metadata.removed);
-            self.update_record_cache_for(cache, id, data, removed);
+        for (id, data) in entries {
+            self.update_record_cache_for(cache, id, data, false);
         }
 
         // Make the batch visible to the shared index, delta state, and shard
@@ -5417,11 +5390,16 @@ impl PackfileStorage {
         data: &NodeData,
         metadata: Option<FrameMetadata>,
     ) -> Result<(), StorageError> {
-        // Validate before publication: a bad input is the caller's error, and
-        // after publication it would fail the whole database instead.
-        if self.journaling_active() {
-            Self::validate_put_record(collection_id, id, data, metadata.as_ref(), true)?;
-        }
+        // Validate before anything changes: a bad input is the caller's error.
+        // It must not mark a deleted collection live again, and after
+        // publication it would fail the whole database instead.
+        Self::validate_put_record(
+            collection_id,
+            id,
+            data,
+            metadata.as_ref(),
+            self.journaling_active(),
+        )?;
         self.prepare_recreated_collection(collection_id)?;
         let published = self.publish_mutation(|| JournalMutation::Put {
             collection_id: *collection_id,
@@ -5627,21 +5605,18 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
     ) -> Result<usize, StorageError> {
         if entries.is_empty() {
             return Ok(0);
         }
-        let chunks = self.journal_chunks(collection_id, entries, metadatas, 0)?;
+        let chunks = self.journal_chunks(collection_id, entries, 0)?;
         let mut total_written = 0usize;
         for (range, bytes) in chunks {
-            let chunk_metadatas = metadatas.map(|values| &values[range.clone()]);
             let written = self.retry_wal_full(bytes, || {
                 self.write_batch(collection_id, |needs_boundary| {
                     self.put_many_internal_locked(
                         collection_id,
                         &entries[range.clone()],
-                        chunk_metadatas,
                         needs_boundary,
                     )
                 })
@@ -5675,7 +5650,6 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
         reserved: usize,
     ) -> Result<Vec<JournalChunk>, StorageError> {
         let Some(journal) = self.journal() else {
@@ -5697,7 +5671,7 @@ impl PackfileStorage {
         }
         chunks.push((start..entries.len(), bytes));
         if chunks.len() > 1 {
-            Self::validate_put_many_inputs(collection_id, entries, metadatas, true)?;
+            Self::validate_put_many_inputs(collection_id, entries, true)?;
             for (_, bytes) in &chunks {
                 journal.check_wal_write_fits(*bytes)?;
             }
@@ -5713,7 +5687,7 @@ impl PackfileStorage {
         records: &[(NodeId, NodeData)],
         reserved: usize,
     ) -> Result<Vec<JournalChunk>, StorageError> {
-        let chunks = self.journal_chunks(collection_id, records, None, reserved)?;
+        let chunks = self.journal_chunks(collection_id, records, reserved)?;
         if chunks.len() > 1 {
             collect_missing_established_records(records, |id| self.get(collection_id, id))?;
         }
@@ -5773,7 +5747,7 @@ impl PackfileStorage {
             missing.insert(0, (COLLECTION_METADATA_RECORD_ID, genesis.clone()));
         }
         if !missing.is_empty() {
-            self.put_many_internal_locked(collection_id, &missing, None, needs_boundary)?;
+            self.put_many_internal_locked(collection_id, &missing, needs_boundary)?;
         }
         Ok(missing)
     }
@@ -5784,7 +5758,6 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
     ) -> Result<usize, StorageError> {
         self.prepare_recreated_collection(collection_id)?;
         let batch = if self.journaling_active() {
@@ -5801,16 +5774,12 @@ impl PackfileStorage {
             None
         };
         let batch_lsn = batch.as_ref().map(|published| published.last_lsn);
-        for (index, (id, data)) in entries.iter().enumerate() {
-            let metadata = metadatas
-                .and_then(|metadatas| metadatas.get(index))
-                .cloned()
-                .flatten();
+        for (id, data) in entries {
             let record = Record {
                 collection_id: *collection_id,
                 hash: *id,
                 data: data.bytes.clone(),
-                metadata: Self::stamp_last_write_lsn(metadata, batch_lsn),
+                metadata: Self::stamp_last_write_lsn(None, batch_lsn),
             };
             let (slot, _offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
             let pack_id = self.pack_id_for_slot(slot)?;
@@ -5832,27 +5801,14 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
-        metadatas: Option<&[Option<FrameMetadata>]>,
         needs_boundary: &mut bool,
     ) -> Result<usize, StorageError> {
-        if let Some(metadatas) = metadatas {
-            debug_assert_eq!(
-                metadatas.len(),
-                entries.len(),
-                "per-entry metadata must align with entries"
-            );
-        }
-        if !Self::validate_put_many_inputs(
-            collection_id,
-            entries,
-            metadatas,
-            self.journal().is_some(),
-        )? {
+        if !Self::validate_put_many_inputs(collection_id, entries, self.journal().is_some())? {
             return Ok(0);
         }
 
         if self.omits_collection_index(collection_id) {
-            return self.put_many_omitted_locked(collection_id, entries, metadatas);
+            return self.put_many_omitted_locked(collection_id, entries);
         }
 
         // Same comment as in `put`: a brand-new collection must be excluded
@@ -5898,13 +5854,12 @@ impl PackfileStorage {
         if let Err(error) = self.append_put_many_entries(
             collection_id,
             entries,
-            metadatas,
             old_gen.as_deref().map(|generation| &**generation),
             &mut progress,
         ) {
             rollback_and_fail!(error);
         }
-        self.publish_put_many_state(collection_id, entries, metadatas, &cache, &mut progress);
+        self.publish_put_many_state(collection_id, entries, &cache, &mut progress);
 
         Ok(entries.len())
     }
@@ -6337,7 +6292,7 @@ impl StorageEngine for PackfileStorage {
         data: &NodeData,
         validate: &mut dyn FnMut(Option<&NodeData>) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        self.ensure_writable()?;
+        self.reject_direct_write(collection_id)?;
         validate_established_upsert_inputs(collection_id, metadata, node_id)?;
 
         let genesis = NodeData::new(metadata.encode().into());
@@ -6362,7 +6317,7 @@ impl StorageEngine for PackfileStorage {
                         (COLLECTION_METADATA_RECORD_ID, genesis.clone()),
                         (*node_id, data.clone()),
                     ];
-                    self.put_many_internal_locked(collection_id, &batch, None, needs_boundary)?;
+                    self.put_many_internal_locked(collection_id, &batch, needs_boundary)?;
                 }
 
                 Ok(())
@@ -6586,7 +6541,7 @@ impl StorageEngine for PackfileStorage {
         } else {
             OperationTimer::disabled()
         };
-        self.put_many_internal(collection_id, entries, None)
+        self.put_many_internal(collection_id, entries)
     }
 
     fn remove(&self, collection_id: &[u8; 16], id: &NodeId) -> Result<bool, StorageError> {

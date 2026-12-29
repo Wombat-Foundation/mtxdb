@@ -351,6 +351,52 @@ fn a_worker_reads_past_the_pack_ownership_of_a_run_collection() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// The conditional upsert is a direct write like the others: on a run-backed
+/// collection it would change the packs without updating the runs.
+#[test]
+fn a_run_backed_collection_rejects_a_conditional_upsert() {
+    use crate::storage::DigestAlgorithm;
+    use crate::storage::{NodeData, StorageEngine};
+    use crate::template::{
+        derive_collection_id, CollectionMetadata, FrameIdPolicy, PayloadPolicy, RecordIdentityRule,
+        MEMBER_NAMESPACE_INTL,
+    };
+
+    let root = crate::test_scratch::root().join(format!("mtxdb-run-upsert-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let canonical_id = b"sys:run-upsert";
+    let run = RunCollectionConfig {
+        collection_id: derive_collection_id(Some(MEMBER_NAMESPACE_INTL), canonical_id),
+        value_len: 8,
+    };
+    let metadata = CollectionMetadata {
+        member_namespace: Some(MEMBER_NAMESPACE_INTL),
+        collection_canonical_id: canonical_id.to_vec(),
+        record_id_rule: RecordIdentityRule {
+            policy: FrameIdPolicy::Key,
+            digest_algorithm: DigestAlgorithm::Blake3,
+        },
+        payload: PayloadPolicy::Source,
+        extension: None,
+        role: Some("system_auxiliary".to_owned()),
+        schema: None,
+    };
+    let db = open_run_db(&root, run);
+    let error = db
+        .pool(crate::layout::ShardType::State)
+        .create_or_upsert_established_validated(
+            &run.collection_id,
+            &metadata,
+            &[1; 16],
+            &NodeData::from_slice(b"12345678"),
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported(_)), "{error}");
+    drop(db);
+    let _ = fs::remove_dir_all(root);
+}
+
 /// A pool with one run-backed collection holding record 1, saved.
 fn run_pool(
     name: &str,
