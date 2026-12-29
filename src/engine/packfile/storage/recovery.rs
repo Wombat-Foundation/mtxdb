@@ -917,15 +917,18 @@ impl PackfileStorage {
     /// file knows is lost. A no-op when there is no such table or the file
     /// already covers it.
     ///
+    /// Returns the coverage the versions file is now known to reach, or 0 when
+    /// there was no such table.
+    ///
     /// # Errors
     /// Returns the write error. The caller must refuse the open rather than
     /// continue: the log may be the only copy of those versions.
-    pub(super) fn promote_delta_versions(base_dir: &std::path::Path) -> std::io::Result<()> {
+    pub(super) fn promote_delta_versions(base_dir: &std::path::Path) -> std::io::Result<u64> {
         let Some(table) = Self::delta_version_table(base_dir) else {
-            return Ok(());
+            return Ok(0);
         };
         if table.covered_lsn == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let versions_path = Self::index_versions_path(base_dir);
         // A missing file means this is the first promotion. A file that exists
@@ -942,7 +945,7 @@ impl PackfileStorage {
             if let Some(dir) = versions_path.parent() {
                 crate::shard::sync_directory(dir)?;
             }
-            return Ok(());
+            return Ok(table.covered_lsn);
         }
         let mut merged: std::collections::BTreeMap<[u8; 16], u64> = existing
             .map(|snapshot| snapshot.versions.into_iter().collect())
@@ -952,7 +955,8 @@ impl PackfileStorage {
             *entry = (*entry).max(version);
         }
         let merged: Vec<([u8; 16], u64)> = merged.into_iter().collect();
-        crate::index::versions::write_versions(&versions_path, &merged, table.covered_lsn)
+        crate::index::versions::write_versions(&versions_path, &merged, table.covered_lsn)?;
+        Ok(table.covered_lsn)
     }
 
     /// What the disk records of the durable index state, in one pass over the

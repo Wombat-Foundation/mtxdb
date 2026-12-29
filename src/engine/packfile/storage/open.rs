@@ -520,7 +520,7 @@ impl PackfileStorage {
         // can never be newer than the index this handle builds. A writer writes
         // `journal.lsn` only after its covering checkpoint, so reading it first
         // always yields a bound <= the coverage of the checkpoint/scan below.
-        let durable_state = Self::durable_index_state(&base_dir);
+        let mut durable_state = Self::durable_index_state(&base_dir);
         let read_covered = Self::journal_lsn_with(&base_dir, durable_state.covered_lsn);
         let runs_empty = match fs::read_dir(base_dir.join("runs")) {
             Ok(mut entries) => entries.next().is_none(),
@@ -584,12 +584,12 @@ impl PackfileStorage {
         // fingerprint gates, and the rescan below) must first make the log's
         // version table durable elsewhere. Do it once, up front, so no
         // deletion site can run ahead of it.
+        // A promoted versions file carries coverage the later replay and index
+        // load must see. It is the only durable state the promotion changes.
         if writable {
-            Self::promote_delta_versions(&base_dir)?;
+            let promoted = Self::promote_delta_versions(&base_dir)?;
+            durable_state.covered_lsn = durable_state.covered_lsn.max(promoted);
         }
-        // Re-read durable state after the promotion: a promoted versions file
-        // carries coverage the later replay and index load must see.
-        let durable_state = Self::durable_index_state(&base_dir);
         let read_covered = Self::journal_lsn_with(&base_dir, durable_state.covered_lsn);
         Self::require_pack_backing(
             &base_dir,
