@@ -1856,8 +1856,10 @@ fn finish_run_rebuild(
     prior_covered: Option<u64>,
 ) -> Result<(), StorageError> {
     // Packs must be durable through everything replay applied before a run
-    // manifest may claim that coverage.
-    store.sync_all()?;
+    // manifest may claim that coverage. Only a full checkpoint guarantees it:
+    // `sync_all` may append an index delta, which leaves the recorded coverage
+    // below the replayed frames, and the rebuild would refuse them.
+    store.force_index_checkpoint()?;
     let pack_covered = store.pack_durable_coverage();
     if let Some(covered) = prior_covered {
         if covered > pack_covered {

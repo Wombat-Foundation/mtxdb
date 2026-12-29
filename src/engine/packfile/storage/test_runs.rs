@@ -380,13 +380,20 @@ fn run_pool(
 }
 
 fn open_run_db(root: &std::path::Path, run: RunCollectionConfig) -> crate::database::Database {
+    try_open_run_db(root, run).unwrap()
+}
+
+fn try_open_run_db(
+    root: &std::path::Path,
+    run: RunCollectionConfig,
+) -> Result<crate::database::Database, StorageError> {
     use crate::database::{Database, PoolPolicies, PoolPolicy};
     let policy = PoolPolicy {
         run_collection: Some(run),
         ..PoolPolicy::default()
     };
     let policies = PoolPolicies::default().with(crate::layout::ShardType::State, policy);
-    Database::open_with_policies(root.to_path_buf(), policies).unwrap()
+    Database::open_with_policies(root.to_path_buf(), policies)
 }
 
 fn put_run(db: &crate::database::Database, run: RunCollectionConfig, id: u8, recreate: bool) {
@@ -461,6 +468,133 @@ fn a_floor_that_moves_around_a_reload_neither_hides_nor_leaks_runs() {
     }
 }
 
+/// The newest manifest of `run`. A rebuild leaves the manifest it replaced
+/// until the next open.
+fn newest_manifest(pool: &std::path::Path, run: RunCollectionConfig) -> PathBuf {
+    fs::read_dir(super::run_collection_dir(pool, run.collection_id))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("manifest-"))
+        })
+        .max()
+        .unwrap()
+}
+
+/// Turn a current manifest into the previous format, which has no floor.
+fn rewrite_manifest_as_version_2(path: &std::path::Path) {
+    let mut bytes = fs::read(path).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        3,
+        "the current manifest format"
+    );
+    bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+    bytes[68..72].fill(0);
+    let (body, crc) = bytes.split_last_chunk_mut::<4>().unwrap();
+    *crc = crc32fast::hash(body).to_le_bytes();
+    fs::write(path, bytes).unwrap();
+}
+
+/// A crash can leave writes that no full checkpoint covers. If the run
+/// manifest is unusable too, the open must rebuild it from the packs with
+/// those writes included, whether they were only logged or had also been
+/// saved by a sync that appended an index delta.
+#[test]
+fn an_unusable_manifest_is_rebuilt_after_a_crash_past_the_last_checkpoint() {
+    use crate::layout::ShardType;
+    use crate::storage::{NodeData, StorageEngine};
+
+    let mut failures = Vec::new();
+    for synced in [false, true] {
+        for damage in ["missing", "corrupt", "old version"] {
+            let case = format!("{damage} manifest, writes synced: {synced}");
+            let (root, db, run, reader) = run_pool("crash-rebuild");
+            let state = db.pool(ShardType::State);
+            let checkpointed = state.pack_durable_coverage();
+            for id in 2..=5 {
+                put_run(&db, run, id, false);
+            }
+            // A pending index entry is what makes a sync append a delta
+            // instead of writing a full checkpoint.
+            state
+                .put(&[0x78; 16], &[1; 16], &NodeData::from_slice(b"indexed"))
+                .unwrap();
+            if synced {
+                sync_state(&db);
+            }
+            assert_eq!(
+                state.pack_durable_coverage(),
+                checkpointed,
+                "{case}: the writes must be past the checkpoint"
+            );
+            let image = root.with_extension("image");
+            crate::database::tests::crash_image(&db, &root, &image);
+            let pool = image.join(
+                db.layout()
+                    .pool_path(ShardType::State)
+                    .strip_prefix(&root)
+                    .unwrap(),
+            );
+            drop((reader, db));
+
+            let manifest = newest_manifest(&pool, run);
+            match damage {
+                "missing" => {
+                    let dir = super::run_collection_dir(&pool, run.collection_id);
+                    for entry in fs::read_dir(dir).unwrap() {
+                        let path = entry.unwrap().path();
+                        if path
+                            .file_name()
+                            .unwrap()
+                            .as_encoded_bytes()
+                            .starts_with(b"manifest-")
+                        {
+                            fs::remove_file(path).unwrap();
+                        }
+                    }
+                }
+                "corrupt" => fs::write(&manifest, b"damaged").unwrap(),
+                _ => rewrite_manifest_as_version_2(&manifest),
+            }
+
+            match try_open_run_db(&image, run) {
+                Err(error) => failures.push(format!("{case}: {error}")),
+                Ok(db) => {
+                    let state = db.pool(ShardType::State);
+                    assert!(state.pack_durable_coverage() > checkpointed, "{case}");
+                    let reader = PackfileStorage::open_with(
+                        pool.clone(),
+                        crate::OpenOptions::read_only().run_collection(run),
+                    )
+                    .unwrap();
+                    for id in 1..=5 {
+                        assert!(holds(state, run, id), "{case}: record {id}");
+                        assert!(holds(&reader, run, id), "{case}: reader, record {id}");
+                    }
+                    drop((reader, db));
+                    let rebuilt = newest_manifest(&pool, run);
+                    let db = open_run_db(&image, run);
+                    let state = db.pool(ShardType::State);
+                    let indexed = state.get(&[0x78; 16], &[1; 16]).unwrap();
+                    assert!(indexed.is_some(), "{case}: indexed record");
+                    assert_eq!(
+                        newest_manifest(&pool, run),
+                        rebuilt,
+                        "{case}: rebuilt again"
+                    );
+                    assert!(holds(state, run, 5), "{case}: reopened");
+                }
+            }
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&image);
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// A manifest in the previous format has no incarnation floor. It is rejected
 /// and rebuilt from the packs in the current format so its records cannot be
 /// mistaken for the current incarnation.
@@ -473,39 +607,15 @@ fn a_manifest_without_a_floor_is_rebuilt_from_the_packs() {
         let pool = db.layout().pool_path(crate::layout::ShardType::State);
         drop((reader, db));
 
-        // A rebuild leaves the manifest it replaced until the next open.
-        let newest_manifest = || {
-            fs::read_dir(super::run_collection_dir(&pool, run.collection_id))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("manifest-"))
-                })
-                .max()
-                .unwrap()
-        };
-        let before = newest_manifest();
-        let mut bytes = fs::read(&before).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            3,
-            "the current manifest format"
-        );
-        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
-        bytes[68..72].fill(0);
-        let body = bytes.len() - 4;
-        let crc = crc32fast::hash(&bytes[..body]);
-        bytes[body..].copy_from_slice(&crc.to_le_bytes());
-        fs::write(&before, bytes).unwrap();
+        let before = newest_manifest(&pool, run);
+        rewrite_manifest_as_version_2(&before);
 
         let db = open_run_db(&root, run);
-        assert!(newest_manifest() != before, "rebuilt");
+        assert!(newest_manifest(&pool, run) != before, "rebuilt");
         let state = db.pool(crate::layout::ShardType::State);
         assert_eq!(holds(state, run, 1), !recreated);
         assert!(holds(state, run, 2));
-        let repaired = newest_manifest();
+        let repaired = newest_manifest(&pool, run);
         let repaired = fs::read(&repaired).unwrap();
         assert_eq!(
             u32::from_le_bytes(repaired[8..12].try_into().unwrap()),
