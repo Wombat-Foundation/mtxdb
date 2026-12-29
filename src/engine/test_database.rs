@@ -1511,6 +1511,9 @@ fn small_segment_database(name: &str) -> (Database, PathBuf) {
 /// proportions are unchanged.
 #[test]
 fn a_pool_that_never_reports_stalls_reclaim_visibly_and_without_thrashing() {
+    let _wal_full_budget = crate::journal::set_wal_full_wait_budget_for_test(Some(
+        std::time::Duration::from_millis(100),
+    ));
     let (db, root) = small_segment_database("lagging_no_remediation");
     db.coordinator().set_segment_cap(1 << 18);
     db.coordinator().set_blocker_remediation(|_| {});
@@ -1715,6 +1718,9 @@ fn a_silent_contributor_is_reported_after_the_grace_period() {
 /// headroom the commits had left.
 #[test]
 fn emergency_zone_cost_with_a_pool_that_never_reports() {
+    let _wal_full_budget = crate::journal::set_wal_full_wait_budget_for_test(Some(
+        std::time::Duration::from_millis(100),
+    ));
     let (db, root) = small_segment_database("emergency_cost");
     db.coordinator().set_blocker_remediation(|_| {});
     let pools = [ShardType::State, ShardType::EventDag];
@@ -1937,6 +1943,9 @@ fn a_lagging_pool_is_checkpointed_for_the_caller_before_the_segment_fills() {
 /// one sync reclaims enough that commits work again with nothing lost.
 #[test]
 fn a_commit_burst_that_fills_the_segment_is_refused_then_recovers_after_a_sync() {
+    let _wal_full_budget = crate::journal::set_wal_full_wait_budget_for_test(Some(
+        std::time::Duration::from_millis(100),
+    ));
     let (db, root) = small_segment_database("burst_fills_segment");
     let pools = [ShardType::EventDag];
     let mut next = 0u64;
@@ -1979,6 +1988,9 @@ fn a_commit_burst_that_fills_the_segment_is_refused_then_recovers_after_a_sync()
 /// is readable.
 #[test]
 fn a_refused_transaction_retries_after_a_sync() {
+    let _wal_full_budget = crate::journal::set_wal_full_wait_budget_for_test(Some(
+        std::time::Duration::from_millis(100),
+    ));
     let (db, root) = small_segment_database("refused_txn_retry");
     let collection = [0x7e; 16];
     let mut next = 0u64;
@@ -2350,6 +2362,9 @@ fn get_for_update_checks_only_the_records_it_read() {
 
 #[test]
 fn versioned_read_retries_when_publication_is_not_materialized() {
+    let _materialized_timeout = crate::journal::set_materialized_wait_timeout_for_test(Some(
+        std::time::Duration::from_millis(100),
+    ));
     let root = test_root("versioned_read_unmaterialized");
     let db = Database::open(root.clone()).unwrap();
     let pool = ShardType::ServerInfo;

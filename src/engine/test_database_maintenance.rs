@@ -165,6 +165,8 @@ fn batches_that_fill_the_wal_checkpoint_and_continue() {
 #[test]
 fn a_batch_the_wal_cannot_take_is_refused_without_hanging() {
     finishes("a batch write at a blocked WAL cap", || {
+        let _wal_full_budget =
+            crate::journal::set_wal_full_wait_budget_for_test(Some(Duration::from_millis(100)));
         let root = test_root("full-wal-refused");
         let config = RuntimeConfig {
             maintenance_interval_ms: 0,
@@ -506,6 +508,33 @@ fn the_space_waited_for_covers_the_encoded_group() {
 #[test]
 fn retries_share_one_wait_budget() {
     finishes("retries within one wait budget", || {
+        let _wal_full_budget =
+            crate::journal::set_wal_full_wait_budget_for_test(Some(Duration::from_secs(2)));
+        assert_eq!(
+            crate::journal::WAL_FULL_WAIT_BUDGET,
+            Duration::from_secs(10),
+            "the test override must not change the production deadline"
+        );
+        // Each retry gets only what is left of the budget, never a fresh one.
+        let mut budgets = Vec::new();
+        let mut attempts = 0;
+        crate::journal::retry_wal_full(
+            |budget| {
+                budgets.push(budget);
+                Ok(())
+            },
+            || {
+                attempts += 1;
+                if attempts < 4 {
+                    return Err(crate::storage::StorageError::WalFull("refused".to_owned()));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(budgets.len(), 4);
+        assert!(budgets.is_sorted_by(|a, b| a > b), "{budgets:?}");
+
         let root = test_root("one-wait-budget");
         let config = RuntimeConfig {
             maintenance_interval_ms: 0,
@@ -533,8 +562,12 @@ fn retries_share_one_wait_budget() {
             .unwrap_err();
         let waited = started.elapsed();
         assert!(error.is_wal_full(), "{error}");
-        assert!(waited >= Duration::from_secs(9), "gave up after {waited:?}");
-        assert!(waited < Duration::from_secs(15), "waited {waited:?}");
+        assert!(
+            waited >= Duration::from_millis(1_800),
+            "gave up after {waited:?}"
+        );
+        // Below two budgets, so waiting out a second one is caught.
+        assert!(waited < Duration::from_millis(3_500), "waited {waited:?}");
         pool.note_published_materialized(blocker);
         drop(db);
         let _ = std::fs::remove_dir_all(root);

@@ -20,6 +20,22 @@ use super::{
 use crate::storage::StorageError;
 use std::time::Duration;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MATERIALIZED_WAIT_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_materialized_wait_timeout_for_test(
+    timeout: Option<Duration>,
+) -> super::TimeoutOverrideGuard {
+    let previous = TEST_MATERIALIZED_WAIT_TIMEOUT.with(|current| current.replace(timeout));
+    super::TimeoutOverrideGuard {
+        previous,
+        restore: |previous| TEST_MATERIALIZED_WAIT_TIMEOUT.with(|current| current.set(previous)),
+    }
+}
+
 /// Encoded WAL bytes estimated for a group carrying `mutation_bytes`.
 fn needed_wal_bytes(mutation_bytes: u64) -> u64 {
     mutation_bytes.saturating_add(WAL_GROUP_FRAMING_RESERVE)
@@ -484,6 +500,11 @@ impl JournalCoordinator {
         }
         let pending =
             |(): &mut ()| self.unmaterialized_floor() == floor && self.apply_failure().is_none();
+        #[cfg(test)]
+        let timeout = TEST_MATERIALIZED_WAIT_TIMEOUT
+            .with(std::cell::Cell::get)
+            .unwrap_or_else(|| std::time::Duration::from_secs(5));
+        #[cfg(not(test))]
         let timeout = std::time::Duration::from_secs(5);
         !self
             .materialized_cv

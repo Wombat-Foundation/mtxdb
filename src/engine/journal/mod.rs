@@ -27,6 +27,8 @@ mod segment;
 mod txn_stage;
 mod writer;
 #[cfg(test)]
+pub(crate) use coordinator::set_materialized_wait_timeout_for_test;
+#[cfg(test)]
 pub(crate) use segment::cut_segment_image_to_durable_mark;
 #[cfg(test)]
 use segment::{decode_mark_slot, decode_mutations};
@@ -130,6 +132,42 @@ pub(crate) const WAL_GROUP_FRAMING_RESERVE: u64 = 256;
 pub(crate) const WAL_FULL_WAIT_BUDGET: Duration = Duration::from_secs(10);
 /// Pause between attempts to reclaim WAL space for a waiting write.
 pub(crate) const WAL_SPACE_RETRY_POLL: Duration = Duration::from_millis(25);
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WAL_FULL_WAIT_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[must_use = "bind to a named variable (`let _guard = ...`) so the timeout resets on drop"]
+pub(crate) struct TimeoutOverrideGuard {
+    previous: Option<Duration>,
+    restore: fn(Option<Duration>),
+}
+
+#[cfg(test)]
+impl Drop for TimeoutOverrideGuard {
+    fn drop(&mut self) {
+        (self.restore)(self.previous);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_wal_full_wait_budget_for_test(budget: Option<Duration>) -> TimeoutOverrideGuard {
+    let previous = TEST_WAL_FULL_WAIT_BUDGET.with(|current| current.replace(budget));
+    TimeoutOverrideGuard {
+        previous,
+        restore: |previous| TEST_WAL_FULL_WAIT_BUDGET.with(|current| current.set(previous)),
+    }
+}
+
+fn wal_full_wait_budget() -> Duration {
+    #[cfg(test)]
+    if let Some(budget) = TEST_WAL_FULL_WAIT_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    WAL_FULL_WAIT_BUDGET
+}
 
 /// Segment size above which a sync forces a full index checkpoint, because only
 /// a full checkpoint records journal coverage and lets the segment be
@@ -474,7 +512,7 @@ pub(crate) fn retry_wal_full<T>(
     mut attempt: impl FnMut() -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
     let started = std::time::Instant::now();
-    let remaining = || WAL_FULL_WAIT_BUDGET.saturating_sub(started.elapsed());
+    let remaining = || wal_full_wait_budget().saturating_sub(started.elapsed());
     loop {
         wait(remaining())?;
         match attempt() {
