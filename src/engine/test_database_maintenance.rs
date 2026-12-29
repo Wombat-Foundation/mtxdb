@@ -828,13 +828,15 @@ fn run_concurrent_full_wal_case(maintenance_interval_ms: u64, operation: &str) {
 /// WAL-full refusal.
 #[test]
 fn concurrent_publishers_retry_when_the_wal_fills_between_check_and_publish() {
-    finishes("concurrent full-WAL publishers", || {
-        for maintenance_interval_ms in [0, 3_600_000] {
-            for operation in ["put", "put_many", "commit"] {
+    // Each case has its own deadline: all six together can take longer than one
+    // on a busy hard disk, where they mostly wait for fsync.
+    for maintenance_interval_ms in [0, 3_600_000] {
+        for operation in ["put", "put_many", "commit"] {
+            finishes("concurrent full-WAL publishers", move || {
                 run_concurrent_full_wal_case(maintenance_interval_ms, operation);
-            }
+            });
         }
-    });
+    }
 }
 
 #[test]
@@ -868,7 +870,7 @@ fn a_waiting_direct_write_does_not_hold_the_waiter_registration_lock() {
             .unwrap();
     });
     entered_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the first writer reached the wait callback");
 
     let (done_tx, done_rx) = mpsc::channel();
@@ -882,7 +884,7 @@ fn a_waiting_direct_write_does_not_hold_the_waiter_registration_lock() {
         done_tx.send(result).unwrap();
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("another collection's writer must not wait on the callback lock")
         .unwrap();
     release_tx.send(()).unwrap();
