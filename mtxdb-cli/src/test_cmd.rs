@@ -298,7 +298,7 @@ fn meta_json_summary_has_numeric_severity_counts() {
     let encoded = value.encode();
     let bytes = encoded.into_bytes();
     let parsed = OwnedValue::parse_bytes(&bytes).expect("meta JSON must parse");
-    let OwnedValue::Array(records) = parsed else {
+    let OwnedValue::Array(records) = &parsed else {
         panic!("meta JSON must be an array");
     };
     let OwnedValue::Object(summary) = &records[0] else {

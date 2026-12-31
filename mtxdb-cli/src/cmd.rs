@@ -2217,7 +2217,7 @@ fn decode_hamt_leaf_pair(bytes: &[u8], cursor: &mut usize) -> Option<(String, St
         *cursor = start;
         return None;
     };
-    let OwnedValue::Array(elements) = value else {
+    let OwnedValue::Array(elements) = &value else {
         *cursor = start;
         return None;
     };
@@ -13895,13 +13895,14 @@ fn write_raw_auth_projections(
     Ok(written_ids)
 }
 
-fn overlay_auth_projection(event: &mut OwnedValue, projection: OwnedValue) {
+fn overlay_auth_projection(event: &mut OwnedValue, mut projection: OwnedValue) {
     let OwnedValue::Object(fields) = event else {
         return;
     };
-    let OwnedValue::Object(projected) = projection else {
+    let OwnedValue::Object(projected) = &mut projection else {
         return;
     };
+    let projected = core::mem::take(projected);
     if !matches!(fields.get("content"), Some(OwnedValue::Object(_))) {
         fields.insert("content".to_owned(), OwnedValue::Object(Object::new()));
     }

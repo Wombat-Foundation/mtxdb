@@ -125,8 +125,8 @@ memmap2 = "0.9.11"
 parking_lot = { version = "0.12", features = ["arc_lock"] }
 # The content-addressed HAMT (`mtxdb::hamt`) and the Matrix state layer on top
 # of it (`mtxdb::state_hamt`).
-rezzy = { git = "https://gitlab.com/wombat-foundation/rezzy.git", branch = "dev" }
-rezzy-recon = { git = "https://gitlab.com/wombat-foundation/rezzy.git", branch = "dev", version = "0.6.0-rc.1" }
+rezzy = { git = "https://gitlab.com/wombat-foundation/rezzy.git", branch = "alpha" }
+rezzy-recon = { git = "https://gitlab.com/wombat-foundation/rezzy.git", branch = "alpha", version = "0.6.0-rc.1" }
 sha2 = "0.11"
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"], optional = true }

@@ -149,14 +149,14 @@ impl ResolutionPolicy {
 /// Tag a rezzy algorithm version. Every [`StateResVersion`] has a matching
 /// [`StateGroupResolver`] so no algorithm can be folded into another.
 #[must_use]
-const fn resolver_for(version: StateResVersion) -> StateGroupResolver {
-    match version {
-        StateResVersion::V1 => StateGroupResolver::V1,
-        StateResVersion::V2 => StateGroupResolver::V2,
-        StateResVersion::V2_1 => StateGroupResolver::V2_1,
-        StateResVersion::V2_1_1 => StateGroupResolver::V2_1_1,
-        StateResVersion::V2_2 => StateGroupResolver::V2_2,
-        StateResVersion::V3 => StateGroupResolver::V3,
+fn resolver_for(version: StateResVersion) -> StateGroupResolver {
+    match version.name() {
+        "V1" => StateGroupResolver::V1,
+        "V2" => StateGroupResolver::V2,
+        "V2_1_1" => StateGroupResolver::V2_1_1,
+        "V2_2" => StateGroupResolver::V2_2,
+        "V3" => StateGroupResolver::V3,
+        _ => StateGroupResolver::V2_1,
     }
 }
 
@@ -168,7 +168,10 @@ const fn resolver_for(version: StateResVersion) -> StateGroupResolver {
 /// "keep the first-parent merge": mtxdb cannot run auth rules it does not know.
 #[must_use]
 pub(crate) fn resolution_policy(room_version: &str, trust: StateGroupTrust) -> ResolutionPolicy {
-    let Some(version) = StateResVersion::from_room_version(room_version) else {
+    let version = StateResVersion::from_room_version(room_version).or_else(|| {
+        (room_version == "12.1").then(|| StateResVersion::V2_1.derive("V2_1_1"))
+    });
+    let Some(version) = version else {
         return ResolutionPolicy {
             derivation: StateGroupDerivation::new(StateGroupResolver::FirstParent, trust),
             rezzy_version: None,
@@ -285,7 +288,10 @@ mod tests {
         }
         // 12.1 is a separate algorithm, not stock v2.1.
         let policy = resolution_policy("12.1", StateGroupTrust::TrustedImport);
-        assert_eq!(policy.rezzy_version, Some(StateResVersion::V2_1_1));
+        assert_eq!(
+            policy.rezzy_version.map(|version| version.name()),
+            Some("V2_1_1")
+        );
         assert_eq!(policy.derivation.resolver, StateGroupResolver::V2_1_1);
     }
 

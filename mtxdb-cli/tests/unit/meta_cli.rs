@@ -52,7 +52,7 @@ mod tests {
             .expect("run mtxdb meta checkpoint");
         assert!(output.status.success(), "stderr: {:?}", output.stderr);
         let value = Value::parse_bytes(&output.stdout).expect("meta output must be valid JSON");
-        let Value::Array(records) = value else {
+        let Value::Array(records) = &value else {
             panic!("meta JSON must be an array");
         };
         assert!(records
