@@ -71,6 +71,9 @@ pub mod auxiliary;
 /// Domain-tagged `u32` bitmap sets with generic set algebra.
 #[path = "graph/bitmap_set.rs"]
 pub mod bitmap_set;
+/// Persistent immutable MSC4511 causal tries with direct proofs and retention.
+#[path = "graph/causal_trie_store.rs"]
+pub mod causal_trie_store;
 /// Verify-once decoded-node cache with O(1) LRU eviction, plus a pinned-node set.
 #[path = "engine/cache/mod.rs"]
 pub mod cache;
@@ -199,6 +202,9 @@ mod test_bitmap_set;
 #[cfg(test)]
 #[path = "graph/test_closure_store.rs"]
 mod test_closure_store;
+#[cfg(test)]
+#[path = "graph/test_causal_trie_store.rs"]
+mod test_causal_trie_store;
 #[cfg(test)]
 #[path = "matrix/test_csr_adjacency.rs"]
 mod test_csr_adjacency;
