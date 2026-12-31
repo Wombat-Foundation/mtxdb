@@ -168,9 +168,8 @@ fn resolver_for(version: StateResVersion) -> StateGroupResolver {
 /// "keep the first-parent merge": mtxdb cannot run auth rules it does not know.
 #[must_use]
 pub(crate) fn resolution_policy(room_version: &str, trust: StateGroupTrust) -> ResolutionPolicy {
-    let version = StateResVersion::from_room_version(room_version).or_else(|| {
-        (room_version == "12.1").then(|| StateResVersion::V2_1.derive("V2_1_1"))
-    });
+    let version = StateResVersion::from_room_version(room_version)
+        .or_else(|| (room_version == "12.1").then(|| StateResVersion::V2_1.derive("V2_1_1")));
     let Some(version) = version else {
         return ResolutionPolicy {
             derivation: StateGroupDerivation::new(StateGroupResolver::FirstParent, trust),
