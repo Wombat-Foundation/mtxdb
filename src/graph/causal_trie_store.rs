@@ -53,11 +53,7 @@ fn causal_empty_hash() -> Hash {
 }
 
 fn causal_leaf_hash(key: &Hash, depth: u64) -> Hash {
-    h(&[
-        b"msc4511:causal-leaf:blake3:v1",
-        key,
-        &depth.to_be_bytes(),
-    ])
+    h(&[b"msc4511:causal-leaf:blake3:v1", key, &depth.to_be_bytes()])
 }
 
 fn bit(key: &Hash, index: usize) -> u8 {
@@ -87,12 +83,7 @@ fn prefix_matches(key: &Hash, prefix: &Hash, depth: usize) -> bool {
     (0..depth).all(|index| bit(key, index) == bit(prefix, index))
 }
 
-fn causal_branch_hash(
-    depth: u8,
-    prefix: &Hash,
-    left: &(Hash, u64),
-    right: &(Hash, u64),
-) -> Hash {
+fn causal_branch_hash(depth: u8, prefix: &Hash, left: &(Hash, u64), right: &(Hash, u64)) -> Hash {
     let depth_bits = usize::from(depth);
     let masked = mask(prefix, depth_bits);
     h(&[
@@ -189,7 +180,10 @@ pub enum CausalTrieError {
 impl core::fmt::Display for CausalTrieError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::ConflictingDepth { existing, requested } => {
+            Self::ConflictingDepth {
+                existing,
+                requested,
+            } => {
                 write!(f, "causal depth conflict: {existing} vs {requested}")
             }
             Self::InvalidDepth(depth) => write!(f, "invalid causal depth {depth}"),
@@ -256,7 +250,10 @@ struct StoredNode {
 
 #[derive(Debug, Clone, Copy)]
 enum NodeKindRef {
-    Leaf { key: Hash, depth: u64 },
+    Leaf {
+        key: Hash,
+        depth: u64,
+    },
     Branch {
         depth: u8,
         prefix: Hash,
@@ -427,7 +424,10 @@ enum WorkChild {
 
 #[derive(Debug, Clone)]
 enum WorkNode {
-    Leaf { key: Hash, depth: u64 },
+    Leaf {
+        key: Hash,
+        depth: u64,
+    },
     Branch {
         depth: u8,
         prefix: Hash,
@@ -453,8 +453,6 @@ impl WorkNode {
             },
         }
     }
-
-
 }
 
 fn materialize(
@@ -520,10 +518,7 @@ fn insert_work(
                     }
                     .into());
                 }
-                return Ok(WorkNode::Leaf {
-                    key,
-                    depth,
-                });
+                return Ok(WorkNode::Leaf { key, depth });
             }
             let split = first_differing_bit(&existing_key, &key);
             if split >= 256 {
@@ -654,11 +649,7 @@ fn decode_root_record(bytes: &[u8]) -> Result<RootRecord, StorageError> {
 fn encode_checkpoint(label: &str, root: &Root) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 4 + label.len() + 40);
     out.extend_from_slice(&CHECKPOINT_MAGIC);
-    out.extend_from_slice(
-        &u32::try_from(label.len())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
+    out.extend_from_slice(&u32::try_from(label.len()).unwrap_or(u32::MAX).to_be_bytes());
     out.extend_from_slice(label.as_bytes());
     out.extend_from_slice(&root.hash);
     out.extend_from_slice(&root.count.to_be_bytes());
@@ -792,10 +783,7 @@ impl CausalTrieStore {
             None
         } else {
             Some(WorkNode::from_stored(load_node(
-                &txn,
-                self.pool,
-                node_coll,
-                &root.hash,
+                &txn, self.pool, node_coll, &root.hash,
             )?))
         };
         for &(key, depth) in entries {
@@ -848,13 +836,13 @@ impl CausalTrieStore {
     ///
     /// # Errors
     /// Returns an error for a corrupt record or read failure.
-    pub fn root_record(&self, db: &Database, root: Root) -> Result<Option<RootRecord>, StorageError> {
+    pub fn root_record(
+        &self,
+        db: &Database,
+        root: Root,
+    ) -> Result<Option<RootRecord>, StorageError> {
         let txn = db.begin_transaction();
-        let records = txn.get(
-            self.pool,
-            &self.meta_collection(),
-            &[root_id(&root.hash)],
-        )?;
+        let records = txn.get(self.pool, &self.meta_collection(), &[root_id(&root.hash)])?;
         match records.into_iter().next().flatten() {
             Some(record) => {
                 let decoded = decode_root_record(&record.bytes)?;
@@ -888,10 +876,7 @@ impl CausalTrieStore {
         if existing.root != root {
             return Err(corrupt("root metadata id collision"));
         }
-        let updated = RootRecord {
-            root,
-            pinned,
-        };
+        let updated = RootRecord { root, pinned };
         txn.put(
             self.pool,
             self.meta_collection(),
@@ -960,13 +945,13 @@ impl CausalTrieStore {
     ///
     /// # Errors
     /// Returns an error for corrupt metadata or read failure.
-    pub fn checkpoint_root(&self, db: &Database, label: &str) -> Result<Option<Root>, StorageError> {
+    pub fn checkpoint_root(
+        &self,
+        db: &Database,
+        label: &str,
+    ) -> Result<Option<Root>, StorageError> {
         let txn = db.begin_transaction();
-        let records = txn.get(
-            self.pool,
-            &self.meta_collection(),
-            &[checkpoint_id(label)],
-        )?;
+        let records = txn.get(self.pool, &self.meta_collection(), &[checkpoint_id(label)])?;
         match records.into_iter().next().flatten() {
             Some(record) => {
                 let (stored_label, root) = decode_checkpoint(&record.bytes)?;
@@ -1004,7 +989,12 @@ impl CausalTrieStore {
     /// # Errors
     /// Returns an error when the root is absent, a node is missing or corrupt,
     /// or the stored counts do not match the root.
-    pub fn prove(&self, db: &Database, root: Root, key: &Hash) -> Result<CausalProof, StorageError> {
+    pub fn prove(
+        &self,
+        db: &Database,
+        root: Root,
+        key: &Hash,
+    ) -> Result<CausalProof, StorageError> {
         let txn = db.begin_transaction();
         if root.count == 0 {
             if root.hash != causal_empty_hash() {

@@ -23,7 +23,10 @@ fn key(number: u32) -> Hash {
 }
 
 fn empty(root: Hash) -> Root {
-    Root { hash: root, count: 0 }
+    Root {
+        hash: root,
+        count: 0,
+    }
 }
 
 fn main() {
@@ -38,9 +41,7 @@ fn main() {
         .map(|number| (key(number), u64::from(number) + 1))
         .collect();
     let start = Instant::now();
-    let result = store
-        .insert_many(&db, empty, &entries[..1], true)
-        .unwrap();
+    let result = store.insert_many(&db, empty, &entries[..1], true).unwrap();
     let mut root = result.root;
     let mut written_nodes = result.written_nodes;
     let mut written_bytes = result.written_bytes;
@@ -74,7 +75,10 @@ fn main() {
 
     let gc = store.gc(&db).unwrap();
     println!("events={count} nodes={node_count} written_nodes={written_nodes}");
-    println!("written_bytes={written_bytes} write_elapsed_us={}", elapsed.as_micros());
+    println!(
+        "written_bytes={written_bytes} write_elapsed_us={}",
+        elapsed.as_micros()
+    );
     println!(
         "proofs={proofs} proof_bytes={total_proof_bytes} proof_elapsed_us={}",
         proof_elapsed.as_micros()

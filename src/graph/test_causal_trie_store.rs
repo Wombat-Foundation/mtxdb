@@ -4,9 +4,7 @@ use super::causal_trie_store::*;
 use crate::database::Database;
 use crate::layout::ShardType;
 use crate::storage::{StorageEngine, StorageError};
-use rezzy::unstable::msc4511::merkle::causal::{
-    CausalQueryKind, CausalSet, ProofTerminal,
-};
+use rezzy::unstable::msc4511::merkle::causal::{CausalQueryKind, CausalSet, ProofTerminal};
 use std::path::PathBuf;
 
 const POOL: ShardType = ShardType::ServerInfo;
@@ -195,7 +193,10 @@ fn pinned_roots_checkpoints_and_gc_retain_only_reachable_nodes() {
         count: 0,
     };
     let base_entries = entries(30);
-    let base = store.insert_many(&db, empty, &base_entries, true).unwrap().root;
+    let base = store
+        .insert_many(&db, empty, &base_entries, true)
+        .unwrap()
+        .root;
     let pinned_branch = store
         .insert_many(&db, base, &[(key(1_000), 7)], true)
         .unwrap()
@@ -213,7 +214,10 @@ fn pinned_roots_checkpoints_and_gc_retain_only_reachable_nodes() {
         .root;
 
     let report = store.gc(&db).unwrap();
-    assert_eq!(report.removed_roots, 1, "only the unpinned branch root goes");
+    assert_eq!(
+        report.removed_roots, 1,
+        "only the unpinned branch root goes"
+    );
     assert!(report.retained_nodes >= 31);
     assert_eq!(
         store.root_record(&db, evicted).unwrap(),
@@ -226,7 +230,10 @@ fn pinned_roots_checkpoints_and_gc_retain_only_reachable_nodes() {
         (pinned_branch, key(1_000)),
         (checkpoint_branch, key(2_000)),
     ] {
-        assert!(store.prove(&db, root, &probe).is_ok(), "retained root {probe:?}");
+        assert!(
+            store.prove(&db, root, &probe).is_ok(),
+            "retained root {probe:?}"
+        );
     }
     // The evicted branch's unique leaf path is gone.
     assert!(matches!(
@@ -244,7 +251,10 @@ fn pinned_roots_checkpoints_and_gc_retain_only_reachable_nodes() {
 
     assert!(store.remove_checkpoint(&db, "snapshot-2000").unwrap());
     let report = store.gc(&db).unwrap();
-    assert_eq!(report.removed_roots, 1, "checkpoint branch root metadata goes");
+    assert_eq!(
+        report.removed_roots, 1,
+        "checkpoint branch root metadata goes"
+    );
     assert_eq!(store.pinned_roots(&db).unwrap().len(), 1);
     assert!(store.prove(&db, checkpoint_branch, &key(2_000)).is_err());
     drop(db);
