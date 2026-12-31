@@ -1,7 +1,9 @@
+use super::causal_trie_store::{CausalTrieStore, Root};
 use super::relationship_index::*;
 use crate::database::Database;
 use crate::layout::ShardType;
 use crate::storage::StorageEngine;
+use rezzy::unstable::msc4511::merkle::causal::{CausalQueryKind, CausalSet};
 use std::path::PathBuf;
 
 const POOL: ShardType = ShardType::ServerInfo;
@@ -101,6 +103,62 @@ fn corrupt_reverse_records_are_rejected() {
     .unwrap();
     txn.commit().unwrap();
     assert!(index.lookup(&db, &root(1), None).is_err());
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reverse_query_proves_sources_against_persistent_causal_root() {
+    let dir = test_root("root-proofs");
+    let db = Database::open(dir.clone()).unwrap();
+    let index = ReverseRelationshipIndex::new(POOL, SCOPE);
+    let trie = CausalTrieStore::new(POOL, [0xC8; 16]);
+    let empty_set = CausalSet::from_predecessors_v1(&[], &[]).unwrap();
+    let empty = Root {
+        hash: empty_set.root(),
+        count: 0,
+    };
+    let trie_root = trie
+        .insert_many(&db, empty, &[(root(1), 2), (root(3), 4)], true)
+        .unwrap()
+        .root;
+    index
+        .put_many(
+            &db,
+            &root(9),
+            &[
+                edge("replies_to", 1, b""),
+                edge("reacts_to", 2, b"ok"),
+                edge("replaces", 3, b""),
+            ],
+        )
+        .unwrap();
+
+    let results = index
+        .lookup_with_root_proofs(&db, &root(9), None, &trie, trie_root)
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        let expected = trie.prove_v1(&db, trie_root, &result.edge.source).unwrap();
+        assert_eq!((result.kind, result.proof.clone()), expected);
+        match result.edge.source {
+            source if source == root(1) || source == root(3) => {
+                assert!(result.present);
+                assert_eq!(result.kind, CausalQueryKind::Inclusion);
+            }
+            source if source == root(2) => {
+                assert!(!result.present);
+                assert_eq!(result.kind, CausalQueryKind::NonInclusion);
+            }
+            _ => panic!("unexpected source"),
+        }
+    }
+    let filtered = index
+        .lookup_with_root_proofs(&db, &root(9), Some("reacts_to"), &trie, trie_root)
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert!(!filtered[0].present);
+    assert_eq!(filtered[0].edge.predicate, "reacts_to");
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }

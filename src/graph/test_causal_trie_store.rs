@@ -293,3 +293,52 @@ fn corrupt_node_bytes_are_rejected_on_read_and_proof() {
     drop(db);
     let _ = std::fs::remove_dir_all(root_dir);
 }
+
+#[test]
+fn leaf_records_use_full_keys_and_lebs_encoded_depths() {
+    let root_dir = test_root("leaf-encoding");
+    let db = open(&root_dir);
+    let store = store();
+    let empty = Root {
+        hash: in_memory(&[]).root(),
+        count: 0,
+    };
+    let shallow = key(10);
+    let deep = key(20);
+    let result = store
+        .insert_many(&db, empty, &[(shallow, 1), (deep, 200)], true)
+        .unwrap();
+    let collection = store.collection_id();
+    let ids = db.pool(POOL).collection_record_ids(&collection).unwrap();
+    let txn = db.begin_transaction();
+    let records = txn.get(POOL, &collection, &ids).unwrap();
+    let mut leaf_sizes = Vec::new();
+    for (id, record) in ids.into_iter().zip(records) {
+        let bytes = record.unwrap().bytes;
+        if bytes.get(..4) == Some(b"CTN1".as_slice()) && bytes.get(4) == Some(&1) {
+            leaf_sizes.push(bytes.len());
+            // The database ID is the first 16 bytes of the full canonical hash.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"msc4511:causal-leaf:blake3:v1");
+            if bytes.get(5..37) == Some(shallow.as_slice()) {
+                hasher.update(&shallow);
+                hasher.update(&1_u64.to_be_bytes());
+            } else {
+                hasher.update(&deep);
+                hasher.update(&200_u64.to_be_bytes());
+            }
+            let digest = hasher.finalize();
+            assert_eq!(id.as_slice(), &digest.as_bytes()[..16]);
+        }
+    }
+    leaf_sizes.sort_unstable();
+    assert_eq!(
+        leaf_sizes,
+        vec![4 + 1 + 32 + 1, 4 + 1 + 32 + 2],
+        "depth 1 and 200 must use 1- and 2-byte LEB128 encodings"
+    );
+    assert_eq!(result.written_nodes, 3);
+    drop(txn);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_dir);
+}

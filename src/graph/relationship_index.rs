@@ -11,6 +11,9 @@
 
 use bytes::Bytes;
 
+use rezzy::unstable::msc4511::merkle::causal::CausalQueryKind;
+
+use crate::causal_trie_store::{CausalTrieStore, Root};
 use crate::database::{Database, DatabaseTransaction};
 use crate::layout::ShardType;
 use crate::storage::{NodeData, NodeId, StorageEngine, StorageError};
@@ -29,6 +32,19 @@ pub struct ReverseEdge {
     pub source: [u8; 32],
     /// Optional opaque predicate qualifier encoded by the producer.
     pub qualifier: Vec<u8>,
+}
+
+/// One reverse edge paired with its source event's proof against a causal root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReverseEdgeProof {
+    /// The local reverse-index edge.
+    pub edge: ReverseEdge,
+    /// Whether the source event is a member of the queried causal root.
+    pub present: bool,
+    /// Canonical v1 causal query kind (inclusion or non-inclusion).
+    pub kind: CausalQueryKind,
+    /// Canonical v1 single-key causal proof bytes.
+    pub proof: Vec<u8>,
 }
 
 /// Persistent local reverse relationship index scoped to one room/context.
@@ -233,6 +249,38 @@ impl ReverseRelationshipIndex {
             }
         }
         out.sort();
+        Ok(out)
+    }
+
+    /// Execute a reverse lookup and prove each source against a persistent causal root.
+    ///
+    /// The returned proof is a canonical v1 single-key proof read directly
+    /// from `store`; inclusion means the source event is in that root and
+    /// non-inclusion means it is not. The local index remains a disposable
+    /// lookup cache and this proofs only the listed edges, not completeness.
+    ///
+    /// # Errors
+    /// Returns an error for corrupt index records, absent/corrupt trie nodes,
+    /// or storage failure.
+    pub fn lookup_with_root_proofs(
+        &self,
+        db: &Database,
+        target: &[u8; 32],
+        predicate: Option<&str>,
+        store: &CausalTrieStore,
+        root: Root,
+    ) -> Result<Vec<ReverseEdgeProof>, StorageError> {
+        let edges = self.lookup(db, target, predicate)?;
+        let mut out = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let (kind, proof) = store.prove_v1(db, root, &edge.source)?;
+            out.push(ReverseEdgeProof {
+                present: kind == CausalQueryKind::Inclusion,
+                kind,
+                proof,
+                edge,
+            });
+        }
         Ok(out)
     }
 }
