@@ -342,3 +342,212 @@ fn leaf_records_use_full_keys_and_lebs_encoded_depths() {
     drop(db);
     let _ = std::fs::remove_dir_all(root_dir);
 }
+
+fn reference_event_collection() -> [u8; 16] {
+    crate::template::derive_collection_id(
+        Some(crate::template::MEMBER_NAMESPACE_INTL),
+        b"msc4511-test-event-records",
+    )
+}
+
+fn store_event_records(db: &Database, collection: [u8; 16], keys: &[Hash]) {
+    let txn = db.begin_transaction();
+    for key in keys {
+        let event_id = event_id_from_root(key).into_bytes();
+        let record = crate::event_record::EventRecord {
+            event_id: event_id.clone(),
+            body: b"event-body".to_vec(),
+            ..crate::event_record::EventRecord::default()
+        };
+        let encoded = crate::event_record::encode_event_record(&record).unwrap();
+        txn.put(
+            POOL,
+            collection,
+            crate::interop::event_record_id(&event_id),
+            &crate::storage::NodeData::new(bytes::Bytes::from(encoded)),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+fn directory_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0_u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn event_record_reference_leaves_match_roots_proofs_and_survive_reopen() {
+    let full_dir = test_root("leaf-reference-full");
+    let ref_dir = test_root("leaf-reference-ref");
+    let events = reference_event_collection();
+    let input = entries(200);
+    let keys: Vec<Hash> = input.iter().map(|(key, _)| *key).collect();
+    let empty = Root {
+        hash: in_memory(&[]).root(),
+        count: 0,
+    };
+    let full = {
+        let db = open(&full_dir);
+        store_event_records(&db, events, &keys);
+        let store = CausalTrieStore::new(POOL, [0xD1; 16]);
+        let result = store.insert_many(&db, empty, &input, true).unwrap();
+        // Complete proofs for present and foreign keys remain byte-identical.
+        let root = result.root;
+        let probe = key(77);
+        let expected = in_memory(&input).prove(&probe);
+        assert_eq!(
+            store.prove_v1(&db, root, &probe).unwrap().1,
+            expected
+                .encode_v1(&probe, CausalQueryKind::Inclusion)
+                .unwrap()
+        );
+        (result, root)
+    };
+    let reference = {
+        let db = open(&ref_dir);
+        store_event_records(&db, events, &keys);
+        let store = CausalTrieStore::with_event_record_references(POOL, [0xD2; 16], POOL, events);
+        let result = store.insert_many(&db, empty, &input, true).unwrap();
+        assert_eq!(result.root, full.0.root);
+        assert_eq!(result.written_nodes, full.0.written_nodes);
+        assert_eq!(
+            result.written_bytes,
+            full.0.written_bytes - 16 * input.len(),
+            "each reference leaf saves exactly 16 bytes over a full key"
+        );
+        for number in [1_u32, 77, 200, 201, 999_999] {
+            let probe = key(number);
+            assert_eq!(
+                store.prove_v1(&db, result.root, &probe).unwrap(),
+                {
+                    let memory = in_memory(&input).prove(&probe);
+                    let kind = match memory.terminal {
+                        ProofTerminal::Leaf { .. } => CausalQueryKind::Inclusion,
+                        _ => CausalQueryKind::NonInclusion,
+                    };
+                    (kind, memory.encode_v1(&probe, kind).unwrap())
+                },
+                "probe {number}"
+            );
+        }
+        // Reference leaves are shorter and carry KIND_LEAF_REF.
+        let collection = store.collection_id();
+        let ids = db.pool(POOL).collection_record_ids(&collection).unwrap();
+        let txn = db.begin_transaction();
+        let records = txn.get(POOL, &collection, &ids).unwrap();
+        let mut reference_leaf_sizes = Vec::new();
+        for record in records.into_iter().flatten() {
+            if record.bytes.get(..4) == Some(b"CTN1".as_slice()) && record.bytes.get(4) == Some(&3)
+            {
+                reference_leaf_sizes.push(record.bytes.len());
+            }
+        }
+        reference_leaf_sizes.sort_unstable();
+        assert_eq!(reference_leaf_sizes.len(), input.len());
+        assert_eq!(*reference_leaf_sizes.first().unwrap(), 4 + 1 + 16 + 1);
+        assert!(*reference_leaf_sizes.last().unwrap() <= 4 + 1 + 16 + 2);
+        (result, reference_leaf_sizes)
+    };
+    assert_eq!(reference.0.written_nodes, full.0.written_nodes);
+    let full_disk = directory_bytes(&full_dir);
+    let ref_disk = directory_bytes(&ref_dir);
+    assert!(
+        ref_disk < full_disk,
+        "reference DB must be physically smaller"
+    );
+    // Reopen: proofs still reconstruct the same roots from persisted records.
+    {
+        let db = open(&ref_dir);
+        let store = CausalTrieStore::with_event_record_references(POOL, [0xD2; 16], POOL, events);
+        let root = full.1;
+        assert_eq!(store.root_record(&db, root).unwrap().unwrap().root, root);
+        let probe = key(150);
+        let memory = in_memory(&input).prove(&probe);
+        assert_eq!(
+            store.prove_v1(&db, root, &probe).unwrap().1,
+            memory
+                .encode_v1(&probe, CausalQueryKind::Inclusion)
+                .unwrap()
+        );
+        // GC in reference mode resolves every live leaf and keeps reachable nodes.
+        let report = store.gc(&db).unwrap();
+        assert!(report.retained_nodes >= input.len());
+        // Losing the referenced event record makes reconstruction fail closed.
+        let target_key = key(150);
+        let event_id = event_id_from_root(&target_key).into_bytes();
+        let event_record = crate::interop::event_record_id(&event_id);
+        let txn = db.begin_transaction();
+        txn.remove(POOL, events, event_record).unwrap();
+        txn.commit().unwrap();
+        assert!(matches!(
+            store.prove(&db, root, &target_key),
+            Err(StorageError::Corrupt(_))
+        ));
+        // Other leaves still read, proving failure is localized to the lost key.
+        let other = key(149);
+        assert!(store.prove(&db, root, &other).is_ok());
+    }
+    let _ = std::fs::remove_dir_all(full_dir);
+    let _ = std::fs::remove_dir_all(ref_dir);
+}
+
+#[test]
+fn concurrent_readers_observe_identical_persistent_proofs() {
+    let root_dir = test_root("concurrent-readers");
+    let input = entries(200);
+    let root = {
+        let db = open(&root_dir);
+        let store = store();
+        let empty = Root {
+            hash: in_memory(&[]).root(),
+            count: 0,
+        };
+        store.insert_many(&db, empty, &input, true).unwrap().root
+    };
+    let db = open(&root_dir);
+    let store = store();
+    std::thread::scope(|scope| {
+        for worker in 0..4_u32 {
+            let db = &db;
+            let input = input.clone();
+            scope.spawn(move || {
+                let reference = in_memory(&input);
+                for step in 0..40_u32 {
+                    let probe = key(worker
+                        .saturating_mul(41)
+                        .saturating_add(step)
+                        .saturating_add(1));
+                    let memory = reference.prove(&probe);
+                    let kind = match memory.terminal {
+                        ProofTerminal::Leaf { .. } => CausalQueryKind::Inclusion,
+                        _ => CausalQueryKind::NonInclusion,
+                    };
+                    assert_eq!(
+                        store.prove_v1(db, root, &probe).unwrap(),
+                        (kind, memory.encode_v1(&probe, kind).unwrap())
+                    );
+                }
+            });
+        }
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_dir);
+}

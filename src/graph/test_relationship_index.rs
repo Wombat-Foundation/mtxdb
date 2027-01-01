@@ -162,3 +162,66 @@ fn reverse_query_proves_sources_against_persistent_causal_root() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn reverse_query_reflects_redaction_removal_and_pruned_retention_root() {
+    let dir = test_root("redaction-retention");
+    let db = Database::open(dir.clone()).unwrap();
+    let index = ReverseRelationshipIndex::new(POOL, SCOPE);
+    let trie = CausalTrieStore::new(POOL, [0xC9; 16]);
+    let empty = Root {
+        hash: CausalSet::from_predecessors_v1(&[], &[]).unwrap().root(),
+        count: 0,
+    };
+    let base = trie
+        .insert_many(&db, empty, &[(root(1), 2), (root(2), 3)], true)
+        .unwrap()
+        .root;
+    index
+        .put_many(
+            &db,
+            &root(9),
+            &[
+                edge("replies_to", 1, b""),
+                edge("redacts", 2, b"removed-content"),
+                edge("replaces", 3, b""),
+            ],
+        )
+        .unwrap();
+    let before = index
+        .lookup_with_root_proofs(&db, &root(9), None, &trie, base)
+        .unwrap();
+    assert_eq!(before.len(), 3);
+    assert_eq!(before.iter().filter(|row| row.present).count(), 2);
+    // A disposal/redaction removes only the local reverse edge; proof evidence
+    // for other edges is unchanged and the removed edge is not reported.
+    assert!(index.remove(&db, &root(9), "redacts", &root(2)).unwrap());
+    let after = index
+        .lookup_with_root_proofs(&db, &root(9), None, &trie, base)
+        .unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(|row| row.edge.predicate != "redacts"));
+    // An unpinned branch root is pruned by GC; the stale local edge must make
+    // proof generation fail instead of silently omitting or fabricating proof.
+    let branch = trie
+        .insert_many(&db, base, &[(root(3), 4)], false)
+        .unwrap()
+        .root;
+    let with_branch = index
+        .lookup_with_root_proofs(&db, &root(9), Some("replaces"), &trie, branch)
+        .unwrap();
+    assert_eq!(with_branch.len(), 1);
+    let report = trie.gc(&db).unwrap();
+    assert_eq!(report.removed_roots, 1);
+    assert!(index
+        .lookup_with_root_proofs(&db, &root(9), Some("replaces"), &trie, branch)
+        .is_err());
+    // The retained base root still proves the remaining outgoing edge.
+    let retained = index
+        .lookup_with_root_proofs(&db, &root(9), Some("replies_to"), &trie, base)
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].present);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}

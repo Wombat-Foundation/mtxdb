@@ -18,12 +18,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use bytes::Bytes;
 use rezzy::unstable::msc4511::merkle::causal::{
     CausalProof, CausalQueryKind, ProofStep, ProofTerminal,
 };
 
 use crate::database::{Database, DatabaseTransaction};
+use crate::event_record::decode_event_record;
+use crate::interop::event_record_id;
 use crate::layout::ShardType;
 use crate::storage::{NodeData, NodeId, StorageEngine, StorageError};
 use crate::template::{derive_collection_id, MEMBER_NAMESPACE_INTL};
@@ -38,6 +42,7 @@ const ROOT_MAGIC: [u8; 4] = *b"CTR1";
 const CHECKPOINT_MAGIC: [u8; 4] = *b"CTC1";
 const KIND_LEAF: u8 = 1;
 const KIND_BRANCH: u8 = 2;
+const KIND_LEAF_REF: u8 = 3;
 const ROOT_RECORD_LEN: usize = 4 + 32 + 8 + 1;
 
 fn h(parts: &[&[u8]]) -> Hash {
@@ -262,15 +267,87 @@ enum NodeKindRef {
     },
 }
 
-fn encode_node(kind: &NodeKindRef) -> Vec<u8> {
+/// Dual 32-byte hash payload for event ID mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeafReferenceConfig {
+    pool: ShardType,
+    collection: [u8; 16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafEncoding {
+    FullKey,
+    EventRecordReference(LeafReferenceConfig),
+}
+
+/// Canonical Matrix event ID (`$` plus unpadded base64url root) for a hash.
+#[must_use]
+pub fn event_id_from_root(root: &Hash) -> String {
+    format!("${}", URL_SAFE_NO_PAD.encode(root))
+}
+
+/// Decodes a canonical event ID back to its 32-byte event root.
+///
+/// # Errors
+/// Returns [`StorageError::Corrupt`] when the identifier is not canonical.
+pub fn root_from_event_id(event_id: &str) -> Result<Hash, StorageError> {
+    let encoded = event_id
+        .strip_prefix('$')
+        .ok_or_else(|| corrupt("event id has no dollar prefix"))?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| corrupt("event id is not unpadded base64url"))?;
+    let root: Hash = raw
+        .try_into()
+        .map_err(|_| corrupt("event id root length is not 32 bytes"))?;
+    if URL_SAFE_NO_PAD.encode(root) != encoded {
+        return Err(corrupt("event id is not canonical"));
+    }
+    Ok(root)
+}
+
+fn event_record_id_for_root(root: &Hash) -> [u8; 16] {
+    event_record_id(event_id_from_root(root).as_bytes())
+}
+
+fn resolve_event_record_key(
+    txn: &DatabaseTransaction<'_>,
+    config: LeafReferenceConfig,
+    id: &[u8; 16],
+) -> Result<Hash, StorageError> {
+    let records = txn.get(config.pool, &config.collection, &[*id])?;
+    let Some(record) = records.into_iter().next().flatten() else {
+        return Err(corrupt("missing event record for leaf reference"));
+    };
+    let event = decode_event_record(&record.bytes)?;
+    if event_record_id(&event.event_id) != *id {
+        return Err(corrupt("event record id does not match leaf reference"));
+    }
+    let text = core::str::from_utf8(&event.event_id)
+        .map_err(|_| corrupt("referenced event id is not UTF-8"))?;
+    let root = root_from_event_id(text)?;
+    if event_record_id_for_root(&root) != *id {
+        return Err(corrupt("referenced event id does not map to its root"));
+    }
+    Ok(root)
+}
+
+fn encode_node(kind: &NodeKindRef, encoding: LeafEncoding) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     out.extend_from_slice(&NODE_MAGIC);
     match kind {
-        NodeKindRef::Leaf { key, depth } => {
-            out.push(KIND_LEAF);
-            out.extend_from_slice(key);
-            varint_encode(*depth, &mut out);
-        }
+        NodeKindRef::Leaf { key, depth } => match encoding {
+            LeafEncoding::FullKey => {
+                out.push(KIND_LEAF);
+                out.extend_from_slice(key);
+                varint_encode(*depth, &mut out);
+            }
+            LeafEncoding::EventRecordReference(_) => {
+                out.push(KIND_LEAF_REF);
+                out.extend_from_slice(&event_record_id_for_root(key));
+                varint_encode(*depth, &mut out);
+            }
+        },
         NodeKindRef::Branch {
             depth,
             prefix,
@@ -302,7 +379,13 @@ fn recompute_kind(kind: &NodeKindRef) -> Hash {
     }
 }
 
-fn decode_node(bytes: &[u8]) -> Result<StoredNode, StorageError> {
+type LeafResolver<'a> = &'a dyn Fn(&[u8; 16]) -> Result<Hash, StorageError>;
+
+#[allow(clippy::too_many_lines)]
+fn decode_node(
+    bytes: &[u8],
+    resolver: Option<LeafResolver<'_>>,
+) -> Result<StoredNode, StorageError> {
     if bytes.get(..4) != Some(NODE_MAGIC.as_slice()) {
         return Err(corrupt("node magic"));
     }
@@ -325,6 +408,28 @@ fn decode_node(bytes: &[u8]) -> Result<StoredNode, StorageError> {
                 key: key_bytes,
                 depth,
             };
+            Ok(StoredNode {
+                hash: recompute_kind(&kind),
+                count: 1,
+                kind,
+            })
+        }
+        Some(KIND_LEAF_REF) => {
+            let id = rest
+                .get(1..17)
+                .ok_or_else(|| corrupt("truncated leaf reference"))?;
+            let mut reference = [0_u8; 16];
+            reference.copy_from_slice(id);
+            let (depth, used) = varint_decode(&rest[17..])?;
+            if used != rest.len() - 17 {
+                return Err(corrupt("trailing leaf reference bytes"));
+            }
+            if depth == 0 || depth > MAX_EVENT_DEPTH {
+                return Err(corrupt("invalid leaf depth"));
+            }
+            let resolve = resolver.ok_or_else(|| corrupt("leaf reference without resolver"))?;
+            let key = resolve(&reference)?;
+            let kind = NodeKindRef::Leaf { key, depth };
             Ok(StoredNode {
                 hash: recompute_kind(&kind),
                 count: 1,
@@ -403,13 +508,20 @@ fn load_node(
     txn: &DatabaseTransaction<'_>,
     pool: ShardType,
     collection: [u8; 16],
+    encoding: LeafEncoding,
     expected: &Hash,
 ) -> Result<StoredNode, StorageError> {
     let records = txn.get(pool, &collection, &[node_id(expected)])?;
     let Some(record) = records.into_iter().next().flatten() else {
         return Err(corrupt("missing node"));
     };
-    let node = decode_node(&record.bytes)?;
+    let node = match encoding {
+        LeafEncoding::FullKey => decode_node(&record.bytes, None)?,
+        LeafEncoding::EventRecordReference(config) => {
+            let resolver = |id: &[u8; 16]| resolve_event_record_key(txn, config, id);
+            decode_node(&record.bytes, Some(&resolver))?
+        }
+    };
     if node.hash != *expected {
         return Err(corrupt("node hash mismatch"));
     }
@@ -458,6 +570,7 @@ impl WorkNode {
 fn materialize(
     node: WorkNode,
     out: &mut BTreeMap<Hash, Vec<u8>>,
+    encoding: LeafEncoding,
 ) -> Result<(Hash, u64), StorageError> {
     let (kind, count) = match node {
         WorkNode::Leaf { key, depth } => (NodeKindRef::Leaf { key, depth }, 1),
@@ -470,7 +583,7 @@ fn materialize(
             let mut emit = |child: WorkChild| -> Result<(Hash, u64), StorageError> {
                 match child {
                     WorkChild::Stored(hash, count) => Ok((hash, count)),
-                    WorkChild::New(node) => materialize(*node, out),
+                    WorkChild::New(node) => materialize(*node, out, encoding),
                 }
             };
             let left = emit(left)?;
@@ -491,7 +604,7 @@ fn materialize(
         }
     };
     let hash = recompute_kind(&kind);
-    let bytes = encode_node(&kind);
+    let bytes = encode_node(&kind, encoding);
     out.insert(hash, bytes);
     Ok((hash, count))
 }
@@ -501,6 +614,7 @@ fn insert_work(
     txn: &DatabaseTransaction<'_>,
     pool: ShardType,
     collection: [u8; 16],
+    encoding: LeafEncoding,
     node: WorkNode,
     key: Hash,
     depth: u64,
@@ -591,12 +705,12 @@ fn insert_work(
             };
             let child_node = match child {
                 WorkChild::Stored(hash, _) => {
-                    let stored = load_node(txn, pool, collection, &hash)?;
+                    let stored = load_node(txn, pool, collection, encoding, &hash)?;
                     WorkNode::from_stored(stored)
                 }
                 WorkChild::New(node) => *node,
             };
-            let updated = insert_work(txn, pool, collection, child_node, key, depth)?;
+            let updated = insert_work(txn, pool, collection, encoding, child_node, key, depth)?;
             let updated = WorkChild::New(Box::new(updated));
             if child_is_left {
                 Ok(WorkNode::Branch {
@@ -698,13 +812,43 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<(String, Root), StorageError> {
 pub struct CausalTrieStore {
     pool: ShardType,
     scope: [u8; 16],
+    encoding: LeafEncoding,
 }
 
 impl CausalTrieStore {
-    /// Address the causal-trie store of `scope`.
+    /// Address the causal-trie store of `scope` with full-key leaf records.
     #[must_use]
     pub fn new(pool: ShardType, scope: [u8; 16]) -> Self {
-        Self { pool, scope }
+        Self {
+            pool,
+            scope,
+            encoding: LeafEncoding::FullKey,
+        }
+    }
+
+    /// Address a causal-trie store whose leaves reference existing event
+    /// records by `event_record_id` instead of storing the 32-byte root.
+    ///
+    /// The referenced event record collection must hold encoded
+    /// [`crate::event_record::EventRecord`] values keyed by
+    /// [`crate::interop::event_record_id`] over the canonical `$...` event ID.
+    /// Reads resolve the record, verify the ID hash and recover the full root
+    /// before recomputing the canonical leaf hash and node ID.
+    #[must_use]
+    pub fn with_event_record_references(
+        pool: ShardType,
+        scope: [u8; 16],
+        event_pool: ShardType,
+        event_collection: [u8; 16],
+    ) -> Self {
+        Self {
+            pool,
+            scope,
+            encoding: LeafEncoding::EventRecordReference(LeafReferenceConfig {
+                pool: event_pool,
+                collection: event_collection,
+            }),
+        }
     }
 
     fn node_collection(&self) -> [u8; 16] {
@@ -783,13 +927,19 @@ impl CausalTrieStore {
             None
         } else {
             Some(WorkNode::from_stored(load_node(
-                &txn, self.pool, node_coll, &root.hash,
+                &txn,
+                self.pool,
+                node_coll,
+                self.encoding,
+                &root.hash,
             )?))
         };
         for &(key, depth) in entries {
             work = Some(match work {
                 None => WorkNode::Leaf { key, depth },
-                Some(node) => insert_work(&txn, self.pool, node_coll, node, key, depth)?,
+                Some(node) => {
+                    insert_work(&txn, self.pool, node_coll, self.encoding, node, key, depth)?
+                }
             });
         }
         let (new_root, written_nodes, written_bytes) = match work {
@@ -803,7 +953,7 @@ impl CausalTrieStore {
             ),
             Some(node) => {
                 let mut nodes = BTreeMap::new();
-                let (hash, count) = materialize(node, &mut nodes)?;
+                let (hash, count) = materialize(node, &mut nodes, self.encoding)?;
                 let mut written_nodes = 0_usize;
                 let mut written_bytes = 0_usize;
                 for (hash, bytes) in nodes {
@@ -1008,7 +1158,13 @@ impl CausalTrieStore {
         let mut cursor = root;
         let mut steps = Vec::new();
         let terminal = loop {
-            let node = load_node(&txn, self.pool, self.node_collection(), &cursor.hash)?;
+            let node = load_node(
+                &txn,
+                self.pool,
+                self.node_collection(),
+                self.encoding,
+                &cursor.hash,
+            )?;
             if node.count != cursor.count {
                 return Err(corrupt("node count does not match parent/root"));
             }
@@ -1141,7 +1297,7 @@ impl CausalTrieStore {
             if !marked.insert(id) {
                 continue;
             }
-            let node = load_node(&txn, self.pool, node_coll, &current.hash)?;
+            let node = load_node(&txn, self.pool, node_coll, self.encoding, &current.hash)?;
             if node.count != current.count {
                 return Err(corrupt("retained node count mismatch"));
             }
