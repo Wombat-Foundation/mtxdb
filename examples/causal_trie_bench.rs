@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects, clippy::missing_assert_message)]
 //! Measure persistent causal-trie storage, write work, and direct proofs.
 //!
 //! Run with: `cargo run --release --example causal_trie_bench`
