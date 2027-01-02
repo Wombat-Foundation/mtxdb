@@ -4807,7 +4807,7 @@ fn raw_import_keeps_msc3389_power_level_rejection_across_files() {
             r#"["$join_alice"]"#,
             r#"["$create","$join_alice"]"#,
         ),
-        "org.matrix.msc3389.10",
+        "10", // MSC3389 uses v10 content hashes.
     );
     let join_rules = raw_event(
         "!room8",
@@ -12943,7 +12943,7 @@ const MSC4242_CREATE: &str = r#"{"type":"m.room.create","state_key":"","content"
 const MSC4242_MESSAGE: &str = r#"{"type":"m.room.message","room_id":"!msc4242-edges:test","content":{"body":"hello"},"prev_state_events":[]}"#;
 
 fn msc4242_event_id(json: &str) -> String {
-    let hash = rezzy::reference_hash(&owned_value(json), "org.matrix.msc4242.12")
+    let hash = rezzy::reference_hash(&owned_value(json), "12")
         .expect("MSC4242 event ids are reference hashes");
     format!("${hash}")
 }

@@ -34,6 +34,7 @@ use rezzy::signing::{
     ed25519_zebra::{Signature, VerificationKey},
     verify_event_signatures_from_server, SignatureVerifier,
 };
+use rezzy::unstable::msc3389;
 use rezzy::{LeanEvent, StateResVersion};
 
 use crate::interchange::{EventMetadata, KeyRecord, RoomEvent, RoomExport};
@@ -1367,6 +1368,29 @@ fn create_room_version(events: &[RoomEvent]) -> Option<&str> {
         .and_then(OwnedValue::as_str)
 }
 
+pub(crate) fn content_hash(event: &OwnedValue, room_version: &str) -> Result<String, String> {
+    if room_version == msc3389::VERSION {
+        rezzy::basespec::rezzy_types::compute_content_hash_with_rules::<msc3389::Msc3389>(
+            event,
+            room_version,
+        )
+    } else {
+        rezzy::compute_content_hash(event, room_version)
+    }
+}
+
+pub(crate) fn canonical_redacted_json(
+    event: &OwnedValue,
+    room_version: &str,
+) -> Result<String, String> {
+    if room_version == msc3389::VERSION {
+        rezzy::json::to_canonical_string(&msc3389::redact_json(event))
+            .map_err(|error| error.to_string())
+    } else {
+        rezzy::try_canonical_redacted_json(event, room_version)
+    }
+}
+
 /// The event's redaction when its content hash does not match its contents.
 ///
 /// The spec redacts such an event before the auth rules run; it is not
@@ -1380,17 +1404,18 @@ fn redacted_for_hash(pdu: &OwnedValue, room_version: &str) -> Option<HashMismatc
         .and_then(OwnedValue::as_str)?;
     // `verify_content_hash` reports a mismatch and a failed computation the
     // same way; only a computed hash that differs is a mismatch.
-    let computed = rezzy::compute_content_hash(pdu, room_version).ok()?;
+    let computed = content_hash(pdu, room_version).ok()?;
     if computed == expected {
         return None;
     }
-    let Some((redacted, value)) = rezzy::try_canonical_redacted_json(pdu, room_version)
-        .ok()
-        .and_then(|redacted| {
-            OwnedValue::parse_bytes(redacted.as_bytes())
-                .ok()
-                .map(|value| (redacted, value))
-        })
+    let Some((redacted, value)) =
+        canonical_redacted_json(pdu, room_version)
+            .ok()
+            .and_then(|redacted| {
+                OwnedValue::parse_bytes(redacted.as_bytes())
+                    .ok()
+                    .map(|value| (redacted, value))
+            })
     else {
         // Preserve the detected mismatch for reporting even if this PDU
         // cannot be canonically redacted. The original remains the only
@@ -1578,9 +1603,20 @@ pub(crate) fn judge_event_auth(
             reason: "auth_events contains a duplicate (type, state_key) pair".to_owned(),
         });
     }
+    let uses_msc3389 = create
+        .and_then(|event| event.content.get("room_version"))
+        .and_then(OwnedValue::as_str)
+        == Some(msc3389::VERSION);
+    let authorize = |state: &AuthState<'_>| {
+        if uses_msc3389 {
+            rezzy::auth::check_auth_with_rules::<msc3389::Msc3389, _>(subject, state, version, None)
+        } else {
+            check_auth(subject, state, version, None)
+        }
+    };
     // Check 4: authorization against the event's own auth_events. This runs
     // first and is not skipped when the state before the event is available.
-    match check_auth(subject, &AuthState(entries), version, None) {
+    match authorize(&AuthState(entries)) {
         Ok(()) => {}
         Err(error) => {
             return Ok(EventAuthOutcome::Refused {
@@ -1615,7 +1651,7 @@ pub(crate) fn judge_event_auth(
         };
         entries.push((M_ROOM_CREATE, "", create));
     }
-    match check_auth(subject, &AuthState(entries), version, None) {
+    match authorize(&AuthState(entries)) {
         Ok(()) => Ok(EventAuthOutcome::Passed),
         Err(error) => Ok(EventAuthOutcome::Refused {
             code: RejectionCode::AuthCheckFailed.to_u8(),
@@ -2033,7 +2069,7 @@ fn derived_auth_findings_inner(
     let Some(room_version) = room_version_override.or_else(|| create_room_version(events)) else {
         return auth_findings(export);
     };
-    let Some(version) = StateResVersion::from_room_version(room_version) else {
+    let Some(version) = crate::state_policy::state_res_version(room_version) else {
         return auth_findings(export);
     };
     let index: HashMap<&[u8], usize> = events

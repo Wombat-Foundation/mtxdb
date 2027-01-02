@@ -160,6 +160,10 @@ fn resolver_for(version: StateResVersion) -> StateGroupResolver {
     }
 }
 
+pub(crate) fn state_res_version(version: &str) -> Option<StateResVersion> {
+    rezzy::unstable::room_versions::lookup_any(version).map(|spec| spec.resolver)
+}
+
 /// Build the full derivation for an import: the room version decides the
 /// resolver, the importer states the trust claim.
 ///
@@ -168,7 +172,7 @@ fn resolver_for(version: StateResVersion) -> StateGroupResolver {
 /// "keep the first-parent merge": mtxdb cannot run auth rules it does not know.
 #[must_use]
 pub(crate) fn resolution_policy(room_version: &str, trust: StateGroupTrust) -> ResolutionPolicy {
-    let version = StateResVersion::from_room_version(room_version)
+    let version = state_res_version(room_version)
         .or_else(|| (room_version == "12.1").then(|| StateResVersion::V2_1.derive("V2_1_1")));
     let Some(version) = version else {
         return ResolutionPolicy {

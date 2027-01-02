@@ -33,6 +33,7 @@ use mtxdb::{
 };
 use rezzy::auth::auth_types_for_event_ref;
 use rezzy::json::{self, Object, Value as OwnedValue};
+use rezzy::unstable::msc3389;
 use rezzy::{redaction_preserved_keys, LeanEvent, RedactionRule, StateResVersion};
 
 use crate::export_import;
@@ -12417,7 +12418,7 @@ impl ImportContext<'_> {
             &export.events,
             &export.room_id,
             &room_version,
-            StateResVersion::from_room_version(&room_version),
+            crate::state_policy::state_res_version(&room_version),
             &mut rejected,
             &mut walk_rejections,
             &HashSet::new(),
@@ -12833,7 +12834,7 @@ fn reject_cross_record_collision(
 fn redacted_event_bytes(event: &OwnedValue, room_version: &str) -> anyhow::Result<bytes::Bytes> {
     // Rezzy applies the room-version redaction rules and number policy:
     // v1-v5 retain historical non-canonical numbers; v6+ enforce canonical JSON.
-    let encoded = rezzy::try_canonical_redacted_json(event, room_version).map_err(|error| {
+    let encoded = export_import::canonical_redacted_json(event, room_version).map_err(|error| {
         anyhow::anyhow!("failed to redact event for room version {room_version}: {error}")
     })?;
     Ok(bytes::Bytes::from(encoded.into_bytes()))
@@ -13594,7 +13595,7 @@ fn import_pdu_events_with_raw_state_hamts(
             &synthetic.events,
             &synthetic.room_id,
             &room_version,
-            StateResVersion::from_room_version(&room_version),
+            crate::state_policy::state_res_version(&room_version),
             &mut rejected,
             &mut walk_rejections,
             &already_redacted,
@@ -13720,7 +13721,12 @@ fn raw_auth_projection_collection_id(room_id: &str) -> [u8; 16] {
 /// version. Unknown versions fail closed in rezzy, so every auth field is
 /// projected rather than silently skipped.
 fn redaction_preserves(event_type: &str, room_version: &str, path: &str) -> bool {
-    match redaction_preserved_keys(event_type, room_version) {
+    let rule = if room_version == msc3389::VERSION {
+        msc3389::msc3389_redaction_rule(event_type)
+    } else {
+        redaction_preserved_keys(event_type, room_version)
+    };
+    match rule {
         RedactionRule::All => true,
         RedactionRule::Keys(keys) => keys.contains(&path),
         RedactionRule::None => false,
@@ -13807,7 +13813,7 @@ fn content_hash_verifies(event: &OwnedValue, room_version: &str) -> bool {
     else {
         return false;
     };
-    rezzy::compute_content_hash(event, room_version).is_ok_and(|computed| computed == expected)
+    export_import::content_hash(event, room_version).is_ok_and(|computed| computed == expected)
 }
 
 fn write_raw_auth_projections(
@@ -14076,7 +14082,7 @@ fn try_direct_raw_import(
     ) {
         return Ok(false);
     }
-    let Some(state_version) = StateResVersion::from_room_version(room_version) else {
+    let Some(state_version) = crate::state_policy::state_res_version(room_version) else {
         return Ok(false);
     };
     let direct_debug = std::env::var_os("MTXDB_DIRECT_DEBUG").is_some();
@@ -14850,7 +14856,7 @@ fn repair_import_state_groups(
                 &room_events,
                 canonical_id,
                 room_version,
-                StateResVersion::from_room_version(room_version),
+                crate::state_policy::state_res_version(room_version),
                 &mut rejected,
                 &mut walk_rejections,
                 &HashSet::new(),
@@ -17736,10 +17742,18 @@ fn scan_room_events(
             })
             .flatten()
     });
+    // MSC4242 uses v12 reference hashes. Keep its wire version for auth handling.
+    let reference_hash = |value: &OwnedValue, version: &str| match version {
+        "org.matrix.msc4242.12" => rezzy::reference_hash(value, "12"),
+        msc3389::VERSION => rezzy::basespec::rezzy_types::reference_hash_with_rules::<
+            msc3389::Msc3389,
+        >(value, version),
+        _ => rezzy::reference_hash(value, version),
+    };
     let mut scanned: HashMap<String, ScannedEvent> = HashMap::new();
     for (node_id, parsed, metadata_auth) in raw {
         let (event_id, entry) = match (parsed, room_version.as_deref()) {
-            (Ok(value), Some(version)) => match rezzy::reference_hash(&value, version) {
+            (Ok(value), Some(version)) => match reference_hash(&value, version) {
                 Ok(hash) => (
                     format!("${hash}"),
                     ScannedEvent {
